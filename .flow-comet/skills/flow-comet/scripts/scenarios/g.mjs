@@ -575,7 +575,7 @@ export const ENTRIES = [
       assertConverge(runGuard(['exit', 'verify', '--apply'], dir));
       // ⑩ archive 出口 → 全部完成（两侧均 NEXT: done）
       assertExit(runGuard(['entry', 'archive'], dir), 0);
-      writeFile(dir, '.specs/archive/2026-08-28-' + CHANGE_ID + '/KNOWN-ISSUES.md', '# 遗留问题\n\n无。\n');
+      writeFile(dir, '.specs/archive/2026-08-28-' + CHANGE_ID + '/KNOWN-ISSUES.md', '# KNOWN-ISSUES\n\n无遗留问题\n');
       appendEvidence('archive', { summary: 'archive complete', lessonsNomination: { scanned: 6, nominated: [], reasonIfNone: '夹具无候选条目' } });
       const res = runGuard(['exit', 'archive', '--apply'], dir);
       assertExit(res, 0);
@@ -966,7 +966,7 @@ export const ENTRIES = [
       assertExit(runGuard(['entry', 'verify'], dir), 0);
       assertConverge(runGuard(['exit', 'verify', '--apply'], dir));
       // ⑩ archive 出口 → 完成（两侧均 NEXT: done）
-      writeFile(dir, '.specs/archive/2026-08-28-' + CHANGE_ID + '/KNOWN-ISSUES.md', '# 遗留问题\n\n无。\n');
+      writeFile(dir, '.specs/archive/2026-08-28-' + CHANGE_ID + '/KNOWN-ISSUES.md', '# KNOWN-ISSUES\n\n无遗留问题\n');
       appendEvidence('archive', { summary: 'archive complete', lessonsNomination: { scanned: 6, nominated: [], reasonIfNone: '夹具无候选条目' } });
       assertExit(runGuard(['entry', 'archive'], dir), 0);
       const resArch = runGuard(['exit', 'archive', '--apply'], dir);

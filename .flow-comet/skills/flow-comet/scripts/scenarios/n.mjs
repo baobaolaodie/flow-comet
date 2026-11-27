@@ -580,7 +580,7 @@ function setupArchive(dir, { evidence = {}, lessons = LESSONS_FIXTURE, summaryCo
     writeFile(dir, CHANGE_DIR + '/T0' + i + '-SUMMARY.md',
       '# SUMMARY: T0' + i + ' - 夹具\n\n## 做了什么\n\n夹具任务。\n');
   }
-  writeFile(dir, '.specs/archive/2026-10-20-' + CHANGE_ID + '/KNOWN-ISSUES.md', '# KNOWN-ISSUES\n\n无遗留。\n');
+  writeFile(dir, '.specs/archive/2026-10-20-' + CHANGE_ID + '/KNOWN-ISSUES.md', '# KNOWN-ISSUES\n\n无遗留问题\n');
   const st = newChangeState('archive');
   st.evidence.archive = { summary: 'archived', ...evidence };
   writeState(dir, st);
@@ -3052,7 +3052,7 @@ export const ENTRIES = [
       fs.renameSync(path.join(archiveRoot, '2026-10-20-' + CHANGE_ID, 'KNOWN-ISSUES.md'),
         path.join(archiveRoot, '2026-11-10-' + CHANGE_ID, 'KNOWN-ISSUES.md'));
       fs.rmSync(path.join(archiveRoot, '2026-10-20-' + CHANGE_ID), { recursive: true, force: true });
-      writeFile(dir, '.specs/archive/2026-11-01-' + CHANGE_ID + '/KNOWN-ISSUES.md', '# KNOWN-ISSUES\n\n无遗留。\n');
+      writeFile(dir, '.specs/archive/2026-11-01-' + CHANGE_ID + '/KNOWN-ISSUES.md', '# KNOWN-ISSUES\n\n无遗留问题\n');
       for (let i = 3; i <= 7; i += 1) {
         writeFile(dir, '.specs/archive/2026-11-01-' + CHANGE_ID + '/T0' + i + '-SUMMARY.md',
           '# SUMMARY\n\n## 做了什么\n\n更早候选的份数（被选中即判红）。\n');
