@@ -15,7 +15,7 @@
 | 5 | `subagent-execute` | 委托执行：handoff 请求 + Return Contract | handoff |
 | 6 | `review` | 多轮审查；每条发现必须有处置 | control |
 | 7 | `verify` | 集成验证；出口会**真实执行**测试命令 | control |
-| 8 | `archive` | 汇总遗留、声明并记录本节点、把 change 移入归档、登记 | control |
+| 8 | `archive` | 汇总遗留清单、在不可逆的搬移之前先判定它、声明并记录本节点、把 change 移入归档、登记 | control |
 
 每个节点里的 agent 加载什么、读什么、做什么、检测什么，见[节点参考](NODES-zh.md)。
 
@@ -43,7 +43,7 @@ node <skills>/flow-comet/scripts/workflow-guard.mjs exit <node> --apply         
 | 命令 | 负责什么 |
 |---|---|
 | `workflow-guard.mjs` | `entry` / `exit` —— 门禁。出口校验该节点的工件、段、声明，并在 `verify` 时**真跑**测试命令 |
-| `workflow-guard.mjs exit <节点> --preflight` | 结构预检：该节点出口里只读的结构性部分——该节点声明的工件、摘要关键段、摘要与入口文档（在场时）的模板骨架，外加仅 `plan` 生效的任务字段——只报结构问题、不推进任何状态；完整 `exit`（不带 `--apply`）仍是全链预演 |
+| `workflow-guard.mjs exit <节点> --preflight` | 结构预检：该节点出口里只读的结构性部分——该节点声明的工件、摘要关键段、摘要与入口文档（在场时）的模板骨架，外加仅 `plan` 生效的任务字段——只报结构问题、不推进任何状态；完整 `exit`（不带 `--apply`）仍是全链预演；在 `archive` 上，同一条只读命令就是搬目录之前对遗留清单的把关 |
 | `workflow-state.mjs` | `init`、`status`、`next`、`select`、`record`、`verify-fail`、`advance`、`execution-mode`、`config`、`skill-load`、`bridge-check`、`reenter`、`replan`、`explain` —— 状态机与记账 |
 
 `skill-load` 要带上入口打印的那两条指针。`--prompt <flow-kit/prompts/…>` 指向该节点的协议文件——只能是它自己的那几份，否则入口拒绝这条声明；`--templates <DOC.md,...>` 以逗号分隔的完整清单声明该节点的模板，每次声明各写一遍。清单必须与该节点完全一致：缺失、多写或错名一律被拒绝。`verify` 与 `archive` 没有模板，不传 `--templates`；自定义协议按协议自己声明的 `templates` 走。声明还要覆盖整个节点而不是抽样：出口处，该节点该读的每份协议文件与协议要求它的每个技能都必须由该节点的标记声明过——一条 `skill-load` 可以带多个 `--prompt`——缺项会被拒绝并逐项点名。
@@ -71,21 +71,21 @@ node <skills>/flow-comet/scripts/workflow-state.mjs record execute '{"summary":"
 | `REVIEW.md` | `review` | 审查轮次与发现，每条带处置标记 |
 | `TEST.md` | `review` | 五轮测试图景，以及 `verify` 会执行的 `## 验证命令` 块 |
 | `UAT.md` | `verify` | 验收项与结果 |
-| `KNOWN-ISSUES.md` | `archive` | 仍然开放或明确排除的事项 |
+| `KNOWN-ISSUES.md` | `archive` | 仍然开放的事项：每条延期发现或已接受的限制一条，各带来源、延期理由、再现位置与跟进动作 |
 | `.skill-loads/` | 每个节点 | 声明标记，每节点每技能一份 |
 
-归档的顺序由「哪一步可逆」决定：先声明本节点的技能、记录节点证据，再把整个目录迁到 `.specs/archive/<YYYY-MM-DD>-<change-id>/`，向 `.specs/CHANGELOG.md` 追加一行，最后跑出口。运行命令只读带日期的目录名——只带本 change 的 id、没有日期前缀的目录会在出口被拒绝，并给出把它改名的命令；存在多份带日期的目录时，取「日期不早于该 change 创建日期」的最新一份，候选并列则停下而不是替人挑一份。`.specs/` 不纳入版本控制：它是工作的运行时记录，由安装器写入 `.gitignore` 的托管条目挡在仓库之外。遗留清单不是死路：出口通过后，工作流会把它交给项目已经在用的载体（见[归档之后的交接](MECHANISM-zh.md#归档之后的交接)）。
+归档的顺序由「哪一步可逆」决定：先声明本节点的技能、记录节点证据，在清单还留在 change 自己的目录时跑一次结构预检，逐条展示每条的来源与跟进并取得确认，再把整个目录迁到 `.specs/archive/<YYYY-MM-DD>-<change-id>/`，向 `.specs/CHANGELOG.md` 追加一行，最后跑出口。出口会从归档位置再判一次同一份清单，因此预检之后被改过的清单不会溜过去；判不过时，本 change 自己的归档清单是你唯一可以改的文件，改完重跑出口。运行命令只读带日期的目录名——只带本 change 的 id、没有日期前缀的目录会在出口被拒绝，并给出把它改名的命令；存在多份带日期的目录时，取「日期不早于该 change 创建日期」的最新一份，候选并列则停下而不是替人挑一份。`.specs/` 不纳入版本控制：它是工作的运行时记录，由安装器写入 `.gitignore` 的托管条目挡在仓库之外。遗留清单不是死路：出口通过后，工作流会把它交给项目已经在用的载体（见[归档之后的交接](MECHANISM-zh.md#归档之后的交接)）。
 
 ## 引擎强制的纪律
 
-- **工件保真** —— 引擎在节点出口逐工件校验七类 change 文档（`CHANGE`、`REQUIREMENT`、`DESIGN`、`TASK`、每份 `<任务号>-SUMMARY`、`REVIEW`、`TEST`），判据按 flow-kit 模板：标题形态、首部字段、段集合与段序、空正文、照抄模板占位符。被校验的段集合 = 上游模板的全骨架 + 本仓登记的**增量段**（如 SUMMARY 的 `## 自检方法`、`## LESSONS 扫描`，TEST 的 `## 验证命令`），逐工件对应哪一出口见[守卫校验](MECHANISM-zh.md#守卫校验)。条件段保留标题、正文可写 `N/A`；父段整段 `N/A` 时其结构子段不要求；你在模板之外自加的段不参与校验。项目级工件按「在哪被消费就在哪查」处理——`CONTEXT.md` 在 `open`，`LESSONS.md` 在 `open`、`verify` 与 `archive`，`UI-DESIGN.md` 存在才查，而 `.specs/ARCHITECTURE.md` 只由侧命令只读检查。`UAT.md` 与遗留清单没有上游模板，只查存在性；模板缺席的工件报「未校验」而不是「通过」。
+- **工件保真** —— 引擎在节点出口逐工件校验七类 change 文档（`CHANGE`、`REQUIREMENT`、`DESIGN`、`TASK`、每份 `<任务号>-SUMMARY`、`REVIEW`、`TEST`），判据按 flow-kit 模板：标题形态、首部字段、段集合与段序、空正文、照抄模板占位符。被校验的段集合 = 上游模板的全骨架 + 本仓登记的**增量段**（如 SUMMARY 的 `## 自检方法`、`## LESSONS 扫描`，TEST 的 `## 验证命令`），逐工件对应哪一出口见[守卫校验](MECHANISM-zh.md#守卫校验)。条件段保留标题、正文可写 `N/A`；父段整段 `N/A` 时其结构子段不要求；你在模板之外自加的段不参与校验。项目级工件按「在哪被消费就在哪查」处理——`CONTEXT.md` 在 `open`，`LESSONS.md` 在 `open`、`verify` 与 `archive`，`UI-DESIGN.md` 存在才查，而 `.specs/ARCHITECTURE.md` 只由侧命令只读检查。`UAT.md` 没有上游模板，只查存在性；遗留清单同样没有上游模板，但它由本仓自己的结构判据把关——写它的时点判一次、搬移之后再判一次（见[遗留清单](MECHANISM-zh.md#遗留清单)），因此不会报「未校验」。模板缺席的工件报「未校验」而不是「通过」。
 - **先证据后出口** —— `record <node>` 写入节点证据，出口要求它存在（外加技能加载声明）。
 - **摘要骨架** —— 每个完成任务都要有 `<任务号>-SUMMARY.md`，含模板规定的各段（包括自检与越界检查）。
 - **测试真跑** —— `verify` 出口执行 `TEST.md` 里的命令块并统计失败；命令失败即阻断出口。
 - **计划重校是受控通道** —— 计划在节点中途被证明有缺陷时，`replan "<原因>" --authorized-by <来源>` 是重新校验并重签任务集的唯一合规路径。它重跑 plan 出口同一套任务图与字段校验，因此绝不豁免任何门禁。每次调用都需要显式授权，每个 change 最多 3 轮（追加轮次只能走显式续轮参数），改写状态前先落状态备份，重复的同形态调用是空操作。
-- **审查发现不消失** —— `REVIEW.md` 每条发现都要有处置标记（已修 / 升级 / 转待办）；把 Major 转待办需要用户裁决记录。
+- **审查发现不消失** —— `REVIEW.md` 每条发现都要有处置标记（已修 / 升级 / 转待办）；延期或升级的发现还要带一个前导 id，清单才能引用它；升级的发现要有三选一的裁决——要求修复 / 接受延期 / 接受不修——且与处置一致；把 Major 转待办需要用户裁决记录。
 - **协调者边界** —— 默认的 `subagent` 执行模式下，协调会话不得亲自执行任务，引擎会报告越俎代庖；文档化豁免通道是显式声明 `record execute '{"parallelTakeoverApproved":true}'`。
-- **归档完整** —— 归档出口要求归档目录与其内的 `KNOWN-ISSUES.md`（无遗留也要显式写明）。
+- **归档完整** —— 归档出口要求归档目录与其内的 `KNOWN-ISSUES.md`，并在搬移的两侧都判这份清单；没有遗留的 change 要显式写上两种写法之一；流程运行中，协调者只能在本 change 的归档节点写这样的清单。
 
 ## dsh 上的工具面
 
