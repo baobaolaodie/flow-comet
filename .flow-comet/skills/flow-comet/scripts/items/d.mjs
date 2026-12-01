@@ -3,8 +3,9 @@
 // 组文件约定：`export const ENTRIES = [...]`（元素含 name 与 run；计数派生按此聚合，见 lib/count-derivation.mjs）。
 // 跨组共用夹具在 lib/system-fixtures.mjs（组文件只承载 ENTRIES 数据与组内私有夹具，组文件之间零 import）。
 
+import fs from 'fs';
 import path from 'path';
-import { assertExit, assertOut, baseState, runHook, runState, writeState } from '../lib/test-helpers.mjs';
+import { assertExit, assertOut, assertTrue, baseState, runHook, runState, writeState } from '../lib/test-helpers.mjs';
 import { CHANGE_ID, readStateFile } from '../lib/system-fixtures.mjs';
 
 export const ENTRIES = [
@@ -57,7 +58,7 @@ export const ENTRIES = [
   },
 
   {
-    name: 'D3 hook：归档阶段白名单与完成态放行',
+    name: 'D3 hook：归档阶段白名单、KI 相位门与完成态放行',
     run: (dir) => {
       const st = baseState('archive');
       st.status = 'running';
@@ -83,6 +84,45 @@ export const ENTRIES = [
       const blocked = runHook(['before_tool'], dir,
         { tool_name: 'Write', tool_input: { file_path: path.join(dir, 'src', 'evil.py') } });
       assertExit(blocked, 2);
+      // ── KI 相位门（known-issue 纪律 · 单一判据两通道）────────────────────────────
+      // archive 相位按父目录规则放行本 change 的 KI（活动目录 / 归档目录都算），别的 change 的
+      // 归档 KI 仍拒——归档白名单的 .specs/archive/ 前缀本会放行它，KI 门是白名单之前的独立判据。
+      const kiAbs = path.join(dir, '.specs', CHANGE_ID, 'KNOWN-ISSUES.md');
+      const ownArchived = runHook(['before_tool'], dir,
+        { tool_name: 'Write', tool_input: { file_path: path.join(dir, '.specs', 'archive', '2026-08-11-' + CHANGE_ID, 'KNOWN-ISSUES.md') } });
+      assertExit(ownArchived, 0);
+      const blockedForeign = runHook(['before_tool'], dir,
+        { tool_name: 'Write', tool_input: { file_path: path.join(dir, '.specs', 'archive', '2026-08-11-other-change', 'KNOWN-ISSUES.md') } });
+      assertExit(blockedForeign, 2);
+      assertOut(blockedForeign, '父目录');
+      // execute 相位：写任何路径的 KI 都拒（file_path / Bash 两通道同判）
+      const execState = baseState('execute');
+      execState.status = 'running';
+      writeState(dir, execState);
+      const execKi = runHook(['before_tool'], dir, { tool_name: 'Write', tool_input: { file_path: kiAbs } });
+      assertExit(execKi, 2);
+      assertOut(execKi, 'archive 相位');
+      assertTrue(!fs.existsSync(kiAbs), 'execute 相位写 KI 被拒后目标不应被创建');
+      const execKiBash = runHook(['before_tool'], dir,
+        { tool_name: 'Bash', tool_input: { command: 'printf x > .specs/' + CHANGE_ID + '/KNOWN-ISSUES.md' } });
+      assertExit(execKiBash, 2);
+      assertOut(execKiBash, 'archive 相位');
+      // 越界：docs 路径同样按 KI 判据拒（报文是 KI 门的，不是相位白名单的）
+      const execDocs = runHook(['before_tool'], dir,
+        { tool_name: 'Write', tool_input: { file_path: path.join(dir, 'docs', 'KNOWN-ISSUES.md') } });
+      assertExit(execDocs, 2);
+      assertOut(execDocs, 'archive 相位');
+      // 子代理身份（载荷 agent_id）是登记边界：身份通道不经相位白名单 → 放行
+      const identityKi = runHook(['before_tool'], dir,
+        { tool_name: 'Write', agent_id: 'agent-1', tool_input: { file_path: kiAbs } });
+      assertExit(identityKi, 0);
+      // 恢复：切回 archive 相位，同一路径即可写
+      const backToArchive = baseState('archive');
+      backToArchive.status = 'running';
+      writeState(dir, backToArchive);
+      const recovered = runHook(['before_tool'], dir, { tool_name: 'Write', tool_input: { file_path: kiAbs } });
+      assertExit(recovered, 0);
+      assertOut(recovered, 'NODE: archive');
       // 完成态（归档后，活跃项目已清空）→ 无活跃工作流放行
       const done = readStateFile(dir);
       done.status = 'completed';
@@ -93,6 +133,9 @@ export const ENTRIES = [
         { tool_name: 'Write', tool_input: { file_path: path.join(dir, 'anything.md') } });
       assertExit(after, 0);
       assertOut(after, 'no active workflow');
+      // 完成态写 KI 同样放行（空闲态零拦截：KI 纪律只在运行中的流程里成立）
+      const afterKi = runHook(['before_tool'], dir, { tool_name: 'Write', tool_input: { file_path: kiAbs } });
+      assertExit(afterKi, 0);
     },
   },
 

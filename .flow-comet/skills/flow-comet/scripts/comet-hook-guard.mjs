@@ -749,6 +749,80 @@ function blockUnsafeWriteTarget(rawTarget, reason, label = '写入') {
   );
 }
 
+// ── known-issue 纪律：KI 相位门 ───────────────────────────────────────────────────────────
+// 协调者写 KNOWN-ISSUES.md 的相位判据（**单一实现**：file_path 与 Bash 两条通道各调用一次——
+// 同一路径不因所选工具而异）。位置在身份短路之后、相位白名单之前：KI 门是**白名单之前的独立
+// 判据**，因为缺省白名单前缀表达不了下面两件事：
+//   ① 非 archive 相位的白名单是 `.specs/` 前缀，`.specs/<change-id>/KNOWN-ISSUES.md` 在 open→verify
+//      各相位都落在前缀内——而遗留清单只在 archive 相位编（否则它成了各相位的待办停车场）；
+//   ② archive 白名单含 `.specs/archive/`，别的 change 的归档 KI 同样落在前缀内（改写别人的归档
+//      遗留项本不该被放行）。
+// 判据（DESIGN §1 决策 2）：
+//   · 物理目标 basename = KNOWN-ISSUES.md（win32/darwin 归一为小写比较；其它平台按原样）；
+//   · 空闲（无 state / 无 activeChange / status === completed）→ 放行；
+//   · 非 archive 相位 → 拒（任何路径：docs、worktree 隔离区、项目根外同判）；
+//   · archive 相位 → 只放行父目录 = activeChange 或以 `-<activeChange>` 结尾的路径。
+// 物理目标取 resolveWriteTarget 的 physicalRel（链接遵循后的真实落点），不另写第二份路径解析；
+// 大小写归一沿用 CASE_INSENSITIVE_FS 策略常量（与 state 文件判据同口径）——win32/darwin 上
+// 大小写变体与 `<日期>-<change>` 目录名的大小写变体都是同一实体，逐字节比较会误拒本 change 的
+// 归档 KI；其它平台是不同文件名，保持精确比较（不误拦合法路径）。
+// 登记边界：子代理身份（载荷 agent_id / 桥接透传的深度）在更早的短路返回，不经本判据。
+const KNOWN_ISSUES_FILE_NAME = 'KNOWN-ISSUES.md';
+
+function foldCaseValue(value) {
+  return CASE_INSENSITIVE_FS ? value.toLowerCase() : value;
+}
+
+function isKnownIssuesFileName(name) {
+  return foldCaseValue(name) === foldCaseValue(KNOWN_ISSUES_FILE_NAME);
+}
+
+// 物理写入目标的绝对路径：项目根内用 physicalRel 重组；根外没有物理相对路径，退回 resolveWriteTarget
+// 已解析的绝对路径（KI 判据对根外路径同样生效——「任何路径」含项目外）。
+function physicalWriteTargetPath(resolvedTarget) {
+  if (resolvedTarget === null) return null;
+  if (resolvedTarget.targetRel === null) return resolvedTarget.absolute;
+  return path.join(runRoot, ...resolvedTarget.targetRel.split('/'));
+}
+
+// archive 相位的父目录归属：目录名 = activeChange，或以 `-<activeChange>` 结尾（归档目录形态
+// `<日期>-<change-id>`）。空闲放行由调用方先判（见 enforceKnownIssuesPhaseGate）。
+function knownIssuesParentBelongsToChange(parentName, activeChange) {
+  const parent = foldCaseValue(parentName);
+  const change = foldCaseValue(activeChange);
+  return parent === change || parent.endsWith('-' + change);
+}
+
+// 拦截报文沿用既有 hookBlock 形态（BLOCKED + 恢复指引）：点名当前节点 / activeChange / 目标父目录，
+// 并给出允许形态（照抄即可推进）。
+function enforceKnownIssuesPhaseGate(resolvedTarget, phase) {
+  const physicalTarget = physicalWriteTargetPath(resolvedTarget);
+  if (physicalTarget === null) return;
+  if (!isKnownIssuesFileName(path.basename(physicalTarget))) return;
+  // 空闲（无 state / 无 activeChange / completed）：KI 纪律只在运行中的流程里成立
+  if (phase.activeChange === null || phase.completed) return;
+  if (phase.node !== 'archive') {
+    const nodeLabel = phase.node === null ? '（未知）' : phase.node;
+    const allowedText = phase.node === null
+      ? '无法判定（state 缺 currentNode——先跑 workflow-state.mjs status 修复状态）'
+      : phase.allowedPrefixes === null
+        ? '未在协议 writeWhitelist 中声明（默认拒绝）'
+        : phase.allowedPrefixes
+          .map((prefix) => replaceChangeId(prefix, phase.activeChange))
+          .join(', ');
+    hookBlock(
+      'BLOCKED: KNOWN-ISSUES.md "' + resolvedTarget.raw + '" 只能在 archive 相位写（当前节点 "' + nodeLabel + '"）',
+      '恢复: 遗留清单是 archive 相位的产物（届时写 .specs/' + phase.activeChange + '/KNOWN-ISSUES.md）；节点 "' + nodeLabel + '" 的写入面: ' + allowedText,
+    );
+  }
+  const parentName = path.basename(path.dirname(physicalTarget));
+  if (knownIssuesParentBelongsToChange(parentName, phase.activeChange)) return;
+  hookBlock(
+    'BLOCKED: KNOWN-ISSUES.md "' + resolvedTarget.raw + '" 的父目录 "' + parentName + '" 不是当前 change 的遗留清单（activeChange = ' + phase.activeChange + '）',
+    '恢复: archive 相位只放行本 change 的 KI——父目录须为 "' + phase.activeChange + '" 或以 "-' + phase.activeChange + '" 结尾（例: .specs/' + phase.activeChange + '/KNOWN-ISSUES.md、.specs/archive/<日期>-' + phase.activeChange + '/KNOWN-ISSUES.md）',
+  );
+}
+
 // 身份在场时的最小保护集执行：候选写入目标逐个判定，命中即以既有报文风格拦截（hookBlock
 // 不返回）；未命中 ⇒ 返回（调用方按子代理语义放行）。判定入口唯一——身份短路与保护集判定都在此收口。
 // 两个目标各双判据：词法同一性（规范拼写）+ 物理同一性（别名形态）。
@@ -1126,6 +1200,8 @@ async function resolvePhaseWriteWhitelist(executionMode) {
       // archive 白名单:归档阶段仅遗留清单(KNOWN-ISSUES.md)可写入 change 目录(先写后移),
       // 其余 change 工件不可改(收窄为精确文件——放宽到整个目录会让归档阶段可改任意
       // 工件且无校验,防线变宽);<change-id> 占位符由 targetAllowed 替换为当前 change;
+      // KI 的相位归属另由 KI 相位门在白名单之前独立判定(只放行本 change 的 KI——别的 change 的
+      // 归档 KI 即使落在 .specs/archive/ 前缀内也拒;白名单前缀表达不了父目录归属);
       'archive':          ['.specs/archive/', '.specs/<change-id>/KNOWN-ISSUES.md', '.specs/CHANGELOG.md', '.specs/LESSONS.md', 'STATE.md'],
     },
     declared: false,
@@ -1146,17 +1222,29 @@ async function main() {
   let currentNode = null;
   let executionMode = 'subagent';
   let activeChange = null;
+  let workflowStatus = null;
   try {
     const stateContent = await fs.readFile(stateFileAbsolute, 'utf8');
     const state = JSON.parse(stateContent);
     currentNode = state.currentNode;
     executionMode = state.executionMode ?? 'subagent';
     activeChange = state.activeChange ?? null;
+    workflowStatus = state.status ?? null;
   } catch {}
 
   // 白名单声明化：协议 writeWhitelist 优先（节点 id → 路径前缀数组），缺失/读取失败时静默回退缺省表（fail-closed）
   // execute 收窄规则对缺省/声明表同样生效（subagent → ['.specs/'] 协调者；direct → 声明/缺省值）
   const { whitelist: PHASE_WRITE_WHITELIST, declared } = await resolvePhaseWriteWhitelist(executionMode);
+
+  // KI 相位门的相位上下文（单一构造点）：两条通道共用这一份；allowedPrefixes 只服务报文，
+  // 判据不读它（判据见 enforceKnownIssuesPhaseGate）。
+  const knownIssuesPhase = {
+    node: typeof currentNode === 'string' && currentNode !== '' ? currentNode : null,
+    activeChange:
+      typeof activeChange === 'string' && activeChange.trim() !== '' ? activeChange.trim() : null,
+    completed: workflowStatus === 'completed',
+    allowedPrefixes: PHASE_WRITE_WHITELIST[currentNode] ?? null,
+  };
 
   const hookInput = await readHookInput();
 
@@ -1217,6 +1305,9 @@ async function main() {
         if (resolvedTarget && resolvedTarget.blocked) {
           blockUnsafeWriteTarget(t, resolvedTarget.blockedReason, '命令写入');
         }
+        // KI 相位门（两通道同判之一）：在 resolveWriteTarget 与 state/protocol/链接检查之后、
+        // 隔离区早退与相位白名单之前——两处早退都不得豁免它（否则同一 KI 换个工具/换个目录就能写）。
+        enforceKnownIssuesPhaseGate(resolvedTarget, knownIssuesPhase);
         // worktree 隔离区放行(与 file_path 判定共用同一判定——同路径同结论);
         // 放行前置 = 物理包含性(词法命中但真实落点在区外 → 拒,不放行)
         if (targetRel !== null && isInsideAgentWorktree(targetRel)) {
@@ -1269,6 +1360,11 @@ async function main() {
       blockProtocolFileWrite(fileTarget.raw);
     }
   }
+
+  // ── KI 相位门（两通道同判之二）──────────────────────────────────────────────
+  // 在 target 解析与 blocked/保护集检查之后、worktree 早退与相位白名单之前：与上方 Bash 分支
+  // 调用同一判据（不写第二份），隔离区早退与白名单前缀因此都豁免不了它。
+  enforceKnownIssuesPhaseGate(fileTarget, knownIssuesPhase);
 
   // ── worktree 隔离区放行（CC Agent isolation:"worktree"）────────────────────
   // 判定实现见 isInsideAgentWorktree + agentWorktreeWriteStaysIsolated（与上方 Bash 命令写入
