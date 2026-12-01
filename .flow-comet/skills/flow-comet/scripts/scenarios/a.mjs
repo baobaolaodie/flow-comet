@@ -2199,8 +2199,72 @@ export const ENTRIES = [
       // 反向构造（单变量 = 只改名）：照抄上面的改名命令后同一 exit 通过——恢复动作真的可执行。
       fs.renameSync(path.join(dir, '.specs/archive', 'foo-' + CHANGE_ID),
         path.join(dir, '.specs/archive', todayPrefix + '-' + CHANGE_ID));
+      // 子断言（搬后出口复核 · in-place 扩展 AC-11 / AC-12）：真实搬目录之后，归档目录就是**冻结件**，
+      // exit 用同一 KI 门复核它（同一判据、不同位置——不另写形状 / 来源判定）。四类各一：
+      //   负（来源面判不了：归档 REVIEW 缺席 → fail-closed）→ 补上即通过；
+      //   负（形状）/ 负（来源）→ 每条 BLOCK 且 state 字节零改写（门禁不写盘、不替人 apply）；
+      //   恢复（只改这一处）→ 同一 exit 通过；正 + 提示（--apply 成功 → POST-ARCHIVE；预演不打印）。
+      const archivedDirRel = '.specs/archive/' + todayPrefix + '-' + CHANGE_ID;
+      const archivedKnownIssuesRel = archivedDirRel + '/KNOWN-ISSUES.md';
+      const goodArchivedKnownIssues = '# KNOWN-ISSUES\n\n无遗留问题\n';
+      const missingArchiveReview = runGuard(['exit', 'archive'], dir);
+      assertExit(missingArchiveReview, 1);
+      assertOut(missingArchiveReview, 'REVIEW.md 不在场');
+      writeFile(dir, archivedDirRel + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n- 无\n');
       const resArchivedRenamed = runGuard(['exit', 'archive'], dir);
       assertExit(resArchivedRenamed, 0);
+      // 出口专属恢复行：复核失败时的下一步是「改本 change 自己的归档 KI，重跑 exit archive --apply」。
+      // 门自身的通用恢复随后出现（始终写 --preflight）——cosmetic 重复，属已知取舍（见 SUMMARY concerns）。
+      assertOut(resArchivedRenamed, 'RECHECK:');
+      assertOut(resArchivedRenamed, '重跑 exit archive --apply');
+      // 预演不推销交接：不带 --apply 时 POST-ARCHIVE 提示不在场。
+      assertNotOut(resArchivedRenamed, 'POST-ARCHIVE');
+      // 负例①：归档 KI 形状坏（记录式无遗留）→ BLOCK，state 未 apply（字节零改写 + 身份 / 状态不动）
+      const archivedStateBefore = readStateBytes(dir);
+      writeFile(dir, archivedKnownIssuesRel, '# 遗留问题\n\n无。\n');
+      const archivedShapeBlocked = runGuard(['exit', 'archive', '--apply'], dir);
+      assertExit(archivedShapeBlocked, 1);
+      assertOut(archivedShapeBlocked, '形状不合规');
+      assertOut(archivedShapeBlocked, 'RECHECK:');
+      assertStateBytesUnchanged(dir, archivedStateBefore, '出口复核 BLOCK 不得写 state');
+      const archivedBlockedState = JSON.parse(readStateBytes(dir));
+      assertTrue(archivedBlockedState.activeChange === CHANGE_ID,
+        '出口复核 BLOCK 后 activeChange 应保持原值: ' + JSON.stringify(archivedBlockedState.activeChange));
+      assertTrue(archivedBlockedState.status !== 'completed',
+        '出口复核 BLOCK 后不得进入完成态: ' + String(archivedBlockedState.status));
+      // 恢复（单变量 = 只改这一处）：同一 exit 通过
+      writeFile(dir, archivedKnownIssuesRel, goodArchivedKnownIssues);
+      const archivedRestored = runGuard(['exit', 'archive'], dir);
+      assertExit(archivedRestored, 0);
+      // 负例②：归档 KI 来源坏（引用 REVIEW 里不存在的 id）→ 出口侧同一门边界同样拦
+      writeFile(dir, archivedKnownIssuesRel, '# KNOWN-ISSUES\n\n## 遗留清单\n\n- **夹具遗留项**\n'
+        + '  - 来源：REVIEW F9 · [转待办]\n'
+        + '  - 延期理由：夹具延期理由\n'
+        + '  - 再现：夹具再现步骤\n'
+        + '  - 跟进：夹具跟进动作\n');
+      const archivedSourceBlocked = runGuard(['exit', 'archive'], dir);
+      assertExit(archivedSourceBlocked, 1);
+      assertOut(archivedSourceBlocked, '来源不合规');
+      assertOut(archivedSourceBlocked, 'F9');
+      writeFile(dir, archivedKnownIssuesRel, goodArchivedKnownIssues);
+      // 正例 + 提示：--apply 成功 → 归档路径 + 八步要点 + 三条硬边界全部在场，归档照旧收口
+      const archivedApplied = runGuard(['exit', 'archive', '--apply'], dir);
+      assertExit(archivedApplied, 0);
+      assertOut(archivedApplied, 'ALL CHECKS PASSED');
+      assertOut(archivedApplied, 'NEXT: done');
+      assertOut(archivedApplied, 'POST-ARCHIVE: 归档路径 ' + archivedDirRel);
+      assertOut(archivedApplied, '读分支与工作区');
+      assertOut(archivedApplied, '一次载体询问');
+      assertOut(archivedApplied, '不做分支操作');
+      assertOut(archivedApplied, '不修改归档 KI');
+      assertOut(archivedApplied, '不写 state');
+      const archivedAppliedState = JSON.parse(readStateBytes(dir));
+      assertTrue(archivedAppliedState.activeChange === null,
+        '归档出口 --apply 后 activeChange 应为 null: ' + JSON.stringify(archivedAppliedState.activeChange));
+      assertTrue(archivedAppliedState.status === 'completed',
+        '归档出口 --apply 后 status 应为 completed: ' + String(archivedAppliedState.status));
+      // 还原 state：本场景余下段落仍按「归档节点在办」形态跑（预检 / 协议恢复等既有子断言）
+      writeState(dir, st);
 
       // 子断言:结构化预检的**时点分界**。归档产出（.specs/archive/<日期>-<change-id>/）是归档动作
       // 自己的产出位置——归档前连 .specs/archive/ 都不存在，把它报成缺件、还让人「先按上述路径创建」，

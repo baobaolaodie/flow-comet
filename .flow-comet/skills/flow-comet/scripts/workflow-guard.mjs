@@ -34,7 +34,11 @@ import {
 import { taskBlocks as extractTaskBlocks, taskOpeningAttrs } from './task-parsing.mjs';
 // 声明标记目录的路径规则（活动路径 + 归档兜底）归状态族的路径上下文模块——入口只取它的活动形态
 // （includeArchive: false，理由见 checkPromptDeclarations），不在这里另拼一份 .skill-loads 路径。
-import { findSkillLoadsDir } from './lib/state-io.mjs';
+import {
+  changeLocationFailureMessage,
+  findSkillLoadsDir,
+  resolveChangeDir,
+} from './lib/state-io.mjs';
 // 一个标记可能声明多份协议（skill-load 的多个 --prompt 记在 protocols 数组，protocol 只留首个）：
 // 逐份取值的单源在状态族（与出口覆盖判据同一实现）——在这里另写一份 basename 提取，入口与出口
 // 就会对「这个标记到底声明了哪几份协议」给出两种答案。
@@ -73,6 +77,7 @@ import {
   runEntryRecordGate,
   runExitDriftGate,
   runFixBatchExitGate,
+  runKnownIssuesGate,
   runLessonsZoneGate,
   runOpenRequiredSectionsGate,
   runPlanExitGate,
@@ -253,6 +258,14 @@ async function checkPromptDeclarations({ node, state }) {
   process.exit(1);
 }
 
+// POST-ARCHIVE 提示（AC-12）：归档路径 + 交接八步要点 + 三条硬边界。文案固定（可断言），措辞与归档册
+// 「归档完成后的交接」段、reference/post-archive-handoff.md 同一口径；这里只打印，不做任何判定。
+function printPostArchiveNotice(resolution) {
+  console.log('POST-ARCHIVE: 归档路径 ' + resolution.display);
+  console.log('POST-ARCHIVE: 交接八步 —— 读分支与工作区 / 读归档 KI / 探测载体 / 一次载体询问 / 完整展示 / 选择 / 执行 / 报告');
+  console.log('POST-ARCHIVE: 三条硬边界 —— 不做分支操作 / 不修改归档 KI / 不写 state');
+}
+
 async function main() {
   // 参数解析 fail-closed（先于任何语义校验）：未知 `--*` 不是「忽略即可」的噪音，而是「这条命令
   // 实际跑的不是你以为的那条」。只在 exit 上启用——entry / verify 的参数面由既有校验覆盖，本条
@@ -402,6 +415,50 @@ async function main() {
   // 给出该绑定的补齐命令），也可能表现为声明标记没覆盖必需项（本门的报文逐项点名缺哪个协议文件 /
   // 哪个必需技能）。证据门先说话，本门收口——两者都说同一件事时不会各给一条互相打断的路径。
   await runSkillLoadMarkerGate({ node, state });
+  // —— 归档出口复核（AC-11）——
+  // 搬目录是全程唯一不可逆动作：搬完之后归档目录里的 KNOWN-ISSUES.md 就是**冻结件**，而交接段边界
+  // 明确「不修改归档 KI」——坏 KI 一旦被搬走就再也修不回来。所以出口在搬之后用**同一** KI 门复核它
+  // （判据单源在 guard-gates 的 runKnownIssuesGate，与搬目录前的预检同一实现；本处只做目录定位与一行
+  // 出口专属恢复指引）。目录定位走唯一位置解析器 resolveChangeDir——活动目录优先，真实搬后 = 归档目录；
+  // 解析不到 / 多候选判不出 → BLOCK（引擎不猜、也不替人编一条路径）。
+  // 失败即 BLOCK，恢复路径只有一条：改**本 change 自己**的归档 KI（archive 相位的 hook 只放行它），
+  // 再重跑 exit archive --apply——这一步仍属恢复，不是规范顺序（规范顺序是预检 → 展示确认 → 搬目录）。
+  let archiveResolution = null;
+  if (node.id === 'archive') {
+    if (!state.activeChange) {
+      console.error('BLOCKED: archive 出口复核无法定位 change 目录——state.activeChange 为空'
+        + '（判不出该复核哪一份 KNOWN-ISSUES.md，引擎不猜路径）');
+      console.error('恢复: 先修复状态文件里的 activeChange（或按 .specs/archive/<日期>-<change-id>/ 反查）后重跑 exit archive');
+      process.exit(1);
+    }
+    archiveResolution = await resolveChangeDir({
+      root: runRoot,
+      changeName: state.activeChange,
+      createdAt: state.createdAt,
+    });
+    if (archiveResolution.status !== 'active' && archiveResolution.status !== 'archived') {
+      console.error(changeLocationFailureMessage(state.activeChange, archiveResolution));
+      console.error('恢复: 先让 change 目录回到可解析位置（活动目录或 <YYYY-MM-DD>-<change-id> 归档目录）后重跑 exit archive');
+      process.exit(1);
+    }
+    if (archiveResolution.status === 'archived') {
+      // 出口专属恢复行**先于**门自身的通用恢复打印（后者写死 exit archive --preflight——出口侧的下一步
+      // 是重跑 --apply）。两者在失败时相邻出现属已知 cosmetic 重复：门是唯一判据实现，本文件不改它的文案。
+      console.log('RECHECK: 归档出口用同一 KNOWN-ISSUES 门复核 ' + archiveResolution.display
+        + '/KNOWN-ISSUES.md；失败时只改本 change 自己的归档 KI，改好后重跑 exit archive --apply');
+      await runKnownIssuesGate({
+        changeDir: archiveResolution.dir,
+        displayDir: archiveResolution.display,
+        nodeId: node.id,
+      });
+    } else {
+      // 活动目录仍在原处 = 还没搬：复核对象是**冻结件**（归档目录里那一份），此刻还没有冻结件，而同一份
+      // KI 在搬目录前已由 exit archive --preflight（主判点）判过——出口在同一个文件上再判一遍是重复，
+      // 判的也不是出口要保的东西。跳过必须可见：不打印等于把「未校验」写成「通过」。
+      console.log('RECHECK: 出口复核不适用——change 目录仍在活动位置 ' + archiveResolution.display
+        + '（搬目录前的主判点是 exit archive --preflight；搬完后同一门在出口复核归档 KI）');
+    }
+  }
   if (apply) {
     const completed = completedSet(state);
     // Fix 二次完成信号：exit 的 execute 家族节点在本次 exit 之前已在 completedNodes（首轮 exit
@@ -514,6 +571,11 @@ async function main() {
     await writeJson(file, state);
     console.log('ALL CHECKS PASSED');
     printNext(protocol, next);
+    // POST-ARCHIVE 提示（AC-12）：exit archive --apply 成功、NEXT: done 已打印之后，把归档路径、交接
+    // 八步要点与三条硬边界放到同一屏——否则遗留清单会停在 NEXT: done，而交接段是只读的（不改归档 KI）。
+    // 位置在状态落盘之后：提示不改退出码、不写 state、不是门禁；不带 --apply 的预演不打印（交接的前提
+    // 是归档真的落盘，预演时还没有冻结件）。
+    if (isArchive) printPostArchiveNotice(archiveResolution);
     return;
   }
   console.log('ALL CHECKS PASSED');

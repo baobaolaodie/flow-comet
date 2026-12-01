@@ -251,10 +251,33 @@ export const ENTRIES = [
       if (!fs.existsSync(path.join(dir, '.specs', 'archive', '2026-08-11-arch-demo', 'KNOWN-ISSUES.md'))) {
         throw new Error('遗留问题清单应随工件归档');
       }
+      // ③' 搬后出口复核（AC-11）：真实移动之后归档目录里的 KI 就是冻结件，exit --apply 用同一门复核
+      // 它。先把归档 KI 改坏 → BLOCK 且 state 未 apply（字节零改写、activeChange 仍非空、未进入完成态）；
+      // 只修这一处 → 同一 exit 通过并打印 POST-ARCHIVE 提示（AC-12）。
+      const archivedKnownIssues = path.join(dir, '.specs', 'archive', '2026-08-11-arch-demo', 'KNOWN-ISSUES.md');
+      const recheckStateBefore = readStateBytes(dir);
+      fs.writeFileSync(archivedKnownIssues, '# 遗留问题\n\n无。\n', 'utf8');
+      const recheckBlocked = runGuard(['exit', 'archive', '--apply'], dir);
+      assertExit(recheckBlocked, 1);
+      assertOut(recheckBlocked, '形状不合规');
+      assertOut(recheckBlocked, '重跑 exit archive --apply');
+      if (!readStateBytes(dir).equals(recheckStateBefore)) {
+        throw new Error('出口复核 BLOCK 不得写 state（字节应零改写）');
+      }
+      const blockedState = readStateFile(dir);
+      if (blockedState.activeChange !== 'arch-demo') {
+        throw new Error('出口复核 BLOCK 后 activeChange 应保持原值: ' + JSON.stringify(blockedState.activeChange));
+      }
+      if (blockedState.status === 'completed') {
+        throw new Error('出口复核 BLOCK 后不得进入完成态: ' + String(blockedState.status));
+      }
+      // 恢复路径 = 只改本 change 自己的归档 KI，再重跑 exit archive --apply
+      fs.writeFileSync(archivedKnownIssues, '# KNOWN-ISSUES\n\n无遗留问题\n', 'utf8');
       // ④ 出口 --apply → 通过 + 归档完成态（清空活跃项目）
       const pass = runGuard(['exit', 'archive', '--apply'], dir);
       assertExit(pass, 0);
       assertOut(pass, 'ALL CHECKS PASSED');
+      assertOut(pass, 'POST-ARCHIVE: 归档路径 .specs/archive/2026-08-11-arch-demo');
       const st = readStateFile(dir);
       if (st.activeChange !== null) throw new Error('归档后 activeChange 应为 null: ' + JSON.stringify(st.activeChange));
       if (st.currentNode !== null) throw new Error('归档后 currentNode 应为 null');
@@ -307,9 +330,22 @@ export const ENTRIES = [
       if (!fs.existsSync(markerInArchive)) throw new Error('声明标记应随目录移入归档路径');
       // 出口：标记经归档路径解析命中（活动路径已不存在）→ 通过且无兼容警告
       assertExit(runGuard(['entry', 'archive'], dir), 0);
+      // 搬后出口复核（AC-11 · 负 / 恢复）：真实移动后把归档 KI 改坏 → exit --apply BLOCK，state 未 apply
+      // （字节零改写）；只改本 change 自己的归档 KI 后重跑通过——与 H2 同一判据的另一条路径。
+      const archivedKnownIssues = path.join(dir, '.specs', 'archive', '2026-08-11-arch-mk', 'KNOWN-ISSUES.md');
+      const recheckStateBefore = readStateBytes(dir);
+      fs.writeFileSync(archivedKnownIssues, '# 遗留问题\n\n无。\n', 'utf8');
+      const recheckBlocked = runGuard(['exit', 'archive', '--apply'], dir);
+      assertExit(recheckBlocked, 1);
+      assertOut(recheckBlocked, '形状不合规');
+      if (!readStateBytes(dir).equals(recheckStateBefore)) {
+        throw new Error('出口复核 BLOCK 不得写 state（字节应零改写）');
+      }
+      fs.writeFileSync(archivedKnownIssues, '# KNOWN-ISSUES\n\n无遗留问题\n', 'utf8');
       const pass = runGuard(['exit', 'archive', '--apply'], dir);
       assertExit(pass, 0);
       assertOut(pass, 'ALL CHECKS PASSED');
+      assertOut(pass, 'POST-ARCHIVE: 归档路径 .specs/archive/2026-08-11-arch-mk');
       assertNotOut(pass, 'SKILL-LOAD WARN');
       assertNotOut(pass, 'exit 缺协议声明标记');
     },

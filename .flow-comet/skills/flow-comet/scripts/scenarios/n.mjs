@@ -581,6 +581,9 @@ function setupArchive(dir, { evidence = {}, lessons = LESSONS_FIXTURE, summaryCo
       '# SUMMARY: T0' + i + ' - 夹具\n\n## 做了什么\n\n夹具任务。\n');
   }
   writeFile(dir, '.specs/archive/2026-10-20-' + CHANGE_ID + '/KNOWN-ISSUES.md', '# KNOWN-ISSUES\n\n无遗留问题\n');
+  // 归档出口复核判归档目录的 KI + REVIEW（来源门的来源面）。写在活动目录里：模拟搬目录的用例自己
+  // rename CHANGE_DIR，REVIEW 因此随目录一起进归档（与真实链路同形态）。
+  writeFile(dir, CHANGE_DIR + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n- 无\n');
   const st = newChangeState('archive');
   st.evidence.archive = { summary: 'archived', ...evidence };
   writeState(dir, st);
