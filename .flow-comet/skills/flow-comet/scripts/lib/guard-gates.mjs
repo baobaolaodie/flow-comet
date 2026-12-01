@@ -352,6 +352,106 @@ function reviewMinorJustificationProblems(text, scope = { primary: null, sibling
     .map((item) => ({ title: item.title, severity: reviewItemSeverityLabel(item) }));
 }
 
+// 条目自身的处置（[转待办] / [升级] / [已修]）：只认条目自身行——续行引用他条的处置不改变本条
+// （与处置标记门禁、延期门禁同一口径）。id 门与 [升级] 三结果门的报文点名用它（当前处置）。
+function reviewOwnDisposition(item) {
+  const ownLine = item.lines[0];
+  if (/\[转待办\]/u.test(ownLine)) return '转待办';
+  if (/\[升级\]/u.test(ownLine)) return '升级';
+  if (/\[已修\]/u.test(ownLine)) return '已修';
+  return null;
+}
+
+// 前导 id 门（D5）：处置为 [转待办] / [升级] 的发现须带**前导 id**——KNOWN-ISSUES 的来源行只能写
+// 「REVIEW <id> · [转待办|升级]」，无 id 的发现没有可引用的标识，来源门必然对不上。id = 标题的
+// 第一个 token（F1 / F-1 / m-1 / R1），映射与归一由 reviewFindingId 单一实现（与 KNOWN-ISSUES
+// 来源门同一口径，不写第二份）；严重度标签写在前面（「[Major] F1 · …」）不算前导 id（D5 字面，
+// id 就是标题首 token），也不做序号回退（序号依赖发现顺序，下一次重排就换人）。[已修] 条目不需要
+// id：它不进入遗留项来源面。
+// 与既有 [转待办] 延期门是**不同**的问题：缺裁决由延期门报，缺 id 由本门报——两门各自点名自己的
+// 缺口，不互相代答（同一形态不重复报）。
+function reviewFindingIdProblems(text, scope = { primary: null, siblings: [] }) {
+  return reviewRealFindings(reviewFindingsItems(text, scope))
+    .filter((item) => /\[(?:转待办|升级)\]/u.test(item.lines[0]))
+    .filter((item) => reviewFindingId(item.title) === null)
+    .map((item) => ({ title: item.title, disposition: reviewOwnDisposition(item) }));
+}
+
+// [升级] 三结果门（D6）：[升级] 不是终局——它必须对应一条用户裁决，且结果与处置一致：
+//   要求修复 → 条目改 [已修]（review 出口时仍 [升级] = 还没修完，不能带着走进归档）；
+//   接受延期 → 条目改 [转待办]（随后由既有延期门要求 [升级] 承接 + 接受延期记录）；
+//   接受不修 → 条目保留 [升级]。
+// 裁决形态：`用户裁决：<结果> — <非空理由>`；结果与理由之间的分隔符与 KNOWN-ISSUES 的已知限制
+// 裁决同口径（— / – / - / ，/ ：）。理由只做非空判断（结构级，判不了理由质量——机制只保证裁决
+// 留下可追溯的记录，不声称证明它合理）。
+// 位置：条目块内（与条目标题之间不留空行），或与条目以空行分隔的独立段落并指认该条目（指认复用
+// reviewAdjudicationPointsTo，与延期门同一口径，不写第二份）。
+//
+// 范围：**要求有裁决**只落在「自身行含 [升级] 且不含 [转待办]」的条目上——[升级] [转待办] 是既有
+// 延期形态，由延期门处理，本门不要求它再写一遍裁决（同一形态不重复报）。**一致性**判据则对任何带
+// 裁决记录的条目生效：否则「处置与用户裁决互相矛盾」的形态（接受不修 + [已修]、接受延期 + [已修]）
+// 既不属于延期门（不是 [转待办]），也不在升级门的要求面上，会整类漏过。非升级条目上的**理由**缺失
+// 不报——理由要求随 [升级] 门而来，对既有 [转待办] 形态保持延期门的原语义（只认结果在场）。
+const REVIEW_RULING_MARKER_RE = /用户裁决\s*[:：]/u;
+const REVIEW_ESCALATION_RULING_RE = /用户裁决\s*[:：]\s*(要求修复|接受延期|接受不修)\s*(?:[—–\-，：]\s*(\S.*))?/u;
+const REVIEW_RULING_EXPECTED_DISPOSITION = { 要求修复: '已修', 接受延期: '转待办', 接受不修: '升级' };
+
+// 读出指向该条目的裁决记录（块内优先，其次独立段落）：
+//   { hasRecord: false } —— 没有任何「用户裁决：」记录指向它；
+//   { hasRecord: true, result: null } —— 记录在场但结果不是三选一（形态不成立）；
+//   { hasRecord: true, result, reason } —— 结果合法；reason 为空串表示缺非空理由。
+function reviewEscalationRuling(text, item) {
+  const block = item.lines.join('\n');
+  const blockTrimmed = block.trim();
+  const read = (source) => {
+    const matched = source.match(REVIEW_ESCALATION_RULING_RE);
+    if (matched !== null) return { hasRecord: true, result: matched[1], reason: (matched[2] ?? '').trim() };
+    return { hasRecord: REVIEW_RULING_MARKER_RE.test(source), result: null, reason: '' };
+  };
+  if (REVIEW_RULING_MARKER_RE.test(block)) return read(block);
+  const paragraphs = String(text).split(/\n\s*\n/u).map((paragraph) => paragraph.trim()).filter(Boolean);
+  for (const paragraph of paragraphs) {
+    if (paragraph === blockTrimmed) continue;
+    if (!REVIEW_RULING_MARKER_RE.test(paragraph)) continue;
+    if (!reviewAdjudicationPointsTo(paragraph, item)) continue;
+    return read(paragraph);
+  }
+  return { hasRecord: false, result: null, reason: '' };
+}
+
+function reviewEscalationProblems(text, scope = { primary: null, siblings: [] }) {
+  const problems = [];
+  for (const item of reviewRealFindings(reviewFindingsItems(text, scope))) {
+    const ownLine = item.lines[0];
+    const escalated = /\[升级\]/u.test(ownLine) && !/\[转待办\]/u.test(ownLine);
+    const current = reviewOwnDisposition(item);
+    const ruling = reviewEscalationRuling(text, item);
+    if (escalated) {
+      if (!ruling.hasRecord) {
+        problems.push({ title: item.title, current, detail: '缺用户裁决记录', expected: '用户裁决：<要求修复|接受延期|接受不修> — <非空理由>' });
+        continue;
+      }
+      if (ruling.result === null) {
+        problems.push({ title: item.title, current, detail: '裁决结果非法（结果须三选一）', expected: '用户裁决：要求修复 / 接受延期 / 接受不修 — <非空理由>' });
+        continue;
+      }
+      if (ruling.reason === '') {
+        problems.push({ title: item.title, current, detail: '缺非空理由', expected: '用户裁决：' + ruling.result + ' — <非空理由>' });
+        continue;
+      }
+    } else if (!ruling.hasRecord || ruling.result === null) {
+      continue; // 没有要求面（也不是可判的一致性问题）：不替既有形态补新要求
+    }
+    const expectedDisposition = REVIEW_RULING_EXPECTED_DISPOSITION[ruling.result];
+    if (expectedDisposition === current) continue;
+    const asked = ruling.result === '接受不修'
+      ? '要求条目保留 [升级]'
+      : '要求条目处置为 [' + expectedDisposition + ']';
+    problems.push({ title: item.title, current, detail: '裁决「' + ruling.result + '」' + asked + '，当前处置是 [' + current + ']', expected: '' });
+  }
+  return problems;
+}
+
 // 节点 entry 链：受控归位 → 归档分支校验 → 委托前并行写冲突 → 委托前工件 commit 提示 →
 // 清窗恢复产物提示 → 任务集签名记录 → 协调者禁令 → 进入标记落盘 → 点名节点实现技能。
 export async function runEntryGates({ protocol, node, state, file }) {
@@ -1255,7 +1355,8 @@ export async function runPlanExitGate({ node, state }) {
   }
 }
 
-// review exit 校验 REVIEW 含实质内容 + 发现区条目处置状态结构级校验
+// review exit 校验 REVIEW 含实质内容 + 发现区条目处置状态结构级校验（处置标记 / 发现位置 / 延期
+// 裁决 / Minor 判据 / 前导 id / [升级] 三结果：顺序即上面的门序，既有门先 exit，新门在其后）
 export async function runReviewExitGate({ node, state }) {
   if (node.id !== 'review' || !state.activeChange) return;
   const reviewFile = path.join(runRoot, '.specs', state.activeChange, 'REVIEW.md');
@@ -1318,6 +1419,30 @@ export async function runReviewExitGate({ node, state }) {
         + '——判为 Minor 须在判定当时自证判据，与处置标记（[已修]/[升级]/[转待办]）无关: ' + named + guide);
     }
     if (deferredFindings.length > 0 || minorUnjustified.length > 0) process.exit(1);
+    // 前导 id 门（D5）与 [升级] 三结果门（D6）：两道新门排在既有处置 / 位置 / 延期 / Minor 门之后——
+    // 既有门命中时按现状先 exit（同一形态不重复报），新门只在既有缺口都补齐后才发声。两门之间也
+    // 各自只报自己的缺口（缺 id 由 id 门报，缺裁决由三结果门报），一次出口把两类问题一起列出。
+    const idProblems = reviewFindingIdProblems(reviewText, scope);
+    const escalationProblems = reviewEscalationProblems(reviewText, scope);
+    if (idProblems.length > 0) {
+      const named = idProblems.map((p) => p.title + '（[' + p.disposition + ']）').join('、');
+      console.error('BLOCKED: REVIEW.md 发现区 ' + idProblems.length + ' 项条目处置为 [转待办] / [升级] 但缺前导 id'
+        + '——KNOWN-ISSUES 的来源行只能写 REVIEW <id> · [转待办|升级]，无 id 的发现无法对回: ' + named);
+      console.error('恢复: 把发现标题写成「<id> · <标题>」——id 是标题的第一个 token（形态 F1 / F-1 / m-1 / R1），'
+        + '严重度标签写在 id 之后（「[Major] F1 · 标题」不算前导 id）；示例: 「- **F1 · 标题**：[升级]」');
+    }
+    if (escalationProblems.length > 0) {
+      const bullets = escalationProblems.map((p) => '  - 「' + p.title + '」（当前处置 [' + p.current + ']）：'
+        + p.detail + (p.expected === '' ? '' : '；期望结果: ' + p.expected));
+      console.error('BLOCKED: REVIEW.md 发现区 ' + escalationProblems.length + ' 项发现的用户裁决不合格'
+        + '——[升级] 不是终局，须由用户裁决三选一结果（要求修复 / 接受延期 / 接受不修）且结果与处置一致:\n'
+        + bullets.join('\n'));
+      console.error('恢复: 在条目块内（与条目标题之间不留空行）或与条目以空行分隔的段落写「用户裁决：<要求修复|接受延期|接受不修> — <非空理由>」'
+        + '（结果与理由之间的分隔符可用 — / – / - / ，/ ：）；结果须与处置一致——要求修复 → 条目改 [已修]；'
+        + '接受延期 → 条目改 [转待办]（另需 [升级] 承接）；接受不修 → 条目保留 [升级]；'
+        + '示例: 「- **F1 · 标题**：[升级]」+ 空行 +「- 用户裁决：接受不修 — 该问题属外部平台限制，接受现状」');
+    }
+    if (idProblems.length > 0 || escalationProblems.length > 0) process.exit(1);
     // AC 覆盖汇总（只提示、不阻断）：TEST.md 在场且其 1.1 测试矩阵漏了 AC → 一条汇总 WARN，退出码不变。
     // 同一判定的强制面在 verify 出口（BLOCKED），两处共用证据/产物门禁族的同一实现——
     // 本出口今天不要求 TEST.md，故只在判得了且真缺时报，不让「判不了」变成噪音。
@@ -1642,9 +1767,7 @@ export function knownIssuesSourceProblems(entries, reviewText, reviewScope) {
         problems.push('条目「' + entry.title + '」的来源 ' + label + '：REVIEW.md 找不到前导 id 为「' + rawId + '」的发现（引用不存在 / 无 id 的来源不可追溯）');
         continue;
       }
-      const ownLine = finding.lines[0];
-      const disposition = /\[转待办\]/u.test(ownLine) ? '转待办'
-        : (/\[升级\]/u.test(ownLine) ? '升级' : (/\[已修\]/u.test(ownLine) ? '已修' : null));
+      const disposition = reviewOwnDisposition(finding);
       if (disposition === null) {
         problems.push('条目「' + entry.title + '」的来源 ' + label + '：REVIEW 发现「' + finding.title + '」没有处置标记（[已修] / [升级] / [转待办]）');
         continue;
