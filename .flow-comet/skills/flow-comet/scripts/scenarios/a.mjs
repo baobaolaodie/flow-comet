@@ -2208,6 +2208,17 @@ export const ENTRIES = [
       // resMissing 守住）。预检只报「归档执行后才会生成」，且报文里的通配符（路径判据语法）必须换成
       // 占位说明——照字面去建带 `*` 的目录同样不可执行。
       fs.rmSync(path.join(dir, '.specs/archive'), { recursive: true, force: true });
+      // 分层：归档产出延后报告与 KI 门是**两件事**。KI 是搬目录前必须在场且合规的**活动目录**输入
+      // （缺它 / 形状坏 / 来源坏 → 搬目录前就 BLOCK），而归档产物是搬目录后的产出（预检只报延后）。
+      // 活动目录里 KI + REVIEW 合规时预检通过且仍打印延后报告；每种坏形态都必须在搬目录前 BLOCK，
+      // 且只修那一处后**同一预检**通过（判据不是「见 KI 就拦」）。
+      const knownIssuesFile = path.join(dir, '.specs', CHANGE_ID, 'KNOWN-ISSUES.md');
+      const goodKnownIssues = '# KNOWN-ISSUES\n\n无遗留问题\n';
+      // 来源门 fail-closed 要求 REVIEW 同时在场；这里给一份「无 [转待办]」的合规 REVIEW
+      // （模板缺席时按既有 legacy 段解析——与 review 出口同一份解析，本场景不另造一份）。
+      const cleanReview = '# REVIEW: 夹具\n\n## 发现\n\n- **F1 · 夹具发现**：[已修]\n';
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', goodKnownIssues);
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', cleanReview);
       const preflightArchive = runGuard(['exit', 'archive', '--preflight'], dir);
       assertExit(preflightArchive, 0);
       assertOut(preflightArchive, '归档执行后才会生成');
@@ -2217,6 +2228,107 @@ export const ENTRIES = [
       const wildcardLines = preflightArchive.output.split('\n').filter((line) => line.includes('*'));
       assertTrue(wildcardLines.length === 0,
         '预检报文不得打印含通配符的路径（判据语法漏进了给人读的路径）:\n' + wildcardLines.join('\n'));
+      // 正例（来源三形态真的可放行）：REVIEW 的 [转待办] + 裁决 → KI 的 REVIEW <id> · [转待办]；已知限制
+      // 四类 + 接受裁决 → 通过。两条正例同时是下面负例的对照形态。
+      const deferredReview = '# REVIEW: 夹具\n\n## 发现\n\n'
+        + '- **G1 · 夹具延期发现**：[升级] [转待办]\n'
+        + '  用户裁决：接受延期 —— 发现 G1：下一 change 首修\n';
+      const knownIssuesWithSource = (sourceLine) => '# KNOWN-ISSUES\n\n## 遗留清单\n\n- **夹具遗留项**\n'
+        + '  - 来源：' + sourceLine + '\n'
+        + '  - 延期理由：夹具延期理由\n'
+        + '  - 再现：夹具再现步骤\n'
+        + '  - 跟进：夹具跟进动作\n';
+      const deferredKnownIssues = knownIssuesWithSource('REVIEW G1 · [转待办]');
+      const limitKnownIssues = knownIssuesWithSource(
+        '已知限制 · 平台限制（用户裁决：接受为已知限制 — 仅 Windows 上不适用）');
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', deferredKnownIssues);
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', deferredReview);
+      const deferredKnownIssuesPre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(deferredKnownIssuesPre, 0);
+      assertOut(deferredKnownIssuesPre, 'ALL CHECKS PASSED');
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', limitKnownIssues);
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', cleanReview);
+      const limitKnownIssuesPre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(limitKnownIssuesPre, 0);
+      assertOut(limitKnownIssuesPre, 'ALL CHECKS PASSED');
+      // 每条坏形态：写 → 预检 BLOCK（点名文件 / 段 / 字段 / 来源）→ 反向构造（只修这一处）→ 同一预检
+      // 通过。单变量对照因此落在「同一夹具、同一命令、只改 KI / REVIEW 内容」上，而不是换一套夹具。
+      const expectKnownIssuesBlocked = ({ ki = goodKnownIssues, review = cleanReview, keywords }) => {
+        writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', ki);
+        writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', review);
+        const blocked = runGuard(['exit', 'archive', '--preflight'], dir);
+        assertExit(blocked, 1);
+        for (const keyword of keywords) assertOut(blocked, keyword);
+        writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', goodKnownIssues);
+        writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', cleanReview);
+        const restored = runGuard(['exit', 'archive', '--preflight'], dir);
+        assertExit(restored, 0);
+        assertOut(restored, 'ALL CHECKS PASSED');
+      };
+      // ① 缺 KI：搬目录前必须先编好（缺 KI 即 BLOCK）
+      fs.rmSync(knownIssuesFile);
+      const missingKnownIssues = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(missingKnownIssues, 1);
+      assertOut(missingKnownIssues, 'KNOWN-ISSUES.md 不在场');
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', goodKnownIssues);
+      assertExit(runGuard(['exit', 'archive', '--preflight'], dir), 0);
+      // ② 空文件 ③ 记录式无遗留（# 遗留问题 + 无。）④ 记录段 ⑤ 文件头元信息 ⑥ 条目缺字段
+      // ⑦ 使用说明 在遗留清单之前
+      expectKnownIssuesBlocked({ ki: '', keywords: ['形状不合规', '文件为空'] });
+      expectKnownIssuesBlocked({ ki: '# 遗留问题\n\n无。\n', keywords: ['形状不合规', '文件头只允许 H1'] });
+      expectKnownIssuesBlocked({
+        ki: '# KNOWN-ISSUES\n\n## 记录\n\n- 2026-08-01 把本 change 搬进归档\n',
+        keywords: ['形状不合规', '记录段', '## 记录'],
+      });
+      expectKnownIssuesBlocked({
+        ki: '# KNOWN-ISSUES\n\n- **Change ID**: ' + CHANGE_ID
+          + '\n- **归档日期**: 2026-08-01\n\n## 遗留清单\n\n无遗留问题\n',
+        keywords: ['形状不合规', '文件头只允许 H1', 'Change ID'],
+      });
+      expectKnownIssuesBlocked({
+        ki: '# KNOWN-ISSUES\n\n## 遗留清单\n\n- **夹具遗留项**\n'
+          + '  - 来源：已知限制 · 平台限制（用户裁决：接受为已知限制 — 夹具）\n'
+          + '  - 延期理由：夹具\n  - 再现：夹具\n',
+        keywords: ['形状不合规', '缺字段「跟进」'],
+      });
+      expectKnownIssuesBlocked({
+        ki: '# KNOWN-ISSUES\n\n## 使用说明\n\n- 先把遗留清单定稿\n\n## 遗留清单\n\n无遗留问题\n',
+        keywords: ['形状不合规', '使用说明', '之后'],
+      });
+      // ⑧ 来源：不存在的 id / 已修的 id / 缺 [升级] 承接与裁决 / 已知限制类别不合规 /
+      //    已知限制无裁决 / REVIEW 的 [转待办] 未覆盖到 KI
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('REVIEW F9 · [转待办]'),
+        keywords: ['来源不合规', '找不到前导 id', 'F9'],
+      });
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('REVIEW F1 · [转待办]'),
+        keywords: ['来源不合规', '[已修]'],
+      });
+      expectKnownIssuesBlocked({
+        ki: deferredKnownIssues,
+        review: '# REVIEW: 夹具\n\n## 发现\n\n- **G1 · 夹具延期发现**：[转待办]\n',
+        keywords: ['来源不合规', '接受延期'],
+      });
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('已知限制 · 性能问题（用户裁决：接受为已知限制 — 夹具）'),
+        keywords: ['来源不合规', '类别不合规'],
+      });
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('已知限制 · 平台限制'),
+        keywords: ['来源不合规', '接受为已知限制'],
+      });
+      expectKnownIssuesBlocked({
+        ki: goodKnownIssues,
+        review: deferredReview,
+        keywords: ['来源不合规', '没有以', 'G1'],
+      });
+      // 全部修好（最后一次反向构造）：同一预检通过
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', goodKnownIssues);
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', cleanReview);
+      const knownIssuesRecovered = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(knownIssuesRecovered, 0);
+      assertOut(knownIssuesRecovered, 'ALL CHECKS PASSED');
       // 反过度修复锚:同一夹具下空 change 的 open 预检照旧 BLOCK——放宽只落在「归档产出」这一类路径上，
       // 其他节点声明的缺件判据一字不动。
       const preflightOpen = runGuard(['exit', 'open', '--preflight'], dir);
