@@ -2105,7 +2105,7 @@ export const ENTRIES = [
       const resMidParagraph = runGuard(['exit', 'review'], dir);
       assertExit(resMidParagraph, 0);
       assertOut(resMidParagraph, 'ALL CHECKS PASSED');
-      // ---------- 本 change 新增的两个门（AC-8 / D5 id 门 / D6 [升级] 三结果门）----------
+      // ---------- review 出口新增的两个门（id 门 / [升级] 三结果门）----------
       // ① id 门：处置为 [转待办] / [升级] 的发现须带前导 id（F1 / F-1 / m-1 / R1 形态）——否则
       // KNOWN-ISSUES 的来源行（REVIEW <id> · [转待办|升级]）无法对回。裁决写在条目块内，只动 id。
       writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n- **外部依赖导致的问题**：某处问题 [升级]\n  用户裁决：接受不修 — 该问题属外部平台限制，接受现状\n\n## 结论\n\n通过\n');
@@ -2120,7 +2120,7 @@ export const ENTRIES = [
       const resFindingIdAdded = runGuard(['exit', 'review'], dir);
       assertExit(resFindingIdAdded, 0);
       assertOut(resFindingIdAdded, 'ALL CHECKS PASSED');
-      // ② id 必须是标题的第一个 token（D5 字面）：严重度标签写在 id 之前不算前导 id → BLOCKED；
+      // ② id 必须是标题的第一个 token：严重度标签写在 id 之前不算前导 id → BLOCKED；
       // 标签移到 id 之后 → 放行（只改标题顺序）。
       writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n- **[Major] F31 · 标签在前的升级**：某处问题 [升级]\n  用户裁决：接受不修 — 该问题属外部平台限制，接受现状\n\n## 结论\n\n通过\n');
       const resIdAfterLabel = runGuard(['exit', 'review'], dir);
