@@ -1838,7 +1838,11 @@ export function knownIssuesProblems({ text, reviewText, reviewScope }) {
 // 读文件的门（唯一一处 I/O）：目录由调用方给定——搬目录前判**活动目录**，归档出口复核判归档目录
 // （出口侧复用同一判据，不另写形状 / 来源判定）。REVIEW.md 缺席 fail-closed：来源判不了时放行，
 // 等于把「未校验」写成「通过」。
-export async function runKnownIssuesGate({ changeDir, displayDir, nodeId }) {
+// 恢复终点（recoveryEndpoint）同样由调用方给：预检失败时下一步仍是预检（--preflight）；搬目录后的
+// 出口复核失败时活动目录已不在，--preflight 会被预检拦住，只能改归档 KI 后重跑出口（--apply）。三类
+// BLOCKED 报文（缺 KI / 缺 REVIEW / 形状+来源）共用这一个终点参数——判据与点名内容不随终点变化。
+export async function runKnownIssuesGate({ changeDir, displayDir, nodeId, recoveryEndpoint = 'preflight' }) {
+  const recoveryFlag = recoveryEndpoint === 'exit' ? '--apply' : '--preflight';
   const knownIssuesLabel = displayDir + '/KNOWN-ISSUES.md';
   const reviewLabel = displayDir + '/REVIEW.md';
   let knownIssuesText;
@@ -1848,7 +1852,7 @@ export async function runKnownIssuesGate({ changeDir, displayDir, nodeId }) {
     console.error('BLOCKED: KNOWN-ISSUES.md 不在场（' + knownIssuesLabel + '）——归档搬目录前必须先编好遗留清单；缺 KI 即 BLOCK');
     console.error('恢复: 在 ' + displayDir + '/ 创建 KNOWN-ISSUES.md（可选 H1 + 「## 遗留清单」+ 其后可选「## 使用说明」；'
       + '每条 = 顶层列表项 + 来源 / 延期理由 / 再现 / 跟进 四字段缩进子行；无遗留时只写「无遗留问题」），'
-      + '再重试 exit ' + nodeId + ' --preflight');
+      + '再重试 exit ' + nodeId + ' ' + recoveryFlag);
     process.exit(1);
   }
   let reviewText;
@@ -1857,7 +1861,7 @@ export async function runKnownIssuesGate({ changeDir, displayDir, nodeId }) {
   } catch {
     console.error('BLOCKED: REVIEW.md 不在场（' + reviewLabel
       + '）——KNOWN-ISSUES 的每条来源都要对回 REVIEW.md 的发现、处置与用户裁决，缺 REVIEW 即无法校验（fail-closed）');
-    console.error('恢复: 补齐 ' + reviewLabel + '（重跑 review 出口）后重试 exit ' + nodeId + ' --preflight');
+    console.error('恢复: 补齐 ' + reviewLabel + '（重跑 review 出口）后重试 exit ' + nodeId + ' ' + recoveryFlag);
     process.exit(1);
   }
   const scope = await reviewFindingScope();
@@ -1883,12 +1887,13 @@ export async function runKnownIssuesGate({ changeDir, displayDir, nodeId }) {
       + '类别 ∈ 范围外 / 平台限制 / 设计取舍 / 环境未覆盖 / 其他）/ REVIEW <id> · [升级]（REVIEW 侧须有 '
       + '「用户裁决：接受不修 — <理由>」）；REVIEW 的每个 [转待办] 都必须出现在遗留清单里');
   }
-  console.error('恢复: ' + recovery.join('；') + '；改好后重试 exit ' + nodeId + ' --preflight');
+  console.error('恢复: ' + recovery.join('；') + '；改好后重试 exit ' + nodeId + ' ' + recoveryFlag);
   process.exit(1);
 }
 
 // 预检侧入口（只有 archive 节点有这份工件）：判**活动目录**的 KI——搬目录前它是输入；归档目录里的
-// 同名文件是搬目录的产出，不回落（出口复核才读归档目录）。
+// 同名文件是搬目录的产出，不回落（出口复核才读归档目录）。恢复终点保持默认 preflight（搬目录前的
+// 下一步仍是预检）；出口复核在 workflow-guard 里显式传 exit。
 export async function runKnownIssuesPreflightGate({ node, state }) {
   if (node.id !== 'archive') return;
   if (!state.activeChange) return; // 无活跃 change 由 runStructuralPreflight 的前置判据报（不在这里给第二种说法）
