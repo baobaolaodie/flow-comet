@@ -901,6 +901,9 @@ const HANDOFF_PAGE_PROBE_COMMANDS = [
 const HANDOFF_PAGE_DEGRADE = ['内容 + 命令', 'gh issue create', 'glab issue create', '不声明已创建'];
 // 步骤权威：八步顺序有两处表达（归档册 / 本页），页内必须声明以归档册为准，否则下次改顺序只会改一处。
 const HANDOFF_PAGE_AUTHORITY = ['步骤权威', 'flow-comet-archive'];
+// 遗留清单口径：条目在搬目录之前就定稿并通过预检，搬完由出口用同一道门复核——所以交接只需读它；
+// 页内必须把「搬前定稿」与「交接只读」两句写出来，否则「能不能在交接里补一条」在这里没有答案。
+const HANDOFF_PAGE_KI_BOUNDARY = ['遗留清单已在搬目录之前定稿', '不修改归档的'];
 // 缺陷类草稿的七段按**编号**认（编号即骨架顺序）：页内别处出现的同名单词不算骨架在场。
 const HANDOFF_PAGE_DRAFT_PARTS = [
   '1. 用户版本', '2. 终端', '3. 现象', '4. 复现', '5. 期望', '6. 代码位置', '7. 未验证',
@@ -939,6 +942,10 @@ function handoffPageProblems(text) {
   // ④b 步骤权威：顺序不能有两处权威——页内必须声明以归档册为准。
   for (const needle of HANDOFF_PAGE_AUTHORITY) {
     if (!text.includes(needle)) problems.push('缺步骤权威声明「' + needle + '」');
+  }
+  // ④c 遗留清单口径：搬前定稿 + 交接只读。
+  for (const needle of HANDOFF_PAGE_KI_BOUNDARY) {
+    if (!text.includes(needle)) problems.push('缺遗留清单口径「' + needle + '」');
   }
   // ⑤ 不写状态：只拦「紧贴着把状态文件当写入目标」的句子（正向写入检测）——
   //    否定在句首（`不写状态文件（<路径>）：…`）或在路径之后的从句（`<路径> 只读，不写入`）都不误伤；
@@ -4941,6 +4948,9 @@ export const ENTRIES = [
         ['roadmap 索引七列', '索引七列', '缺 roadmap 索引结构「索引七列」'],
         ['roadmap 每条六段', '每条六段', '缺 roadmap 条目结构「每条六段」'],
         ['步骤权威（归档册）', '步骤权威', '缺步骤权威声明「步骤权威」'],
+        ['遗留清单口径（搬前定稿）', '遗留清单已在搬目录之前定稿',
+          '缺遗留清单口径「遗留清单已在搬目录之前定稿」'],
+        ['遗留清单口径（交接只读）', '不修改归档的', '缺遗留清单口径「不修改归档的」'],
       ];
       for (const [label, needle, expected] of probes) {
         if (!page.includes(needle)) {
