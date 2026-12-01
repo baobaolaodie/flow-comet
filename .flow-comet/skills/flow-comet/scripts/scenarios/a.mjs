@@ -2323,6 +2323,38 @@ export const ENTRIES = [
         review: deferredReview,
         keywords: ['来源不合规', '没有以', 'G1'],
       });
+      // ⑨ 收紧形态（协调者复核出的 fail-open）：只写 H1（无短语、无遗留清单）此前会放行——「没写」不等于
+      //    「没有遗留」；无遗留短语只认两种逐字形态（句号变体 / 英文小写都不算）；来源分隔符只认 ·。
+      expectKnownIssuesBlocked({ ki: '# KNOWN-ISSUES\n', keywords: ['形状不合规', '缺合法形态'] });
+      expectKnownIssuesBlocked({ ki: '# KNOWN-ISSUES\n\n\n', keywords: ['形状不合规', '缺合法形态'] });
+      expectKnownIssuesBlocked({
+        ki: '# KNOWN-ISSUES\n\n无遗留问题。\n',
+        keywords: ['形状不合规', '文件头只允许 H1', '无遗留问题。'],
+      });
+      expectKnownIssuesBlocked({
+        ki: '# KNOWN-ISSUES\n\nno known leftover issues\n',
+        keywords: ['形状不合规', '文件头只允许 H1'],
+      });
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('REVIEW F1 • [转待办]'),
+        keywords: ['来源不合规', '不是合法形态'],
+      });
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('已知限制 • 平台限制（用户裁决：接受为已知限制 — 夹具）'),
+        keywords: ['来源不合规', '不是合法形态'],
+      });
+      // 正例（逐字形态与非 — 的裁决分隔符都必须真的放行，否则「收紧」会变成全拦）：
+      // ① 英文逐字形态；② 已知限制裁决用「，」分隔结果与理由。
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', '# KNOWN-ISSUES\n\nNo known leftover issues\n');
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', cleanReview);
+      const englishKnownIssuesPre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(englishKnownIssuesPre, 0);
+      assertOut(englishKnownIssuesPre, 'ALL CHECKS PASSED');
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md',
+        knownIssuesWithSource('已知限制 · 平台限制，用户裁决：接受为已知限制，仅 Windows 上不适用'));
+      const commaAdjudicationPre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(commaAdjudicationPre, 0);
+      assertOut(commaAdjudicationPre, 'ALL CHECKS PASSED');
       // 全部修好（最后一次反向构造）：同一预检通过
       writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', goodKnownIssues);
       writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', cleanReview);

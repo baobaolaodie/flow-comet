@@ -1436,7 +1436,9 @@ export async function runSkillLoadMarkerGate({ node, state }) {
 //
 // 落点：判据留在既有 guard-gates（逻辑层的唯一落点）——预检与出口复核两处消费，第二份解析在
 // 「模板缺席按 legacy 解析」这类细节上第一次演进就会分歧。
-const KI_NO_LEFTOVER_RE = /^(?:无遗留问题|No known leftover issues)[。.]?$/iu;
+// 无遗留只有两种**逐字**形态（工件只认这两个串）：不带句号、不做大小写折叠——多加一个「。」或写成小写
+// 英文都是另一种说法，判据不替作者猜（变体写进判据就是给下一种变体开门）。
+const KI_NO_LEFTOVER_RE = /^(?:无遗留问题|No known leftover issues)$/u;
 const KI_SECTION_NAMES = ['遗留清单', '使用说明'];
 const KI_ENTRY_FIELDS = ['来源', '延期理由', '再现', '跟进'];
 const KI_ENTRY_LINE_RE = /^(?:[-*]|\d+[.)])\s+(\S.*)$/u;
@@ -1444,9 +1446,12 @@ const KI_FIELD_LINE_RE = /^\s+(?:[-*+]\s+)?(来源|延期理由|再现|跟进)\s
 const KI_KNOWN_LIMIT_CATEGORIES = ['范围外', '平台限制', '设计取舍', '环境未覆盖', '其他'];
 // 来源行的**形态头**：REVIEW <id> · [转待办|升级] / 已知限制 · <类别>。头之后允许跟人类注解
 // （如「（用户裁决：接受延期 — …）」），但头本身必须逐字成立——处置标记写错（[已修]）就没有头。
-const KI_REVIEW_SOURCE_RE = /^REVIEW\s+([^\s·]+)\s*[·•]\s*\[(转待办|升级)\](?=$|[\s（(，,；;])/u;
-const KI_KNOWN_LIMIT_SOURCE_RE = /^已知限制\s*[·•]\s*([^\s（(，,；;]+)/u;
-const KI_KNOWN_LIMIT_ADJUDICATION_RE = /用户裁决\s*[:：]\s*接受为已知限制\s*[—–-]\s*(\S.*)$/u;
+// 分隔符只认「·」（U+00B7）——工件的来源形态逐字这么写；子弹点「•」等变体是另一种说法，不进判据。
+const KI_REVIEW_SOURCE_RE = /^REVIEW\s+([^\s·]+)\s*·\s*\[(转待办|升级)\](?=$|[\s（(，,；;])/u;
+const KI_KNOWN_LIMIT_SOURCE_RE = /^已知限制\s*·\s*([^\s（(，,；;]+)/u;
+// 裁决串 = 结果 + 理由：结果部分逐字（接受为已知限制），结果与理由之间的破折号 / 中文逗号 / 冒号同义
+// （写作者的标点习惯不同，但结构不变：结果在场 + 理由非空）；理由本身不做语义判断。
+const KI_KNOWN_LIMIT_ADJUDICATION_RE = /用户裁决\s*[:：]\s*接受为已知限制\s*[—–-，：]\s*(\S.*)$/u;
 const KI_REVIEW_NOFIX_ADJUDICATION_RE = /用户裁决\s*[:：]\s*接受不修/u;
 
 // 发现的前导 id（D5 的映射口径）：标题的首个 token（F1 / F-1 / m-1 / R1），归一时去掉连字符与
@@ -1482,6 +1487,7 @@ export function parseKnownIssues(text) {
     problems.push('不允许三级及以下标题「' + deeper[0].line.trim() + '」——条目只有标题行与四字段缩进子行');
   }
   // ② 二级段白名单：只有 遗留清单 / 使用说明，各至多一次，使用说明必须在遗留清单之后
+  const sectionProblemsBefore = problems.length;
   const kept = [];
   for (const heading of h2s) {
     if (!KI_SECTION_NAMES.includes(heading.text)) {
@@ -1519,6 +1525,14 @@ export function parseKnownIssues(text) {
   }
   if (declaresNoLeftover && h2s.length > 0) {
     problems.push('「无遗留问题」与二级段并存——合法形态二选一（无遗留 → 只写该短语；有遗留 → 只写「## 遗留清单」与可选「## 使用说明」）');
+  }
+  // ③' 合法形态收口（fail-open 的唯一判据）：既没有「## 遗留清单」段，也没有文件头无遗留短语——此时
+  // 文件的全部内容只是一个 H1（或什么都没有），此前没有任何判据命中，预检会放行一份空清单。「没写」
+  // 不等于「没有遗留」：无遗留要显式说，有遗留要列全。段级缺陷（记录段 / 重复段 / 使用说明顺序）已
+  // 各自报过，这里不叠同义报文。
+  if (!kept.includes('遗留清单') && !declaresNoLeftover && problems.length === sectionProblemsBefore) {
+    problems.push('缺合法形态：既没有「## 遗留清单」段，也没有显式「无遗留问题」/「No known leftover issues」短语'
+      + '——无遗留 → 只写该短语；有遗留 → 只写「## 遗留清单」（其后可选「## 使用说明」）');
   }
   // ④ 遗留清单段体
   const leftoverHeading = h2s.find((heading) => heading.text === '遗留清单' && kept.includes('遗留清单')) ?? null;
