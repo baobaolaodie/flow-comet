@@ -266,6 +266,14 @@ function printPostArchiveNotice(resolution) {
   console.log('POST-ARCHIVE: 三条硬边界 —— 不做分支操作 / 不修改归档 KI / 不写 state');
 }
 
+// PRE-MOVE 提示（AC-10）：`exit archive --preflight` 通过、`ALL CHECKS PASSED` 之后打印——预检只读，
+// 搬目录仍是人要先看清单再做的不可逆动作。文案固定（可断言），措辞与归档册「预检 → 展示确认 → 搬目录」
+// 同一口径；这里只打印，不做任何判定：不改退出码、不写 state、不是门禁。非 archive 节点不打印（archive
+// 专属行，不与 execute 家族的 PREFLIGHT 行混淆）。
+function printPreMoveNotice() {
+  console.log('PRE-MOVE: 预检通过（只读，未搬目录）—— 逐条展示全部 KI（标题 + 来源 + 跟进）与门结果 → 用户确认 → 搬目录；预检通过后若改动 KI，须重跑 exit archive --preflight 并重新确认');
+}
+
 async function main() {
   // 参数解析 fail-closed（先于任何语义校验）：未知 `--*` 不是「忽略即可」的噪音，而是「这条命令
   // 实际跑的不是你以为的那条」。只在 exit 上启用——entry / verify 的参数面由既有校验覆盖，本条
@@ -361,6 +369,9 @@ async function main() {
     await runStructuralPreflight({ protocol, node, state });
     console.log('ALL CHECKS PASSED');
     console.log('PREFLIGHT: structural checks only（结构预检通过；推进仍由 exit ' + node.id + ' --apply 负责）');
+    // 三处同屏提示之一（AC-10）：预检通过 = 「清单已判过，下一步是展示确认后搬目录」。同样只 console，
+    // 预检仍是只读（不写 state），仍不改退出码、不替代门禁；非 archive 节点不打印。
+    if (node.id === 'archive') printPreMoveNotice();
     return;
   }
   // —— 出口校验链（顺序即语义：每条门禁命中即按既有分级 BLOCKED / WARN）——

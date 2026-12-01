@@ -2283,8 +2283,15 @@ export const ENTRIES = [
       const cleanReview = '# REVIEW: 夹具\n\n## 发现\n\n- **F1 · 夹具发现**：[已修]\n';
       writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', goodKnownIssues);
       writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', cleanReview);
+      const preflightBytes = readStateBytes(dir);
       const preflightArchive = runGuard(['exit', 'archive', '--preflight'], dir);
       assertExit(preflightArchive, 0);
+      // 三处同屏提示之一（AC-10）：预检通过后把「展示全部 KI + 门结果 → 用户确认 → 搬目录」放到同一屏。
+      // 只多打一行：预检仍是只读（state 字节零改写），仍不改退出码、不替代门禁。
+      assertOut(preflightArchive, 'PRE-MOVE: ');
+      assertOut(preflightArchive, '未搬目录');
+      assertOut(preflightArchive, '用户确认');
+      assertStateBytesUnchanged(dir, preflightBytes, 'exit archive --preflight 通过只多打一行提示（state 字节零改写）');
       assertOut(preflightArchive, '归档执行后才会生成');
       assertOut(preflightArchive, '.specs/archive/<日期>-' + CHANGE_ID + '/KNOWN-ISSUES.md');
       assertNotOut(preflightArchive, 'BLOCKED');
@@ -2292,6 +2299,99 @@ export const ENTRIES = [
       const wildcardLines = preflightArchive.output.split('\n').filter((line) => line.includes('*'));
       assertTrue(wildcardLines.length === 0,
         '预检报文不得打印含通配符的路径（判据语法漏进了给人读的路径）:\n' + wildcardLines.join('\n'));
+      // 子断言（三处同屏提示 · AC-10 / D7 · in-place 扩展）：next 路由到 archive、record archive 成功、
+      // exit archive --preflight 通过，各打印一行把下一步说清的提示（PREFLIGHT: / PRE-MOVE:）。三条命令都
+      // 只多打一行：退出码不变（0）、不写 state（字节断言与上面的预检同形）、不替代门禁。
+      // 路由到 archive 需要「前序节点全部完成」的产物面，故只在本次子断言内临时补上、用完即删——本场景
+      // 后面按活动目录里的 SUMMARY 份数核对归档提名，多一份就会改变那条判定。
+      const promptFixture = {
+        'CHANGE.md': '# CHANGE\n\n## Why（为什么做）\n\n夹具\n',
+        'REQUIREMENT.md': '# REQUIREMENT\n\n## 验收准则（AC）\n\n- 夹具\n',
+        'DESIGN.md': '# DESIGN\n',
+        'TASK.md': '# TASK\n\n<task id="T01" parallel="false" status="done"><action>夹具</action>'
+          + '<write_files>src/a.mjs</write_files><verify>node --check src/a.mjs</verify><done>夹具</done></task>\n',
+        'T01-SUMMARY.md': '# SUMMARY: T01 - 夹具\n',
+        'TEST.md': '# TEST\n',
+        'UAT.md': '# UAT\n',
+      };
+      const removePromptFixture = () => {
+        for (const name of Object.keys(promptFixture)) {
+          fs.rmSync(path.join(dir, '.specs', CHANGE_ID, name), { force: true });
+        }
+      };
+      for (const [name, content] of Object.entries(promptFixture)) {
+        writeFile(dir, '.specs/' + CHANGE_ID + '/' + name, content);
+      }
+      // 提示把「先编 KI → 预检（主判点，只读）→ 展示 + 用户确认 → 搬目录」说在同一行；命令文本与 next
+      // 的其余输出同源（scriptCommand 单一实现），不是手拼的裸脚本名。
+      const nextBytes = readStateBytes(dir);
+      const nextArchive = runState(['next'], dir);
+      assertExit(nextArchive, 0);
+      assertOut(nextArchive, 'NODE: archive');
+      assertOut(nextArchive, 'PREFLIGHT: 归档流程');
+      assertOut(nextArchive, '先编 KNOWN-ISSUES.md');
+      assertOut(nextArchive, '用户确认');
+      const archivePreflightCommand = (nextArchive.output.match(/PREFLIGHT: .*?运行 (node .+?) 做主判点/) ?? [])[1];
+      assertTrue(typeof archivePreflightCommand === 'string',
+        'next 的 archive PREFLIGHT 行缺可解析的平台化命令:\n' + nextArchive.output);
+      assertEqual(archivePreflightCommand, scriptCommand({
+        scriptsDir: SCRIPTS_DIR, runRoot: dir, script: 'workflow-guard.mjs', args: ['exit', 'archive', '--preflight'],
+      }), 'archive 的 PREFLIGHT 命令须走 scriptCommand 单一实现');
+      // execute 家族的既有 PREFLIGHT 行语义不变：归档行不是它的另一种说法。
+      assertNotOut(nextArchive, '做结构预检（只跑结构性门禁');
+      assertStateBytesUnchanged(dir, nextBytes, 'next 的归档路由提示是只读输出面（不得写 state）');
+      // 负向①：非 archive 路由不出现这两类 archive 专属行——去掉 UAT 后路由落到 verify（同一夹具、单变量）。
+      const routedState = readStateBytes(dir);
+      fs.rmSync(path.join(dir, '.specs', CHANGE_ID, 'UAT.md'));
+      const nextNonArchive = runState(['next'], dir);
+      assertExit(nextNonArchive, 0);
+      assertOut(nextNonArchive, 'NODE: verify');
+      assertNotOut(nextNonArchive, 'PREFLIGHT: ');
+      assertNotOut(nextNonArchive, 'PRE-MOVE: ');
+      // 产物推导会把 state.currentNode 校正到 verify（next 的既有行为，不是提示的副作用）——还原夹具态。
+      writeState(dir, JSON.parse(routedState));
+      writeFile(dir, '.specs/' + CHANGE_ID + '/UAT.md', promptFixture['UAT.md']);
+      // 负向②：非 archive 的 record 成功（尾部视图真的打印 NEXT:）不出现 PRE-MOVE——把 state 切到 review
+      // 态并声明它的技能标记，否则节点顺序门禁会在尾部视图之前拦下，测到的就不是那条路径。
+      const reviewSkillTargets = writeNodeDeclarationMarkers(dir, 'review');
+      const reviewNoticeState = JSON.parse(readStateBytes(dir));
+      reviewNoticeState.currentNode = 'review';
+      reviewNoticeState.enteredNodes = ['review'];
+      reviewNoticeState.evidence = {};
+      writeState(dir, reviewNoticeState);
+      const recordReview = runState(['record', 'review', '{"summary":"夹具评审"}'], dir);
+      assertExit(recordReview, 0);
+      assertOut(recordReview, 'EVIDENCE: review');
+      assertNotOut(recordReview, 'PRE-MOVE: ');
+      for (const skill of reviewSkillTargets) {
+        fs.rmSync(path.join(dir, '.specs', CHANGE_ID, '.skill-loads', 'review-' + skill + '.json'), { force: true });
+      }
+      // 正例②：record archive 成功 → PRE-MOVE（追加在既有尾部视图之后；退出码仍 0）。本场景早先把
+      // 活动目录搬进归档再删掉，声明标记随之消失——record 的前置门要求本节点声明，故这里重写一份，
+      // 用完删除（余下段落按「无标记」的基线形态跑）。
+      const archiveSkillTargets = writeNodeDeclarationMarkers(dir, 'archive');
+      const archiveNoticeState = JSON.parse(readStateBytes(dir));
+      archiveNoticeState.currentNode = 'archive';
+      archiveNoticeState.enteredNodes = ['archive'];
+      writeState(dir, archiveNoticeState);
+      const recordArchive = runState(['record', 'archive', '{"summary":"夹具归档"}'], dir);
+      assertExit(recordArchive, 0);
+      assertOut(recordArchive, 'EVIDENCE: archive');
+      assertOut(recordArchive, 'PRE-MOVE: ');
+      assertOut(recordArchive, '展示全部 KI');
+      assertOut(recordArchive, '用户确认');
+      assertOut(recordArchive, '重跑预检');
+      for (const skill of archiveSkillTargets) {
+        fs.rmSync(path.join(dir, '.specs', CHANGE_ID, '.skill-loads', 'archive-' + skill + '.json'), { force: true });
+      }
+      // 负向③：非 archive 的预检通过不出现 PRE-MOVE（archive 专属行）
+      const preflightReview = runGuard(['exit', 'review', '--preflight'], dir);
+      assertExit(preflightReview, 0);
+      assertOut(preflightReview, 'ALL CHECKS PASSED');
+      assertNotOut(preflightReview, 'PRE-MOVE: ');
+      // 还原：临时产物与 state 都不留在场景夹具里（余下段落仍按「归档节点在办」形态跑）。
+      removePromptFixture();
+      writeState(dir, st);
       // 正例（来源三形态真的可放行）：REVIEW 的 [转待办] + 裁决 → KI 的 REVIEW <id> · [转待办]；已知限制
       // 四类 + 接受裁决 → 通过。两条正例同时是下面负例的对照形态。
       const deferredReview = '# REVIEW: 夹具\n\n## 发现\n\n'
