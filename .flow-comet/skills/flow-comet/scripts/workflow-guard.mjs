@@ -453,14 +453,16 @@ async function main() {
       process.exit(1);
     }
     if (archiveResolution.status === 'archived') {
-      // 出口专属恢复行**先于**门自身的通用恢复打印（后者写死 exit archive --preflight——出口侧的下一步
-      // 是重跑 --apply）。两者在失败时相邻出现属已知 cosmetic 重复：门是唯一判据实现，本文件不改它的文案。
+      // 出口按**搬后**的位置复核，恢复终点也按出口给（recoveryEndpoint: 'exit'）——门的最后一行恢复句
+      // 因此给 exit archive --apply；搬后活动目录已不在，照 --preflight 执行会被预检拦住。RECHECK 行是
+      // 展示层指引（先于门打印），两者在失败时相邻出现属已知 cosmetic 重复：门仍是唯一判据实现。
       console.log('RECHECK: 归档出口用同一 KNOWN-ISSUES 门复核 ' + archiveResolution.display
         + '/KNOWN-ISSUES.md；失败时只改本 change 自己的归档 KI，改好后重跑 exit archive --apply');
       await runKnownIssuesGate({
         changeDir: archiveResolution.dir,
         displayDir: archiveResolution.display,
         nodeId: node.id,
+        recoveryEndpoint: 'exit',
       });
     } else {
       // 活动目录仍在原处 = 还没搬：复核对象是**冻结件**（归档目录里那一份），此刻还没有冻结件，而同一份

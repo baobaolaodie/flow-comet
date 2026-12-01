@@ -2207,9 +2207,21 @@ export const ENTRIES = [
       const archivedDirRel = '.specs/archive/' + todayPrefix + '-' + CHANGE_ID;
       const archivedKnownIssuesRel = archivedDirRel + '/KNOWN-ISSUES.md';
       const goodArchivedKnownIssues = '# KNOWN-ISSUES\n\n无遗留问题\n';
+      // F3（出口恢复终点）：搬目录后活动目录已不在，恢复的最后一行必须是**出口**的下一步。门自身的恢复句
+      // 此前写死 --preflight——执行者照最后一行执行会被预检拦住（多一轮往返）。这里把「最后一行给 --apply、
+      // 且全输出不出现 exit archive --preflight」钉在出口 BLOCK 上；预检侧另断言仍给 --preflight
+      // （同一判据、两个终点：终点由调用方给，判据不复制）。
+      const lastLineOf = (view) => view.output.split('\n').filter((line) => line.trim() !== '').pop() ?? '';
+      const assertExitRecoveryUsesApply = (view, label) => {
+        const lastLine = lastLineOf(view);
+        assertTrue(lastLine.includes('exit archive --apply'),
+          label + '：最后一行恢复应给 exit archive --apply，实际: ' + lastLine);
+        assertNotOut(view, 'exit archive --preflight');
+      };
       const missingArchiveReview = runGuard(['exit', 'archive'], dir);
       assertExit(missingArchiveReview, 1);
       assertOut(missingArchiveReview, 'REVIEW.md 不在场');
+      assertExitRecoveryUsesApply(missingArchiveReview, '归档 REVIEW 缺席的出口 BLOCK');
       writeFile(dir, archivedDirRel + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n- 无\n');
       const resArchivedRenamed = runGuard(['exit', 'archive'], dir);
       assertExit(resArchivedRenamed, 0);
@@ -2226,6 +2238,7 @@ export const ENTRIES = [
       assertExit(archivedShapeBlocked, 1);
       assertOut(archivedShapeBlocked, '形状不合规');
       assertOut(archivedShapeBlocked, 'RECHECK:');
+      assertExitRecoveryUsesApply(archivedShapeBlocked, '归档 KI 形状坏的出口 BLOCK');
       assertStateBytesUnchanged(dir, archivedStateBefore, '出口复核 BLOCK 不得写 state');
       const archivedBlockedState = JSON.parse(readStateBytes(dir));
       assertTrue(archivedBlockedState.activeChange === CHANGE_ID,
@@ -2246,6 +2259,7 @@ export const ENTRIES = [
       assertExit(archivedSourceBlocked, 1);
       assertOut(archivedSourceBlocked, '来源不合规');
       assertOut(archivedSourceBlocked, 'F9');
+      assertExitRecoveryUsesApply(archivedSourceBlocked, '归档 KI 来源坏的出口 BLOCK');
       writeFile(dir, archivedKnownIssuesRel, goodArchivedKnownIssues);
       // 正例 + 提示：--apply 成功 → 归档路径 + 八步要点 + 三条硬边界全部在场，归档照旧收口
       const archivedApplied = runGuard(['exit', 'archive', '--apply'], dir);
@@ -2423,6 +2437,9 @@ export const ENTRIES = [
         const blocked = runGuard(['exit', 'archive', '--preflight'], dir);
         assertExit(blocked, 1);
         for (const keyword of keywords) assertOut(blocked, keyword);
+        // F3 的反向对照：同一条恢复句在搬目录前（预检侧）仍给 --preflight——终点按调用方给，不是全局改词。
+        assertTrue(lastLineOf(blocked).includes('exit archive --preflight'),
+          '预检 BLOCK 的最后一行恢复应仍给 exit archive --preflight，实际: ' + lastLineOf(blocked));
         writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', goodKnownIssues);
         writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', cleanReview);
         const restored = runGuard(['exit', 'archive', '--preflight'], dir);
@@ -2434,6 +2451,8 @@ export const ENTRIES = [
       const missingKnownIssues = runGuard(['exit', 'archive', '--preflight'], dir);
       assertExit(missingKnownIssues, 1);
       assertOut(missingKnownIssues, 'KNOWN-ISSUES.md 不在场');
+      assertTrue(lastLineOf(missingKnownIssues).includes('exit archive --preflight'),
+        '缺 KI 的预检 BLOCK 最后一行仍应给 exit archive --preflight，实际: ' + lastLineOf(missingKnownIssues));
       writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', goodKnownIssues);
       assertExit(runGuard(['exit', 'archive', '--preflight'], dir), 0);
       // ② 空文件 ③ 记录式无遗留（# 遗留问题 + 无。）④ 记录段 ⑤ 文件头元信息 ⑥ 条目缺字段
