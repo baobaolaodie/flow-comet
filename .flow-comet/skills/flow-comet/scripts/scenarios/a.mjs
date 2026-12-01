@@ -2313,7 +2313,7 @@ export const ENTRIES = [
       const wildcardLines = preflightArchive.output.split('\n').filter((line) => line.includes('*'));
       assertTrue(wildcardLines.length === 0,
         '预检报文不得打印含通配符的路径（判据语法漏进了给人读的路径）:\n' + wildcardLines.join('\n'));
-      // 子断言（三处同屏提示 · AC-10 / D7 · in-place 扩展）：next 路由到 archive、record archive 成功、
+      // 子断言（三处同屏提示 · in-place 扩展）：next 路由到 archive、record archive 成功、
       // exit archive --preflight 通过，各打印一行把下一步说清的提示（PREFLIGHT: / PRE-MOVE:）。三条命令都
       // 只多打一行：退出码不变（0）、不写 state（字节断言与上面的预检同形）、不替代门禁。
       // 路由到 archive 需要「前序节点全部完成」的产物面，故只在本次子断言内临时补上、用完即删——本场景

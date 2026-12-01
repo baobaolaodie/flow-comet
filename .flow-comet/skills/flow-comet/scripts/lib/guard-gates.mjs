@@ -362,11 +362,10 @@ function reviewOwnDisposition(item) {
   return null;
 }
 
-// 前导 id 门（D5）：处置为 [转待办] / [升级] 的发现须带**前导 id**——KNOWN-ISSUES 的来源行只能写
+// 前导 id 门：处置为 [转待办] / [升级] 的发现须带**前导 id**——KNOWN-ISSUES 的来源行只能写
 // 「REVIEW <id> · [转待办|升级]」，无 id 的发现没有可引用的标识，来源门必然对不上。id = 标题的
 // 第一个 token（F1 / F-1 / m-1 / R1），映射与归一由 reviewFindingId 单一实现（与 KNOWN-ISSUES
-// 来源门同一口径，不写第二份）；严重度标签写在前面（「[Major] F1 · …」）不算前导 id（D5 字面，
-// id 就是标题首 token），也不做序号回退（序号依赖发现顺序，下一次重排就换人）。[已修] 条目不需要
+// 来源门同一口径，不写第二份）；严重度标签写在前面（「[Major] F1 · …」）不算前导 id（id 就是标题首 token），也不做序号回退（序号依赖发现顺序，下一次重排就换人）。[已修] 条目不需要
 // id：它不进入遗留项来源面。
 // 与既有 [转待办] 延期门是**不同**的问题：缺裁决由延期门报，缺 id 由本门报——两门各自点名自己的
 // 缺口，不互相代答（同一形态不重复报）。
@@ -377,7 +376,7 @@ function reviewFindingIdProblems(text, scope = { primary: null, siblings: [] }) 
     .map((item) => ({ title: item.title, disposition: reviewOwnDisposition(item) }));
 }
 
-// [升级] 三结果门（D6）：[升级] 不是终局——它必须对应一条用户裁决，且结果与处置一致：
+// [升级] 三结果门：[升级] 不是终局——它必须对应一条用户裁决，且结果与处置一致：
 //   要求修复 → 条目改 [已修]（review 出口时仍 [升级] = 还没修完，不能带着走进归档）；
 //   接受延期 → 条目改 [转待办]（随后由既有延期门要求 [升级] 承接 + 接受延期记录）；
 //   接受不修 → 条目保留 [升级]。
@@ -1419,7 +1418,7 @@ export async function runReviewExitGate({ node, state }) {
         + '——判为 Minor 须在判定当时自证判据，与处置标记（[已修]/[升级]/[转待办]）无关: ' + named + guide);
     }
     if (deferredFindings.length > 0 || minorUnjustified.length > 0) process.exit(1);
-    // 前导 id 门（D5）与 [升级] 三结果门（D6）：两道新门排在既有处置 / 位置 / 延期 / Minor 门之后——
+    // 前导 id 门与 [升级] 三结果门：两道新门排在既有处置 / 位置 / 延期 / Minor 门之后——
     // 既有门命中时按现状先 exit（同一形态不重复报），新门只在既有缺口都补齐后才发声。两门之间也
     // 各自只报自己的缺口（缺 id 由 id 门报，缺裁决由三结果门报），一次出口把两类问题一起列出。
     const idProblems = reviewFindingIdProblems(reviewText, scope);
@@ -1579,7 +1578,7 @@ const KI_KNOWN_LIMIT_SOURCE_RE = /^已知限制\s*·\s*([^\s（(，,；;]+)/u;
 const KI_KNOWN_LIMIT_ADJUDICATION_RE = /用户裁决\s*[:：]\s*接受为已知限制\s*[—–-，：]\s*(\S.*)$/u;
 const KI_REVIEW_NOFIX_ADJUDICATION_RE = /用户裁决\s*[:：]\s*接受不修/u;
 
-// 发现的前导 id（D5 的映射口径）：标题的首个 token（F1 / F-1 / m-1 / R1），归一时去掉连字符与
+// 发现的前导 id（映射口径）：标题的首个 token（F1 / F-1 / m-1 / R1），归一时去掉连字符与
 // 大小写——KI 写「REVIEW F-1 · [转待办]」与 REVIEW 里的 F1 是同一个发现。无前导 token → null：
 // 无 id 的发现不能作为来源（报文要求补 id），不做序号回退（序号依赖发现顺序，下一次排序就换人）。
 function reviewFindingId(title) {
