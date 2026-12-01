@@ -2226,7 +2226,7 @@ export const ENTRIES = [
       const resArchivedRenamed = runGuard(['exit', 'archive'], dir);
       assertExit(resArchivedRenamed, 0);
       // 出口专属恢复行：复核失败时的下一步是「改本 change 自己的归档 KI，重跑 exit archive --apply」。
-      // 门自身的通用恢复随后出现（始终写 --preflight）——cosmetic 重复，属已知取舍（见 SUMMARY concerns）。
+      // 门自身的通用恢复随后出现（始终写 --preflight）——cosmetic 重复，属已知取舍（恢复句由门与出口各写一次）。
       assertOut(resArchivedRenamed, 'RECHECK:');
       assertOut(resArchivedRenamed, '重跑 exit archive --apply');
       // 预演不推销交接：不带 --apply 时 POST-ARCHIVE 提示不在场。
