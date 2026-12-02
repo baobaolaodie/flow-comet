@@ -2255,6 +2255,17 @@ export const ENTRIES = [
       const resIdSpelling = runGuard(['exit', 'review'], dir);
       assertExit(resIdSpelling, 0);
       assertOut(resIdSpelling, 'ALL CHECKS PASSED');
+      // 独立裁决段落必须真的独立：邻条的条目行 + 行内裁决不能被当成本条的独立裁决——F2 的块含
+      // 裁决本身（块内读取），F1 没有裁决必须被拦住（撤掉段落归属判据时 F1 会因段落含本条标题而放行）。
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n'
+        + '- **F1 · 邻条裁决的甲项**：某处问题 [升级]\n'
+        + '- **F2 · 邻条裁决的乙项**：另一处问题 [升级]\n'
+        + '  用户裁决：接受不修 — 发现 F2：该问题属外部平台限制，接受现状\n\n## 结论\n\n通过\n');
+      const resInlineLocality = runGuard(['exit', 'review'], dir);
+      assertExit(resInlineLocality, 1);
+      assertOut(resInlineLocality, 'F1 · 邻条裁决的甲项');
+      assertOut(resInlineLocality, '缺用户裁决记录');
+      assertNotOut(resInlineLocality, 'F2 · 邻条裁决的乙项');
       // ⑮ 首行处置唯一：与 [已修] 同行的 [升级] 不得被当作「升级」通过（既有 [升级] [转待办]
       // 延期形态不受影响——它由细则保留，见上方 m-1 / m-11 的用例）。
       writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n'
