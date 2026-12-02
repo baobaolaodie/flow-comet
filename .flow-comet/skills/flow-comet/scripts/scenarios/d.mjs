@@ -15,6 +15,7 @@ import {
   baseState,
   runGuard,
   runHandoff,
+  runHook,
   writeFile,
   writeState,
 } from '../lib/test-helpers.mjs';
@@ -1080,7 +1081,7 @@ export const ENTRIES = [
   // ② 该轮修复在既有场景内扩展（不新增顶层编号）。
 
   {
-    name: '154 单一来源静态锁：looksLikeObjectLiteral 单源 + EXECUTE_FAMILY_NODE_IDS 消费面（入口 ∪ lib）零内联 pair',
+    name: '154 单一来源静态锁：looksLikeObjectLiteral 单源 + EXECUTE_FAMILY_NODE_IDS 消费面（入口 ∪ lib）零内联 pair + KI 相位门两通道同判',
     run: (dir) => {
       const issues = [];
       // ① 单一来源静态锁：单源模块**反查**（不写文件名），消费面由引擎面文本真实引用派生
@@ -1171,6 +1172,133 @@ export const ENTRIES = [
           issues.push(rel + ':' + lineNo + ' 出现 execute 家族成员内联 pair（应改用 EXECUTE_FAMILY_NODE_IDS.has(...)）: ' + sourceLines[lineNo - 1].trim());
         }
       }
+      // ===== known-issue 纪律：KI 相位门（单一判据 · 两通道同判 · 正/负/越界/恢复）=====
+      // 判据（DESIGN 决策 2）：物理目标 basename = KNOWN-ISSUES.md 时——非 archive 相位拒；
+      // archive 相位只放行父目录 = activeChange 或以 "-<activeChange>" 结尾；空闲放行。
+      // 位置：身份短路之后、相位白名单之前（KI 门是白名单之前的独立判据）；file_path 与 Bash
+      // 两通道各调用同一判据（同一路径不因所选工具而异）。
+      const kiState = (node, patch = {}) => {
+        writeState(dir, Object.assign(baseState(node), { status: 'running' }, patch));
+      };
+      const kiFile = (rel) => path.join(dir, ...rel.split('/'));
+      const kiRel = '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md';
+      const writeKi = (rel) => runHook(['before_tool'], dir,
+        { tool_name: 'Write', tool_input: { file_path: kiFile(rel) } });
+      const bashKi = (rel) => runHook(['before_tool'], dir,
+        { tool_name: 'Bash', tool_input: { command: 'printf x > ' + rel } });
+
+      // ① 负：execute 相位写本 change 的 KI（相位白名单本会放行 .specs/）→ 拒，报文点名相位
+      kiState('execute');
+      const execKi = writeKi(kiRel);
+      assertExit(execKi, 2);
+      assertOut(execKi, 'KNOWN-ISSUES.md');
+      assertOut(execKi, 'archive 相位');
+      assertTrue(!fs.existsSync(kiFile(kiRel)), 'execute 相位写 KI 被拒后目标不应被创建');
+      // ② 负：Bash 通道同判（同一判据，不因所选工具而异）
+      const execKiBash = bashKi(kiRel);
+      assertExit(execKiBash, 2);
+      assertOut(execKiBash, 'archive 相位');
+      // ③ 越界：docs 路径与项目根外路径同样按 KI 判据拒（报文是 KI 门的，不是白名单/根外关断的）
+      const execDocs = writeKi('docs/KNOWN-ISSUES.md');
+      assertExit(execDocs, 2);
+      assertOut(execDocs, 'archive 相位');
+      const outsideKi = writeKi('../' + path.basename(dir) + '-outside/KNOWN-ISSUES.md');
+      assertExit(outsideKi, 2);
+      assertOut(outsideKi, 'archive 相位');
+      // ④ 正：archive 相位写本 change 的活动目录 KI / 归档目录 KI → 放行（两通道）
+      kiState('archive');
+      assertExit(writeKi(kiRel), 0);
+      assertExit(writeKi('.specs/archive/2026-01-02-' + CHANGE_ID + '/KNOWN-ISSUES.md'), 0);
+      assertExit(bashKi(kiRel), 0);
+      // ⑤ 负：archive 相位写别的 change 的归档 KI → 拒（父目录规则；白名单 .specs/archive/ 本会放行）
+      const foreignKi = writeKi('.specs/archive/2026-01-02-other-change/KNOWN-ISSUES.md');
+      assertExit(foreignKi, 2);
+      assertOut(foreignKi, '父目录');
+      assertOut(foreignKi, CHANGE_ID);
+      // ⑤b 父目录只认「= activeChange」或「严格 <YYYY-MM-DD>-<activeChange>」：后缀匹配会把
+      // 2026-01-02-x-ch 判成本 change 的归档 KI（那是 x-ch 的清单）——别的 change 的冻结件因此可被覆盖。
+      const prefixedArchivedKi = writeKi('.specs/archive/2026-01-02-x-' + CHANGE_ID + '/KNOWN-ISSUES.md');
+      assertExit(prefixedArchivedKi, 2);
+      assertOut(prefixedArchivedKi, '父目录');
+      const undatedArchivedKi = writeKi('.specs/archive/x-' + CHANGE_ID + '/KNOWN-ISSUES.md');
+      assertExit(undatedArchivedKi, 2);
+      assertOut(undatedArchivedKi, '父目录');
+      // 两通道同判（Bash 通道不得比 file_path 更宽）
+      const prefixedArchivedKiBash = bashKi('.specs/archive/2026-01-02-x-' + CHANGE_ID + '/KNOWN-ISSUES.md');
+      assertExit(prefixedArchivedKiBash, 2);
+      assertOut(prefixedArchivedKiBash, '父目录');
+      // 大小写折叠策略保持：win32/darwin 上目录名的大小写变体是同一实体 → 放行；其它平台是另一个名字 → 拒
+      const upperArchivedKi = writeKi('.specs/archive/2026-01-02-' + CHANGE_ID.toUpperCase() + '/KNOWN-ISSUES.md');
+      if (process.platform === 'win32' || process.platform === 'darwin') assertExit(upperArchivedKi, 0);
+      else assertExit(upperArchivedKi, 2);
+      // ⑤c 目录型拷贝的有效文件目标（KI 门专用展开）：cp <src> <目录>/ 真正落笔的是 <目录>/<源文件名>——
+      // 目录串里没有文件名，KI 判据此前看不见它，而 .specs/ 白名单放行目录目标。白名单仍只判目录串
+      //（非 KI 拷贝保持原行为）。
+      fs.mkdirSync(path.join(dir, '.specs', CHANGE_ID), { recursive: true });
+      fs.mkdirSync(path.join(dir, '.specs', 'archive', '2026-01-02-other-change'), { recursive: true });
+      fs.mkdirSync(path.join(dir, '.specs', 'archive', '2026-01-02-' + CHANGE_ID), { recursive: true });
+      const runCommand = (command) => runHook(['before_tool'], dir, { tool_name: 'Bash', tool_input: { command } });
+      kiState('execute');
+      const copyIntoChangeDir = runCommand('cp /tmp/KNOWN-ISSUES.md .specs/' + CHANGE_ID + '/');
+      assertExit(copyIntoChangeDir, 2);
+      assertOut(copyIntoChangeDir, 'archive 相位');
+      // PowerShell 内联取值（-Destination:<dir>）且源写在开关之后：开关自带取值，紧随其后的位置参数
+      // 不得被当作它的取值跳过——否则目录目标展开拿不到源，同一绕过换个拼写即可复现。
+      const copyInlineDestination = runCommand('Copy-Item -Destination:.specs/' + CHANGE_ID + '/ /tmp/KNOWN-ISSUES.md');
+      assertExit(copyInlineDestination, 2);
+      assertOut(copyInlineDestination, 'archive 相位');
+      // 非 KI 拷贝同一目录、同一形态 → 白名单行为不变（放行）
+      assertExit(runCommand('cp /tmp/notes.txt .specs/' + CHANGE_ID + '/'), 0);
+      // ⑤d Copy-Item 的 -Path / -LiteralPath 是**源**（不是写入目标）：命名源与 -Destination 配对后
+      // 同样展开为有效文件目标（review 相位拒；cp 行为不变，非 KI 拷贝不受影响）。
+      kiState('review');
+      const copyNamedPath = runCommand('Copy-Item -Path /tmp/KNOWN-ISSUES.md -Destination .specs/' + CHANGE_ID + '/');
+      assertExit(copyNamedPath, 2);
+      assertOut(copyNamedPath, 'archive 相位');
+      const copyNamedLiteralPath = runCommand('Copy-Item -LiteralPath /tmp/KNOWN-ISSUES.md -Destination .specs/' + CHANGE_ID + '/');
+      assertExit(copyNamedLiteralPath, 2);
+      assertOut(copyNamedLiteralPath, 'archive 相位');
+      assertExit(runCommand('Copy-Item -Path /tmp/notes.txt -Destination .specs/' + CHANGE_ID + '/'), 0);
+      kiState('archive');
+      const copyIntoForeignArchive = runCommand('cp /tmp/KNOWN-ISSUES.md .specs/archive/2026-01-02-other-change/');
+      assertExit(copyIntoForeignArchive, 2);
+      assertOut(copyIntoForeignArchive, '父目录');
+      // 本 change 自己的归档目录（已存在）→ 放行（同一判据的恢复面）
+      assertExit(runCommand('cp /tmp/KNOWN-ISSUES.md .specs/archive/2026-01-02-' + CHANGE_ID + '/'), 0);
+      // ⑥ 隔离区：archive 相位按父目录规则放行本 change 的 KI；execute 相位同一目标仍拒
+      const worktreeKi = '.claude/worktrees/agent-x/.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md';
+      assertExit(writeKi(worktreeKi), 0);
+      kiState('execute');
+      const worktreeKiExec = writeKi(worktreeKi);
+      assertExit(worktreeKiExec, 2);
+      assertOut(worktreeKiExec, 'archive 相位');
+      // ⑦ 空闲三种形态放行：无 state / 无 activeChange / completed
+      fs.rmSync(path.join(dir, '.flow-comet', 'flow-comet-state.json'), { force: true });
+      assertExit(writeKi(kiRel), 0);
+      kiState('execute', { activeChange: null });
+      assertExit(writeKi(kiRel), 0);
+      kiState('execute', { status: 'completed', activeChange: null, currentNode: null });
+      assertExit(writeKi(kiRel), 0);
+      // ⑧ 大小写变体按平台：win32/darwin 文件系统不敏感 → 同一实体按 KI 判据拒；其它平台不是 KI 文件
+      kiState('execute');
+      const caseVariant = writeKi('.specs/' + CHANGE_ID + '/known-issues.md');
+      if (process.platform === 'win32' || process.platform === 'darwin') {
+        assertExit(caseVariant, 2);
+        assertOut(caseVariant, 'archive 相位');
+      } else {
+        assertExit(caseVariant, 0);
+      }
+      // ⑨ 恢复：拒后切到 archive 相位，同一路径即可写（恢复只放开本 change 的 KI，别处仍拒）
+      kiState('archive');
+      assertExit(writeKi(kiRel), 0);
+      // ⑩ 登记边界：子代理身份（载荷 agent_id）走身份通道，不经相位白名单 → KI 门不拦
+      const identityKi = runHook(['before_tool'], dir, {
+        tool_name: 'Write',
+        agent_id: 'agent-1',
+        tool_input: { file_path: kiFile(kiRel) },
+      });
+      assertExit(identityKi, 0);
+
       if (issues.length > 0) throw new Error(issues.join(String.fromCharCode(10)));
     },
   },

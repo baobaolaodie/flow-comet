@@ -575,11 +575,15 @@ export const ENTRIES = [
       assertConverge(runGuard(['exit', 'verify', '--apply'], dir));
       // ⑩ archive 出口 → 全部完成（两侧均 NEXT: done）
       assertExit(runGuard(['entry', 'archive'], dir), 0);
-      writeFile(dir, '.specs/archive/2026-08-28-' + CHANGE_ID + '/KNOWN-ISSUES.md', '# 遗留问题\n\n无。\n');
+      writeFile(dir, '.specs/archive/2026-08-28-' + CHANGE_ID + '/KNOWN-ISSUES.md', '# KNOWN-ISSUES\n\n无遗留问题\n');
       appendEvidence('archive', { summary: 'archive complete', lessonsNomination: { scanned: 6, nominated: [], reasonIfNone: '夹具无候选条目' } });
       const res = runGuard(['exit', 'archive', '--apply'], dir);
       assertExit(res, 0);
       assertOut(res, 'NEXT: done');
+      // 活动目录仍在场（夹具未搬目录）→ 位置解析为 active：不得打印 POST-ARCHIVE（它会指向没有遗留
+      // 清单的活动路径）；活动位置的说明保持独立可见。
+      assertNotOut(res, 'POST-ARCHIVE');
+      assertOut(res, 'RECHECK: 出口复核不适用');
       const nextRes = runStateWithProtocol(dir, ['next']);
       assertExit(nextRes, 0);
       assertOut(nextRes, 'NEXT: done');
@@ -966,12 +970,15 @@ export const ENTRIES = [
       assertExit(runGuard(['entry', 'verify'], dir), 0);
       assertConverge(runGuard(['exit', 'verify', '--apply'], dir));
       // ⑩ archive 出口 → 完成（两侧均 NEXT: done）
-      writeFile(dir, '.specs/archive/2026-08-28-' + CHANGE_ID + '/KNOWN-ISSUES.md', '# 遗留问题\n\n无。\n');
+      writeFile(dir, '.specs/archive/2026-08-28-' + CHANGE_ID + '/KNOWN-ISSUES.md', '# KNOWN-ISSUES\n\n无遗留问题\n');
       appendEvidence('archive', { summary: 'archive complete', lessonsNomination: { scanned: 6, nominated: [], reasonIfNone: '夹具无候选条目' } });
       assertExit(runGuard(['entry', 'archive'], dir), 0);
       const resArch = runGuard(['exit', 'archive', '--apply'], dir);
       assertExit(resArch, 0);
       assertOut(resArch, 'NEXT: done');
+      // 活动目录仍在场（夹具未搬目录）：POST-ARCHIVE 只在真正归档后打印，活动位置只给独立的复核说明。
+      assertNotOut(resArch, 'POST-ARCHIVE');
+      assertOut(resArch, 'RECHECK: 出口复核不适用');
       const nextRes = runStateWithProtocol(dir, ['next']);
       assertExit(nextRes, 0);
       assertOut(nextRes, 'NEXT: done');

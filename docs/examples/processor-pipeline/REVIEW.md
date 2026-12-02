@@ -2,7 +2,7 @@
 
 - **Change ID**: processor-pipeline
 - **审查者**: 协调者(基于子代理 Return Contract 与代码状态复核)
-- **总体结论**: 通过(附 2 项 Minor 转待办)
+- **总体结论**: 通过(附 2 项 Minor:1 项转待办 / 1 项接受为已知限制)
 
 ---
 
@@ -89,14 +89,16 @@ stats.percentile(values, p)           processor/stats.py
 
 ### Minor
 
-- **m-1 · percentile 实现与测试分离**:既有 stats-aggregation change 实现 percentile,T04 仅补测试——能力归属跨 change [转待办](后续语义变更时以 stats.py 为准,已在 SUMMARY 记录来源)
-- **m-2 · chunk 的 max_size 仅适用于序列元素**:非序列元素(如 int)调用会抛 TypeError——文档已注明,但调用方误用时错误信息可读性一般 [转待办](可在后续 change 补充类型检查与友好错误)
+- **m-1 · percentile 实现与测试分离**:既有 stats-aggregation change 实现 percentile,T04 仅补测试——能力归属跨 change [升级] [转待办]
+  用户裁决:接受延期 — 下一次统计相关改动时首修,期间以 stats.py 实现为准
+- **m-2 · chunk 的 max_size 仅适用于序列元素**:非序列元素(如 int)调用会抛 TypeError——文档已注明,但调用方误用时错误信息可读性一般 [升级]
+  用户裁决:接受不修 — 该约束已文档化,接受为设计取舍
 
 ## 总结
 
 - Critical 项:0
 - Major 项:0
-- Minor 项:2(percentile 实现测试分离 / chunk max_size 类型边界),处置:均转待办(不影响本次交付)
+- Minor 项:2(percentile 实现测试分离 / chunk max_size 类型边界),处置:1 项转待办 / 1 项接受为已知限制(不影响本次交付)
 - 全量回归 101 passed,零破坏
 
 **下一步**: 进入 verify(TEST.md + UAT)

@@ -21,6 +21,7 @@ import {
 } from '../lib/test-helpers.mjs';
 import {
   CHANGE_ID,
+  REPO_ROOT,
   SCRIPTS_DIR,
   TASK_DONE,
   TASK_P1,
@@ -2199,8 +2200,124 @@ export const ENTRIES = [
       // 反向构造（单变量 = 只改名）：照抄上面的改名命令后同一 exit 通过——恢复动作真的可执行。
       fs.renameSync(path.join(dir, '.specs/archive', 'foo-' + CHANGE_ID),
         path.join(dir, '.specs/archive', todayPrefix + '-' + CHANGE_ID));
+      // 子断言（搬后出口复核 · in-place 扩展）：真实搬目录之后，归档目录就是**冻结件**，
+      // exit 用同一 KI 门复核它（同一判据、不同位置——不另写形状 / 来源判定）。四类各一：
+      //   负（来源面判不了：归档 REVIEW 缺席 → fail-closed）→ 补上即通过；
+      //   负（形状）/ 负（来源）→ 每条 BLOCK 且 state 字节零改写（门禁不写盘、不替人 apply）；
+      //   恢复（只改这一处）→ 同一 exit 通过；正 + 提示（--apply 成功 → POST-ARCHIVE；预演不打印）。
+      const archivedDirRel = '.specs/archive/' + todayPrefix + '-' + CHANGE_ID;
+      const archivedKnownIssuesRel = archivedDirRel + '/KNOWN-ISSUES.md';
+      const goodArchivedKnownIssues = '# KNOWN-ISSUES\n\n无遗留问题\n';
+      // 任意非编号 H3 分区（这里是 ### Security）下的模板位置发现：作用域结束判据只认**编号**兄弟子段
+      //（2.0 / 2.1 / 2.3 …），### Security / ### Major 等非编号 H3 与 findings 解析器同口径按分区继续。
+      const securityPartitionReview = '# REVIEW\n\n## 第二轮 · 代码质量审查（6 维衰退风险）\n\n'
+        + '### 2.2 6 维诊断 · 详细发现（4 要素 · 来自 brooks-lint 输出 / 内置回退）\n\n'
+        + '### Security\n\n'
+        + '- **F1 · 分区下的延期**：[升级] [转待办]\n'
+        + '  用户裁决：接受延期 —— 发现 F1：下一 change 首修\n';
+      // F3（出口恢复终点）：搬目录后活动目录已不在，恢复的最后一行必须是**出口**的下一步。门自身的恢复句
+      // 此前写死 --preflight——执行者照最后一行执行会被预检拦住（多一轮往返）。这里把「最后一行给 --apply、
+      // 且全输出不出现 exit archive --preflight」钉在出口 BLOCK 上；预检侧另断言仍给 --preflight
+      // （同一判据、两个终点：终点由调用方给，判据不复制）。
+      const lastLineOf = (view) => view.output.split('\n').filter((line) => line.trim() !== '').pop() ?? '';
+      const assertExitRecoveryUsesApply = (view, label) => {
+        const lastLine = lastLineOf(view);
+        assertTrue(lastLine.includes('exit archive --apply'),
+          label + '：最后一行恢复应给 exit archive --apply，实际: ' + lastLine);
+        assertNotOut(view, 'exit archive --preflight');
+      };
+      const missingArchiveReview = runGuard(['exit', 'archive'], dir);
+      assertExit(missingArchiveReview, 1);
+      assertOut(missingArchiveReview, 'REVIEW.md 不在场');
+      assertExitRecoveryUsesApply(missingArchiveReview, '归档 REVIEW 缺席的出口 BLOCK');
+      writeFile(dir, archivedDirRel + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n- 无\n');
       const resArchivedRenamed = runGuard(['exit', 'archive'], dir);
       assertExit(resArchivedRenamed, 0);
+      // 出口专属恢复行：复核失败时的下一步是「改本 change 自己的归档 KI，重跑 exit archive --apply」。
+      // 门自身的通用恢复随后出现（始终写 --preflight）——cosmetic 重复，属已知取舍（恢复句由门与出口各写一次）。
+      assertOut(resArchivedRenamed, 'RECHECK:');
+      assertOut(resArchivedRenamed, '重跑 exit archive --apply');
+      // 预演不推销交接：不带 --apply 时 POST-ARCHIVE 提示不在场。
+      assertNotOut(resArchivedRenamed, 'POST-ARCHIVE');
+      // 已归档 + 只预检（活动目录已不在）：预检只判活动目录——不得给「在 .specs/<id>/ 创建」的恢复句
+      //（照做会重建活动目录，位置解析活动优先，出口复核转成「不适用」而跳过归档清单复核）；应指向归档
+      // 清单与 exit archive --apply。
+      const archivedPreflight = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(archivedPreflight, 1);
+      assertOut(archivedPreflight, '已归档');
+      assertOut(archivedPreflight, 'exit archive --apply');
+      assertNotOut(archivedPreflight, '在 .specs/' + CHANGE_ID + '/ 创建');
+      // 负例①：归档 KI 形状坏（记录式无遗留）→ BLOCK，state 未 apply（字节零改写 + 身份 / 状态不动）
+      const archivedStateBefore = readStateBytes(dir);
+      writeFile(dir, archivedKnownIssuesRel, '# 遗留问题\n\n无。\n');
+      const archivedShapeBlocked = runGuard(['exit', 'archive', '--apply'], dir);
+      assertExit(archivedShapeBlocked, 1);
+      assertOut(archivedShapeBlocked, '形状不合规');
+      assertOut(archivedShapeBlocked, 'RECHECK:');
+      assertExitRecoveryUsesApply(archivedShapeBlocked, '归档 KI 形状坏的出口 BLOCK');
+      assertStateBytesUnchanged(dir, archivedStateBefore, '出口复核 BLOCK 不得写 state');
+      const archivedBlockedState = JSON.parse(readStateBytes(dir));
+      assertTrue(archivedBlockedState.activeChange === CHANGE_ID,
+        '出口复核 BLOCK 后 activeChange 应保持原值: ' + JSON.stringify(archivedBlockedState.activeChange));
+      assertTrue(archivedBlockedState.status !== 'completed',
+        '出口复核 BLOCK 后不得进入完成态: ' + String(archivedBlockedState.status));
+      // 恢复（单变量 = 只改这一处）：同一 exit 通过
+      writeFile(dir, archivedKnownIssuesRel, goodArchivedKnownIssues);
+      const archivedRestored = runGuard(['exit', 'archive'], dir);
+      assertExit(archivedRestored, 0);
+      // 负例②：归档 KI 来源坏（引用 REVIEW 里不存在的 id）→ 出口侧同一门边界同样拦
+      writeFile(dir, archivedKnownIssuesRel, '# KNOWN-ISSUES\n\n## 遗留清单\n\n- **夹具遗留项**\n'
+        + '  - 来源：REVIEW F9 · [转待办]\n'
+        + '  - 延期理由：夹具延期理由\n'
+        + '  - 再现：夹具再现步骤\n'
+        + '  - 跟进：夹具跟进动作\n');
+      const archivedSourceBlocked = runGuard(['exit', 'archive'], dir);
+      assertExit(archivedSourceBlocked, 1);
+      assertOut(archivedSourceBlocked, '来源不合规');
+      assertOut(archivedSourceBlocked, 'F9');
+      assertExitRecoveryUsesApply(archivedSourceBlocked, '归档 KI 来源坏的出口 BLOCK');
+      writeFile(dir, archivedKnownIssuesRel, goodArchivedKnownIssues);
+      // 搬后 exit 的同一道门也必须看见「### 2.2 详细发现」下严重度分区（### Major）里的发现：模板缺席时
+      // 把分区当结构子段会让 deferred F1 整段消失，KI 写「无遗留问题」就能过覆盖门。
+      writeFile(dir, archivedDirRel + '/REVIEW.md',
+        '# REVIEW\n\n## 第二轮 · 代码质量审查（6 维衰退风险）\n\n'
+        + '### 2.2 6 维诊断 · 详细发现（4 要素 · 来自 brooks-lint 输出 / 内置回退）\n\n'
+        + '### Major\n\n'
+        + '- **F1 · 分区下的延期**：[升级] [转待办]\n'
+        + '  用户裁决：接受延期 —— 发现 F1：下一 change 首修\n');
+      const archivedSeverityScopeBlocked = runGuard(['exit', 'archive'], dir);
+      assertExit(archivedSeverityScopeBlocked, 1);
+      assertOut(archivedSeverityScopeBlocked, '发现区');
+      assertOut(archivedSeverityScopeBlocked, '模板');
+      assertExitRecoveryUsesApply(archivedSeverityScopeBlocked, '归档发现区不可读的出口 BLOCK');
+      writeFile(dir, archivedDirRel + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n- 无\n');
+      // 同一道门对**非编号**分区标题（### Security）同判：作用域只在编号兄弟子段处结束，任意分区标题
+      // 下的 deferred F1 都必须被看见——否则换个分区名（Major → Security）即可逃逸。
+      writeFile(dir, archivedDirRel + '/REVIEW.md', securityPartitionReview);
+      const archivedSecurityScopeBlocked = runGuard(['exit', 'archive'], dir);
+      assertExit(archivedSecurityScopeBlocked, 1);
+      assertOut(archivedSecurityScopeBlocked, '发现区');
+      assertOut(archivedSecurityScopeBlocked, '模板');
+      assertExitRecoveryUsesApply(archivedSecurityScopeBlocked, '归档非编号分区作用域不可读的出口 BLOCK');
+      writeFile(dir, archivedDirRel + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n- 无\n');
+      // 正例 + 提示：--apply 成功 → 归档路径 + 八步要点 + 三条硬边界全部在场，归档照旧收口
+      const archivedApplied = runGuard(['exit', 'archive', '--apply'], dir);
+      assertExit(archivedApplied, 0);
+      assertOut(archivedApplied, 'ALL CHECKS PASSED');
+      assertOut(archivedApplied, 'NEXT: done');
+      assertOut(archivedApplied, 'POST-ARCHIVE: 归档路径 ' + archivedDirRel);
+      assertOut(archivedApplied, '读分支与工作区');
+      assertOut(archivedApplied, '一次载体询问');
+      assertOut(archivedApplied, '不做分支操作');
+      assertOut(archivedApplied, '不修改归档 KI');
+      assertOut(archivedApplied, '不写 state');
+      const archivedAppliedState = JSON.parse(readStateBytes(dir));
+      assertTrue(archivedAppliedState.activeChange === null,
+        '归档出口 --apply 后 activeChange 应为 null: ' + JSON.stringify(archivedAppliedState.activeChange));
+      assertTrue(archivedAppliedState.status === 'completed',
+        '归档出口 --apply 后 status 应为 completed: ' + String(archivedAppliedState.status));
+      // 还原 state：本场景余下段落仍按「归档节点在办」形态跑（预检 / 协议恢复等既有子断言）
+      writeState(dir, st);
 
       // 子断言:结构化预检的**时点分界**。归档产出（.specs/archive/<日期>-<change-id>/）是归档动作
       // 自己的产出位置——归档前连 .specs/archive/ 都不存在，把它报成缺件、还让人「先按上述路径创建」，
@@ -2208,8 +2325,26 @@ export const ENTRIES = [
       // resMissing 守住）。预检只报「归档执行后才会生成」，且报文里的通配符（路径判据语法）必须换成
       // 占位说明——照字面去建带 `*` 的目录同样不可执行。
       fs.rmSync(path.join(dir, '.specs/archive'), { recursive: true, force: true });
+      // 分层：归档产出延后报告与 KI 门是**两件事**。KI 是搬目录前必须在场且合规的**活动目录**输入
+      // （缺它 / 形状坏 / 来源坏 → 搬目录前就 BLOCK），而归档产物是搬目录后的产出（预检只报延后）。
+      // 活动目录里 KI + REVIEW 合规时预检通过且仍打印延后报告；每种坏形态都必须在搬目录前 BLOCK，
+      // 且只修那一处后**同一预检**通过（判据不是「见 KI 就拦」）。
+      const knownIssuesFile = path.join(dir, '.specs', CHANGE_ID, 'KNOWN-ISSUES.md');
+      const goodKnownIssues = '# KNOWN-ISSUES\n\n无遗留问题\n';
+      // 来源门 fail-closed 要求 REVIEW 同时在场；这里给一份「无 [转待办]」的合规 REVIEW
+      // （模板缺席时按既有 legacy 段解析——与 review 出口同一份解析，本场景不另造一份）。
+      const cleanReview = '# REVIEW: 夹具\n\n## 发现\n\n- **F1 · 夹具发现**：[已修]\n';
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', goodKnownIssues);
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', cleanReview);
+      const preflightBytes = readStateBytes(dir);
       const preflightArchive = runGuard(['exit', 'archive', '--preflight'], dir);
       assertExit(preflightArchive, 0);
+      // 三处同屏提示之一：预检通过后把「展示全部 KI + 门结果 → 用户确认 → 搬目录」放到同一屏。
+      // 只多打一行：预检仍是只读（state 字节零改写），仍不改退出码、不替代门禁。
+      assertOut(preflightArchive, 'PRE-MOVE: ');
+      assertOut(preflightArchive, '未搬目录');
+      assertOut(preflightArchive, '用户确认');
+      assertStateBytesUnchanged(dir, preflightBytes, 'exit archive --preflight 通过只多打一行提示（state 字节零改写）');
       assertOut(preflightArchive, '归档执行后才会生成');
       assertOut(preflightArchive, '.specs/archive/<日期>-' + CHANGE_ID + '/KNOWN-ISSUES.md');
       assertNotOut(preflightArchive, 'BLOCKED');
@@ -2217,6 +2352,384 @@ export const ENTRIES = [
       const wildcardLines = preflightArchive.output.split('\n').filter((line) => line.includes('*'));
       assertTrue(wildcardLines.length === 0,
         '预检报文不得打印含通配符的路径（判据语法漏进了给人读的路径）:\n' + wildcardLines.join('\n'));
+      // 子断言（三处同屏提示 · in-place 扩展）：next 路由到 archive、record archive 成功、
+      // exit archive --preflight 通过，各打印一行把下一步说清的提示（PREFLIGHT: / PRE-MOVE:）。三条命令都
+      // 只多打一行：退出码不变（0）、不写 state（字节断言与上面的预检同形）、不替代门禁。
+      // 路由到 archive 需要「前序节点全部完成」的产物面，故只在本次子断言内临时补上、用完即删——本场景
+      // 后面按活动目录里的 SUMMARY 份数核对归档提名，多一份就会改变那条判定。
+      const promptFixture = {
+        'CHANGE.md': '# CHANGE\n\n## Why（为什么做）\n\n夹具\n',
+        'REQUIREMENT.md': '# REQUIREMENT\n\n## 验收准则（AC）\n\n- 夹具\n',
+        'DESIGN.md': '# DESIGN\n',
+        'TASK.md': '# TASK\n\n<task id="T01" parallel="false" status="done"><action>夹具</action>'
+          + '<write_files>src/a.mjs</write_files><verify>node --check src/a.mjs</verify><done>夹具</done></task>\n',
+        'T01-SUMMARY.md': '# SUMMARY: T01 - 夹具\n',
+        'TEST.md': '# TEST\n',
+        'UAT.md': '# UAT\n',
+      };
+      const removePromptFixture = () => {
+        for (const name of Object.keys(promptFixture)) {
+          fs.rmSync(path.join(dir, '.specs', CHANGE_ID, name), { force: true });
+        }
+      };
+      for (const [name, content] of Object.entries(promptFixture)) {
+        writeFile(dir, '.specs/' + CHANGE_ID + '/' + name, content);
+      }
+      // 提示把「先编 KI → 预检（主判点，只读）→ 展示 + 用户确认 → 搬目录」说在同一行；命令文本与 next
+      // 的其余输出同源（scriptCommand 单一实现），不是手拼的裸脚本名。
+      const nextBytes = readStateBytes(dir);
+      const nextArchive = runState(['next'], dir);
+      assertExit(nextArchive, 0);
+      assertOut(nextArchive, 'NODE: archive');
+      assertOut(nextArchive, 'PREFLIGHT: 归档流程');
+      assertOut(nextArchive, '先编 KNOWN-ISSUES.md');
+      assertOut(nextArchive, '用户确认');
+      const archivePreflightCommand = (nextArchive.output.match(/PREFLIGHT: .*?运行 (node .+?) 做主判点/) ?? [])[1];
+      assertTrue(typeof archivePreflightCommand === 'string',
+        'next 的 archive PREFLIGHT 行缺可解析的平台化命令:\n' + nextArchive.output);
+      assertEqual(archivePreflightCommand, scriptCommand({
+        scriptsDir: SCRIPTS_DIR, runRoot: dir, script: 'workflow-guard.mjs', args: ['exit', 'archive', '--preflight'],
+      }), 'archive 的 PREFLIGHT 命令须走 scriptCommand 单一实现');
+      // execute 家族的既有 PREFLIGHT 行语义不变：归档行不是它的另一种说法。
+      assertNotOut(nextArchive, '做结构预检（只跑结构性门禁');
+      assertStateBytesUnchanged(dir, nextBytes, 'next 的归档路由提示是只读输出面（不得写 state）');
+      // 负向①：非 archive 路由不出现这两类 archive 专属行——去掉 UAT 后路由落到 verify（同一夹具、单变量）。
+      const routedState = readStateBytes(dir);
+      fs.rmSync(path.join(dir, '.specs', CHANGE_ID, 'UAT.md'));
+      const nextNonArchive = runState(['next'], dir);
+      assertExit(nextNonArchive, 0);
+      assertOut(nextNonArchive, 'NODE: verify');
+      assertNotOut(nextNonArchive, 'PREFLIGHT: ');
+      assertNotOut(nextNonArchive, 'PRE-MOVE: ');
+      // 产物推导会把 state.currentNode 校正到 verify（next 的既有行为，不是提示的副作用）——还原夹具态。
+      writeState(dir, JSON.parse(routedState));
+      writeFile(dir, '.specs/' + CHANGE_ID + '/UAT.md', promptFixture['UAT.md']);
+      // 负向②：非 archive 的 record 成功（尾部视图真的打印 NEXT:）不出现 PRE-MOVE——把 state 切到 review
+      // 态并声明它的技能标记，否则节点顺序门禁会在尾部视图之前拦下，测到的就不是那条路径。
+      const reviewSkillTargets = writeNodeDeclarationMarkers(dir, 'review');
+      const reviewNoticeState = JSON.parse(readStateBytes(dir));
+      reviewNoticeState.currentNode = 'review';
+      reviewNoticeState.enteredNodes = ['review'];
+      reviewNoticeState.evidence = {};
+      writeState(dir, reviewNoticeState);
+      const recordReview = runState(['record', 'review', '{"summary":"夹具评审"}'], dir);
+      assertExit(recordReview, 0);
+      assertOut(recordReview, 'EVIDENCE: review');
+      assertNotOut(recordReview, 'PRE-MOVE: ');
+      for (const skill of reviewSkillTargets) {
+        fs.rmSync(path.join(dir, '.specs', CHANGE_ID, '.skill-loads', 'review-' + skill + '.json'), { force: true });
+      }
+      // 正例②：record archive 成功 → PRE-MOVE（追加在既有尾部视图之后；退出码仍 0）。本场景早先把
+      // 活动目录搬进归档再删掉，声明标记随之消失——record 的前置门要求本节点声明，故这里重写一份，
+      // 用完删除（余下段落按「无标记」的基线形态跑）。
+      const archiveSkillTargets = writeNodeDeclarationMarkers(dir, 'archive');
+      const archiveNoticeState = JSON.parse(readStateBytes(dir));
+      archiveNoticeState.currentNode = 'archive';
+      archiveNoticeState.enteredNodes = ['archive'];
+      writeState(dir, archiveNoticeState);
+      const recordArchive = runState(['record', 'archive', '{"summary":"夹具归档"}'], dir);
+      assertExit(recordArchive, 0);
+      assertOut(recordArchive, 'EVIDENCE: archive');
+      assertOut(recordArchive, 'PRE-MOVE: ');
+      assertOut(recordArchive, '展示全部 KI');
+      assertOut(recordArchive, '用户确认');
+      assertOut(recordArchive, '重跑预检');
+      for (const skill of archiveSkillTargets) {
+        fs.rmSync(path.join(dir, '.specs', CHANGE_ID, '.skill-loads', 'archive-' + skill + '.json'), { force: true });
+      }
+      // 负向③：非 archive 的预检通过不出现 PRE-MOVE（archive 专属行）
+      const preflightReview = runGuard(['exit', 'review', '--preflight'], dir);
+      assertExit(preflightReview, 0);
+      assertOut(preflightReview, 'ALL CHECKS PASSED');
+      assertNotOut(preflightReview, 'PRE-MOVE: ');
+      // 还原：临时产物与 state 都不留在场景夹具里（余下段落仍按「归档节点在办」形态跑）。
+      removePromptFixture();
+      writeState(dir, st);
+      // 正例（来源三形态真的可放行）：REVIEW 的 [转待办] + 裁决 → KI 的 REVIEW <id> · [转待办]；已知限制
+      // 四类 + 接受裁决 → 通过。两条正例同时是下面负例的对照形态。
+      const deferredReview = '# REVIEW: 夹具\n\n## 发现\n\n'
+        + '- **G1 · 夹具延期发现**：[升级] [转待办]\n'
+        + '  用户裁决：接受延期 —— 发现 G1：下一 change 首修\n';
+      const knownIssuesWithSource = (sourceLine) => '# KNOWN-ISSUES\n\n## 遗留清单\n\n- **夹具遗留项**\n'
+        + '  - 来源：' + sourceLine + '\n'
+        + '  - 延期理由：夹具延期理由\n'
+        + '  - 再现：夹具再现步骤\n'
+        + '  - 跟进：夹具跟进动作\n';
+      const deferredKnownIssues = knownIssuesWithSource('REVIEW G1 · [转待办]');
+      const limitKnownIssues = knownIssuesWithSource(
+        '已知限制 · 平台限制（用户裁决：接受为已知限制 — 仅 Windows 上不适用）');
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', deferredKnownIssues);
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', deferredReview);
+      const deferredKnownIssuesPre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(deferredKnownIssuesPre, 0);
+      assertOut(deferredKnownIssuesPre, 'ALL CHECKS PASSED');
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', limitKnownIssues);
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', cleanReview);
+      const limitKnownIssuesPre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(limitKnownIssuesPre, 0);
+      assertOut(limitKnownIssuesPre, 'ALL CHECKS PASSED');
+      // 每条坏形态：写 → 预检 BLOCK（点名文件 / 段 / 字段 / 来源）→ 反向构造（只修这一处）→ 同一预检
+      // 通过。单变量对照因此落在「同一夹具、同一命令、只改 KI / REVIEW 内容」上，而不是换一套夹具。
+      const expectKnownIssuesBlocked = ({ ki = goodKnownIssues, review = cleanReview, keywords }) => {
+        writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', ki);
+        writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', review);
+        const blocked = runGuard(['exit', 'archive', '--preflight'], dir);
+        assertExit(blocked, 1);
+        for (const keyword of keywords) assertOut(blocked, keyword);
+        // 反向对照：同一条恢复句在搬目录前（预检侧）仍给 --preflight——终点按调用方给，不是全局改词。
+        assertTrue(lastLineOf(blocked).includes('exit archive --preflight'),
+          '预检 BLOCK 的最后一行恢复应仍给 exit archive --preflight，实际: ' + lastLineOf(blocked));
+        writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', goodKnownIssues);
+        writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', cleanReview);
+        const restored = runGuard(['exit', 'archive', '--preflight'], dir);
+        assertExit(restored, 0);
+        assertOut(restored, 'ALL CHECKS PASSED');
+      };
+      // ① 缺 KI：搬目录前必须先编好（缺 KI 即 BLOCK）
+      fs.rmSync(knownIssuesFile);
+      const missingKnownIssues = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(missingKnownIssues, 1);
+      assertOut(missingKnownIssues, 'KNOWN-ISSUES.md 不在场');
+      assertTrue(lastLineOf(missingKnownIssues).includes('exit archive --preflight'),
+        '缺 KI 的预检 BLOCK 最后一行仍应给 exit archive --preflight，实际: ' + lastLineOf(missingKnownIssues));
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', goodKnownIssues);
+      assertExit(runGuard(['exit', 'archive', '--preflight'], dir), 0);
+      // ② 空文件 ③ 记录式无遗留（# 遗留问题 + 无。）④ 记录段 ⑤ 文件头元信息 ⑥ 条目缺字段
+      // ⑦ 使用说明 在遗留清单之前
+      expectKnownIssuesBlocked({ ki: '', keywords: ['形状不合规', '文件为空'] });
+      expectKnownIssuesBlocked({ ki: '# 遗留问题\n\n无。\n', keywords: ['形状不合规', '文件头只允许 H1'] });
+      expectKnownIssuesBlocked({
+        ki: '# KNOWN-ISSUES\n\n## 记录\n\n- 2026-08-01 把本 change 搬进归档\n',
+        keywords: ['形状不合规', '记录段', '## 记录'],
+      });
+      expectKnownIssuesBlocked({
+        ki: '# KNOWN-ISSUES\n\n- **Change ID**: ' + CHANGE_ID
+          + '\n- **归档日期**: 2026-08-01\n\n## 遗留清单\n\n无遗留问题\n',
+        keywords: ['形状不合规', '文件头只允许 H1', 'Change ID'],
+      });
+      expectKnownIssuesBlocked({
+        ki: '# KNOWN-ISSUES\n\n## 遗留清单\n\n- **夹具遗留项**\n'
+          + '  - 来源：已知限制 · 平台限制（用户裁决：接受为已知限制 — 夹具）\n'
+          + '  - 延期理由：夹具\n  - 再现：夹具\n',
+        keywords: ['形状不合规', '缺字段「跟进」'],
+      });
+      expectKnownIssuesBlocked({
+        ki: '# KNOWN-ISSUES\n\n## 使用说明\n\n- 先把遗留清单定稿\n\n## 遗留清单\n\n无遗留问题\n',
+        keywords: ['形状不合规', '使用说明', '之后'],
+      });
+      // ⑧ 来源：不存在的 id / 已修的 id / 缺 [升级] 承接与裁决 / 已知限制类别不合规 /
+      //    已知限制无裁决 / REVIEW 的 [转待办] 未覆盖到 KI
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('REVIEW F9 · [转待办]'),
+        keywords: ['来源不合规', '找不到前导 id', 'F9'],
+      });
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('REVIEW F1 · [转待办]'),
+        keywords: ['来源不合规', '[已修]'],
+      });
+      expectKnownIssuesBlocked({
+        ki: deferredKnownIssues,
+        review: '# REVIEW: 夹具\n\n## 发现\n\n- **G1 · 夹具延期发现**：[转待办]\n',
+        keywords: ['来源不合规', '接受延期'],
+      });
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('已知限制 · 性能问题（用户裁决：接受为已知限制 — 夹具）'),
+        keywords: ['来源不合规', '类别不合规'],
+      });
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('已知限制 · 平台限制'),
+        keywords: ['来源不合规', '接受为已知限制'],
+      });
+      expectKnownIssuesBlocked({
+        ki: goodKnownIssues,
+        review: deferredReview,
+        keywords: ['来源不合规', '没有以', 'G1'],
+      });
+      // ⑨ 收紧形态（协调者复核出的 fail-open）：只写 H1（无短语、无遗留清单）此前会放行——「没写」不等于
+      //    「没有遗留」；无遗留短语只认两种逐字形态（句号变体 / 英文小写都不算）；来源分隔符只认 ·。
+      expectKnownIssuesBlocked({ ki: '# KNOWN-ISSUES\n', keywords: ['形状不合规', '缺合法形态'] });
+      expectKnownIssuesBlocked({ ki: '# KNOWN-ISSUES\n\n\n', keywords: ['形状不合规', '缺合法形态'] });
+      expectKnownIssuesBlocked({
+        ki: '# KNOWN-ISSUES\n\n无遗留问题。\n',
+        keywords: ['形状不合规', '文件头只允许 H1', '无遗留问题。'],
+      });
+      expectKnownIssuesBlocked({
+        ki: '# KNOWN-ISSUES\n\nno known leftover issues\n',
+        keywords: ['形状不合规', '文件头只允许 H1'],
+      });
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('REVIEW F1 • [转待办]'),
+        keywords: ['来源不合规', '不是合法形态'],
+      });
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('已知限制 • 平台限制（用户裁决：接受为已知限制 — 夹具）'),
+        keywords: ['来源不合规', '不是合法形态'],
+      });
+      // 正例（逐字形态与非 — 的裁决分隔符都必须真的放行，否则「收紧」会变成全拦）：
+      // ① 英文逐字形态；② 已知限制裁决用「，」分隔结果与理由。
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', '# KNOWN-ISSUES\n\nNo known leftover issues\n');
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', cleanReview);
+      const englishKnownIssuesPre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(englishKnownIssuesPre, 0);
+      assertOut(englishKnownIssuesPre, 'ALL CHECKS PASSED');
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md',
+        knownIssuesWithSource('已知限制 · 平台限制，用户裁决：接受为已知限制，仅 Windows 上不适用'));
+      const commaAdjudicationPre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(commaAdjudicationPre, 0);
+      assertOut(commaAdjudicationPre, 'ALL CHECKS PASSED');
+      // ---------- 归档门收紧口径（in-place 扩展）----------
+      // ⑩ 清单段存在时必须逐条四字段：「无遗留问题」只写在文件头（没有清单段的形态）——段内写它不得
+      // 跳过条目校验（否则「清单段 + 一句无遗留」比「清单段为空」更宽松）。
+      expectKnownIssuesBlocked({
+        ki: '# KNOWN-ISSUES\n\n## 遗留清单\n\n无遗留问题\n',
+        keywords: ['形状不合规', '遗留清单', '无遗留问题'],
+      });
+      expectKnownIssuesBlocked({
+        ki: '# KNOWN-ISSUES\n\n## 遗留清单\n\n无遗留问题\nNo known leftover issues\n',
+        keywords: ['形状不合规', '遗留清单'],
+      });
+      // ⑪ 已知限制裁决的分隔符必须是真分隔符：字符类里的连字符曾构成范围，把「接受为已知限制无需跟进」
+      // 的第一个汉字当成分隔符（理由从第二个汉字开始）。无分隔符必须拒；文档化分隔符仍放行（冒号形态）。
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('已知限制 · 平台限制（用户裁决：接受为已知限制无需跟进）'),
+        keywords: ['来源不合规', '接受为已知限制'],
+      });
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md',
+        knownIssuesWithSource('已知限制 · 平台限制（用户裁决：接受为已知限制：仅本机适用）'));
+      const colonAdjudicationPre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(colonAdjudicationPre, 0);
+      assertOut(colonAdjudicationPre, 'ALL CHECKS PASSED');
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', goodKnownIssues);
+      // ⑫ 归档侧「接受不修」与 review 出口同一判据：结果匹配 + 非空理由（块内 / 独立段落两处都支持）；
+      // 只有前缀、没有理由的裁决不得放行（review 出口拒绝同一记录，归档此前只看前缀）。
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('REVIEW N1 · [升级]'),
+        review: '# REVIEW: 夹具\n\n## 发现\n\n### Major\n\n- **N1 · 接受不修的升级项**：[升级]\n'
+          + '  用户裁决：接受不修 —\n',
+        keywords: ['来源不合规', '接受不修', '理由'],
+      });
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', knownIssuesWithSource('REVIEW N1 · [升级]'));
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md',
+        '# REVIEW: 夹具\n\n## 发现\n\n### Major\n\n- **N1 · 接受不修的升级项**：[升级]\n'
+        + '  用户裁决：接受不修 — 该问题属外部平台限制，接受现状\n');
+      const noFixInlinePre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(noFixInlinePre, 0);
+      assertOut(noFixInlinePre, 'ALL CHECKS PASSED');
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', knownIssuesWithSource('REVIEW N2 · [升级]'));
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md',
+        '# REVIEW: 夹具\n\n## 发现\n\n### Major\n\n- **N2 · 独立段落裁决的升级项**：[升级]\n\n'
+        + '- 用户裁决：接受不修 — 发现 N2：该问题属外部平台限制，接受现状\n');
+      const noFixParagraphPre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(noFixParagraphPre, 0);
+      assertOut(noFixParagraphPre, 'ALL CHECKS PASSED');
+      // ⑬ 归档索引与 review 出口同一 id 口径：F1-2 不是前导 id → 引用 F1 的来源找不到发现
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('REVIEW F1 · [升级]'),
+        review: '# REVIEW: 夹具\n\n## 发现\n\n### Major\n\n- **F1-2 · 带后缀的非法 id**：[升级]\n'
+          + '  用户裁决：接受不修 — 该问题属外部平台限制，接受现状\n',
+        keywords: ['来源不合规', '找不到前导 id', 'F1'],
+      });
+      // ⑭ 处置标记互相矛盾（[已修] 与 [升级]/[转待办] 同行）→ 归档点名该发现，不得按其中一种处置放行
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('REVIEW F1 · [升级]'),
+        review: '# REVIEW: 夹具\n\n## 发现\n\n### Major\n\n- **F1 · 同行双处置项**：[已修] [升级]\n'
+          + '  用户裁决：接受不修 — 该问题属外部平台限制，接受现状\n',
+        keywords: ['来源不合规', '处置', 'F1 · 同行双处置项'],
+      });
+      // ⑭b 标题只含 id 时按完整 token 绑定：标题 "F1" 是 "F10" 的子串，裸 includes 会让只点名 F10
+      // 的裁决顺带清掉 F1 的缺裁决（归档侧与 review 出口共用同一判据）。
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('REVIEW F1 · [升级]'),
+        review: '# REVIEW: 夹具\n\n## 发现\n\n### Major\n\n- **F1**：[升级]\n- **F10**：[升级]\n\n'
+          + '- 用户裁决：接受不修 — 发现 F10：可接受\n',
+        keywords: ['来源不合规', '接受不修'],
+      });
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', knownIssuesWithSource('REVIEW F1 · [升级]'));
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md',
+        '# REVIEW: 夹具\n\n## 发现\n\n### Major\n\n- **F1**：[升级]\n- **F10**：[升级]\n\n'
+        + '- 用户裁决：接受不修 — 发现 F10：可接受\n\n- 用户裁决：接受不修 — 发现 F1：可接受\n');
+      const bareIdAdjudicatedPre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(bareIdAdjudicatedPre, 0);
+      assertOut(bareIdAdjudicatedPre, 'ALL CHECKS PASSED');
+      // ⑮ 发现区作用域不可读（上游 REVIEW 模板缺席）而发现写在模板位置 → 覆盖判不了：BLOCK 并给
+      // 模板恢复指引。三种形态：列表项直属 2.2 / 严重度分区（### Major）/ 任意非编号分区（### Security）
+      // ——后两者与正常 findings 解析器的分区语义一致；作用域结束判据只认**编号**兄弟子段
+      //（2.0 / 2.1 / 2.3 …），其它非编号 H3 一律按分区继续计数。作用域可读时同一 REVIEW 走来源门报
+      // 覆盖缺口，补齐 KI 后放行（模板在场时真解析）。
+      const templatePositionReview = '# REVIEW: 夹具\n\n## 第二轮 · 代码质量审查（6 维衰退风险）\n\n'
+        + '### 2.2 6 维诊断 · 详细发现（4 要素 · 来自 brooks-lint 输出 / 内置回退）\n\n'
+        + '- **F1 · 模板位置的延期**：[升级] [转待办]\n'
+        + '  用户裁决：接受延期 —— 发现 F1：下一 change 首修\n';
+      const severityPartitionReview = '# REVIEW: 夹具\n\n## 第二轮 · 代码质量审查（6 维衰退风险）\n\n'
+        + '### 2.2 6 维诊断 · 详细发现（4 要素 · 来自 brooks-lint 输出 / 内置回退）\n\n'
+        + '### Major\n\n'
+        + '- **F1 · 分区内的延期**：[升级] [转待办]\n'
+        + '  用户裁决：接受延期 —— 发现 F1：下一 change 首修\n';
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', goodKnownIssues);
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', templatePositionReview);
+      const unreadableScopePre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(unreadableScopePre, 1);
+      assertOut(unreadableScopePre, '发现区');
+      assertOut(unreadableScopePre, '模板');
+      assertOut(unreadableScopePre, 'flow-kit/templates/REVIEW.md');
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', severityPartitionReview);
+      const severityScopePre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(severityScopePre, 1);
+      assertOut(severityScopePre, '发现区');
+      assertOut(severityScopePre, '模板');
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', securityPartitionReview);
+      const securityScopePre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(securityScopePre, 1);
+      assertOut(securityScopePre, '发现区');
+      assertOut(securityScopePre, '模板');
+      // 反方向（判别力）：编号兄弟子段（### 2.3）结束作用域——其下的加粗条目不属于发现区，不得因
+      // 「永不出作用域」的过度修复而被计入并误拦。
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md',
+        '# REVIEW: 夹具\n\n## 第二轮 · 代码质量审查（6 维衰退风险）\n\n'
+        + '### 2.2 6 维诊断 · 详细发现（4 要素 · 来自 brooks-lint 输出 / 内置回退）\n\n'
+        + '### 2.3 架构依赖图（大型 change · 来自 /brooks-audit）\n\n'
+        + '- **F9 · 其它段落的条目**：[已修]\n');
+      const siblingEndsScopePre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(siblingEndsScopePre, 0);
+      assertOut(siblingEndsScopePre, 'ALL CHECKS PASSED');
+      const repoReviewTemplate = path.join(REPO_ROOT, 'flow-kit', 'templates', 'REVIEW.md');
+      if (!fs.existsSync(repoReviewTemplate)) {
+        // 安装副本 / 非权威源检出没有 vendored 模板：可读作用域分支结构性缺席，显式可见（未验证 ≠ 通过）。
+        console.log('SKIP: 22 的可读作用域子断言（' + repoReviewTemplate + ' 缺席——本检出无 vendored REVIEW 模板）');
+      } else {
+        writeFile(dir, 'flow-kit/templates/REVIEW.md', fs.readFileSync(repoReviewTemplate, 'utf8'));
+        // 可读作用域 · ### Major 分区
+        writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', goodKnownIssues);
+        writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', severityPartitionReview);
+        const readableScopePre = runGuard(['exit', 'archive', '--preflight'], dir);
+        assertExit(readableScopePre, 1);
+        assertOut(readableScopePre, '来源不合规');
+        assertOut(readableScopePre, 'F1');
+        writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md',
+          knownIssuesWithSource('REVIEW F1 · [转待办]'));
+        const readableScopeCoveredPre = runGuard(['exit', 'archive', '--preflight'], dir);
+        assertExit(readableScopeCoveredPre, 0);
+        assertOut(readableScopeCoveredPre, 'ALL CHECKS PASSED');
+        // 可读作用域 · ### Security 非编号分区（同一判据，不因分区标题不同而异）
+        writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', goodKnownIssues);
+        writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', securityPartitionReview);
+        const readableSecurityPre = runGuard(['exit', 'archive', '--preflight'], dir);
+        assertExit(readableSecurityPre, 1);
+        assertOut(readableSecurityPre, '来源不合规');
+        assertOut(readableSecurityPre, 'F1');
+        writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md',
+          knownIssuesWithSource('REVIEW F1 · [转待办]'));
+        const readableSecurityCoveredPre = runGuard(['exit', 'archive', '--preflight'], dir);
+        assertExit(readableSecurityCoveredPre, 0);
+        assertOut(readableSecurityCoveredPre, 'ALL CHECKS PASSED');
+        fs.rmSync(path.join(dir, 'flow-kit'), { recursive: true, force: true });
+      }
+      // 全部修好（最后一次反向构造）：同一预检通过
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', goodKnownIssues);
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', cleanReview);
+      const knownIssuesRecovered = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(knownIssuesRecovered, 0);
+      assertOut(knownIssuesRecovered, 'ALL CHECKS PASSED');
       // 反过度修复锚:同一夹具下空 change 的 open 预检照旧 BLOCK——放宽只落在「归档产出」这一类路径上，
       // 其他节点声明的缺件判据一字不动。
       const preflightOpen = runGuard(['exit', 'open', '--preflight'], dir);

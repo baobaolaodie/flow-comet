@@ -106,12 +106,14 @@ guard 校验见 workflow-guard.mjs 的 review 出口门禁（发现区处置标�
 
 9. **Disposition markers (problem-handling principle)**: Every finding entry in the `## 发现` section of REVIEW.md — including Minor — must carry a **disposition marker** so findings never silently disappear after being recorded:
    - `[已修]` — fixed via a fix task (linked in the entry)
-   - `[升级]` — escalated to the user for a decision (accept + reason recorded)
+   - `[升级]` — escalated to the user for a decision（用户裁决三选一，见下方「三结果」门）
    - `[转待办]` — deferred to `.specs/<change-id>/KNOWN-ISSUES.md` at archive time；**延期在任何严重度上都是用户决策点**
-   - **`[转待办]` 一律需用户裁决（Major 与 Minor 同一标准）**：延期不是 reviewer 能自行给出的处置。reviewer 须先标 `[升级]` 等用户裁决；用户接受延期后，在同段、文末或单独段落记录「用户裁决：接受延期」并指向该条目（由 `[升级]` 承接），方可标 `[转待办]`——单独段落与发现条目以空行分隔、可位于发现区中间，位置不限（guard 按独立段落匹配，不要求位于文末）。review exit 结构校验：条目标 `[转待办]` 而缺上述记录 → 一律 BLOCKED（同一形态一个判级）；`[升级]` / `[已修]` 的条目直接放行。
+   - **`[转待办]` 一律需用户裁决（Major 与 Minor 同一标准）**：延期不是 reviewer 能自行给出的处置。reviewer 须先标 `[升级]` 等用户裁决；用户接受延期后，在同段、文末或单独段落记录「用户裁决：接受延期」并指向该条目（由 `[升级]` 承接），方可标 `[转待办]`——单独段落与发现条目以空行分隔、可位于发现区中间，位置不限（guard 按独立段落匹配，不要求位于文末）。review exit 结构校验：条目标 `[转待办]` 而缺上述记录 → 一律 BLOCKED（同一形态一个判级）；`[已修]` 的条目直接放行（`[升级]` 另有下方「三结果」门——它不是终局状态）。
+   - **`[升级]` 须有用户裁决「三选一（要求修复 / 接受延期 / 接受不修）」且结果与处置一致**：每条 `[升级]` 都要有 `用户裁决：<要求修复 | 接受延期 | 接受不修> — <非空理由>`，写在条目块内（与条目标题之间不留空行）或与条目以空行分隔的独立段落；结果与处置的对应是死的——**要求修复** → 条目改 `[已修]`（或追加 Fix 任务并在 review 出口前修完；出口时仍 `[升级]` → BLOCKED）；**接受延期** → 条目改 `[转待办]`（仍走上面那条延期门：`[升级]` 承接 + 裁决记录）；**接受不修** → 条目保留 `[升级]`。缺裁决、理由为空、结果与处置不一致 → review 出口 BLOCKED（一次列全，逐条给期望结果）。
+   - **前导 id 门**：处置为 `[转待办]` / `[升级]` 的发现，标题的第一个 token 必须是 id（形态 F1 / F-1 / m-1 / R1，大小写与连字符归一）；无 id → review 出口 BLOCKED——归档遗留清单的来源行只能写 `REVIEW <id> · [转待办|升级]`，没有 id 的来源根本对不回发现。`[已修]` 不要求 id；严重度标签写在 id 之前（`[Major] F1 · 标题`）不算前导 id（前导即第一个 token）。
    - **Minor 的判据（五条全中才算 Minor，否则按 Major 处理）**：① 不改变任何行为与输出；② 不影响任何对外 / 对用户的表述（文档、报文、CHANGELOG）；③ 不新增或保留第二份等价实现；④ 不削弱任何断言或测试判别力；⑤ 不涉及跨平台 / 分发形态。**不满足任一条即按 Major 处理**——举证责任在「判 Minor」的一侧，不在「判 Major」的一侧。每条判为 Minor 的发现都必须带一行判定理由，形态固定为 `判 Minor：<一句话理由，对应①~⑤>`，写在条目块内、与条目标题之间不留空行，**与处置标记无关**（`[已修]` / `[升级]` / `[转待办]` 一律要：理由落在判定当时，而不是延期时再补）；缺该行 → 一律 BLOCKED（同一形态一个判级）。
    - **修复回路内不得延期**：在一次修复回路里新发现的条目，只能是 `[已修]` 或 `[升级]`（交用户裁决）——即使该条目已有用户裁决的延期记录在场，也不得把修复回路新增的发现标 `[转待办]`。回路是「把本轮引入的问题收干净」的窗口，不是继续开新账的入口。
-   The exit guard structurally checks these markers on the findings area: a missing marker **blocks** the exit. Add markers to clear it.
+   The exit guard structurally checks these markers on the findings area: a missing marker **blocks** the exit; the same gate also checks each `[升级]` for its three-way ruling (结果与处置一致) and each `[转待办]` / `[升级]` finding for its leading id. Add markers and rulings to clear it.
 
 The full review protocol, templates, and checklists are in:
 - `flow-kit/prompts/6-review.md` (REVIEW phase)
@@ -121,7 +123,7 @@ The full review protocol, templates, and checklists are in:
 
 This node is truly done when:
 - `.specs/<change-id>/REVIEW.md` exists with all 3 mandatory rounds completed.
-- Every finding has a severity label, file:line reference, and a disposition marker (`[已修]` / `[升级]` / `[转待办]`); every `[转待办]` has a recorded user ruling, and every Minor carries its `判 Minor：` reason line.
+- Every finding has a severity label, file:line reference, and a disposition marker (`[已修]` / `[升级]` / `[转待办]`); every `[转待办]` has a recorded user ruling, every `[升级]` carries a 三选一 ruling consistent with its disposition, every `[转待办]` / `[升级]` finding starts with an id (F1 / F-1 / m-1 / R1), and every Minor carries its `判 Minor：` reason line.
 - All Critical items are either fixed (fix tasks generated) or explicitly accepted with user confirmation.
 - 0 unacknowledged Critical items remain.
 - TEST.md 5-round pyramid completeness has been verified.

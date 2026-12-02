@@ -1994,13 +1994,24 @@ export const ENTRIES = [
       const resMinorFixedOk = runGuard(['exit', 'review'], dir);
       assertExit(resMinorFixedOk, 0);
       assertOut(resMinorFixedOk, 'ALL CHECKS PASSED');
-      // [升级] 的 Minor 同形态：缺判据 → BLOCKED；补上 → 放行
+      // [升级] 的 Minor 同形态：Minor 判据门与本 change 新增的 [升级] 三结果门是两件事——缺判据时
+      // 只判据门发声（既有门在前，新门在其后）；补上判据后由三结果门点名缺用户裁决，两个门各自只报
+      // 自己的缺口、不重复；补裁决（接受不修 → 条目保留 [升级]）后同一出口放行。
       writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Minor\n\n- **m-10 · 升级但缺判据的小项**：某处小问题 [升级]\n\n## 结论\n\n通过\n');
       const resMinorEscalated = runGuard(['exit', 'review'], dir);
       assertExit(resMinorEscalated, 1);
       assertOut(resMinorEscalated, 'BLOCKED');
       assertOut(resMinorEscalated, 'm-10 · 升级但缺判据的小项');
+      assertOut(resMinorEscalated, '判 Minor：');
+      assertNotOut(resMinorEscalated, '用户裁决'); // 判据门先命中即退出：三结果门不重复报
       writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Minor\n\n- **m-10 · 升级但缺判据的小项**：某处小问题 [升级]\n  判 Minor：只涉及命名一致性\n\n## 结论\n\n通过\n');
+      const resMinorEscalatedNoRuling = runGuard(['exit', 'review'], dir);
+      assertExit(resMinorEscalatedNoRuling, 1);
+      assertOut(resMinorEscalatedNoRuling, 'BLOCKED');
+      assertOut(resMinorEscalatedNoRuling, '用户裁决');
+      assertOut(resMinorEscalatedNoRuling, 'm-10 · 升级但缺判据的小项');
+      assertNotOut(resMinorEscalatedNoRuling, '判 Minor：'); // 判据门已满足：只有三结果门发声
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Minor\n\n- **m-10 · 升级但缺判据的小项**：某处小问题 [升级]\n  判 Minor：只涉及命名一致性\n  用户裁决：接受不修 — 仅涉及命名一致性，接受现状\n\n## 结论\n\n通过\n');
       const resMinorEscalatedOk = runGuard(['exit', 'review'], dir);
       assertExit(resMinorEscalatedOk, 0);
       assertOut(resMinorEscalatedOk, 'ALL CHECKS PASSED');
@@ -2022,11 +2033,14 @@ export const ENTRIES = [
       assertOut(resMinorDeferredOk, 'ALL CHECKS PASSED');
       // 子断言(R2 覆盖边界)：Major 的任何处置都不受判据门影响——[已修] / [升级] 均不要求
       // 「判 Minor：」行（[转待办] + 用户裁决的 Major 由上面的 F2 覆盖）
-      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n- **F11 · 已修的大项**：某处问题 [已修]\n- **F12 · 升级的大项**：另一处问题 [升级]\n\n## 结论\n\n通过\n');
+      // [升级] 条目须有用户裁决（接受不修 → 保留 [升级]）；裁决写成与条目以空行分隔的独立段落并
+      // 指认该条目是合法位置之一。F11（[已修]）与裁决段落同文档：裁决只指向 F12，不误伤 F11。
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n- **F11 · 已修的大项**：某处问题 [已修]\n- **F12 · 升级的大项**：另一处问题 [升级]\n\n- 用户裁决：接受不修 —— 发现 F12：该问题属外部平台限制，接受现状\n\n## 结论\n\n通过\n');
       const resMajorDisposed = runGuard(['exit', 'review'], dir);
       assertExit(resMajorDisposed, 0);
       assertOut(resMajorDisposed, 'ALL CHECKS PASSED');
       assertNotOut(resMajorDisposed, '判 Minor：');
+      assertNotOut(resMajorDisposed, '用户裁决'); // 裁决已在场：三结果门不发声
       // 子断言:文末用户裁决 + 指向该条目 + [升级] 承接 → 放行
       writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n- **F3 · 文末裁决的延期**：某处问题 [升级] [转待办]\n\n## 用户裁决\n\n- 用户裁决：接受延期 —— 发现 F3（文末裁决的延期）：下一 change 首修。\n\n## 结论\n\n通过\n');
       const resTail = runGuard(['exit', 'review'], dir);
@@ -2091,6 +2105,211 @@ export const ENTRIES = [
       const resMidParagraph = runGuard(['exit', 'review'], dir);
       assertExit(resMidParagraph, 0);
       assertOut(resMidParagraph, 'ALL CHECKS PASSED');
+      // ---------- review 出口新增的两个门（id 门 / [升级] 三结果门）----------
+      // ① id 门：处置为 [转待办] / [升级] 的发现须带前导 id（F1 / F-1 / m-1 / R1 形态）——否则
+      // KNOWN-ISSUES 的来源行（REVIEW <id> · [转待办|升级]）无法对回。裁决写在条目块内，只动 id。
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n- **外部依赖导致的问题**：某处问题 [升级]\n  用户裁决：接受不修 — 该问题属外部平台限制，接受现状\n\n## 结论\n\n通过\n');
+      const resNoFindingId = runGuard(['exit', 'review'], dir);
+      assertExit(resNoFindingId, 1);
+      assertOut(resNoFindingId, 'BLOCKED');
+      assertOut(resNoFindingId, '前导 id');
+      assertOut(resNoFindingId, '外部依赖导致的问题');
+      assertNotOut(resNoFindingId, '缺用户裁决记录'); // 裁决已在场：只有 id 门发声（两门不重复报）
+      // 反向构造（只补 id）：F-1 形态 → 同一出口放行
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n- **F-1 · 外部依赖导致的问题**：某处问题 [升级]\n  用户裁决：接受不修 — 该问题属外部平台限制，接受现状\n\n## 结论\n\n通过\n');
+      const resFindingIdAdded = runGuard(['exit', 'review'], dir);
+      assertExit(resFindingIdAdded, 0);
+      assertOut(resFindingIdAdded, 'ALL CHECKS PASSED');
+      // ② id 必须是标题的第一个 token：严重度标签写在 id 之前不算前导 id → BLOCKED；
+      // 标签移到 id 之后 → 放行（只改标题顺序）。
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n- **[Major] F31 · 标签在前的升级**：某处问题 [升级]\n  用户裁决：接受不修 — 该问题属外部平台限制，接受现状\n\n## 结论\n\n通过\n');
+      const resIdAfterLabel = runGuard(['exit', 'review'], dir);
+      assertExit(resIdAfterLabel, 1);
+      assertOut(resIdAfterLabel, '前导 id');
+      assertOut(resIdAfterLabel, '[Major] F31');
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n- **F31 · [Major] 标签在后的升级**：某处问题 [升级]\n  用户裁决：接受不修 — 该问题属外部平台限制，接受现状\n\n## 结论\n\n通过\n');
+      const resIdBeforeLabel = runGuard(['exit', 'review'], dir);
+      assertExit(resIdBeforeLabel, 0);
+      assertOut(resIdBeforeLabel, 'ALL CHECKS PASSED');
+      // ③ [已修] 不在 id 门覆盖范围内：已修条目不需要 id（它不进入 KNOWN-ISSUES 的来源面）→ 放行
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n- **已修且没有前导 id 的问题**：某处问题 [已修]\n\n## 结论\n\n通过\n');
+      const resFixedNoId = runGuard(['exit', 'review'], dir);
+      assertExit(resFixedNoId, 0);
+      assertOut(resFixedNoId, 'ALL CHECKS PASSED');
+      // ④ [转待办] 同口径：既有延期门已满足（条目块内 [升级] 承接 + 接受延期裁决）时，缺 id 由 id 门
+      // 单独发声；补 id 后同一出口放行（既有门不重新报警，id 门也不重复延期门的问题）。
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n- **外部依赖的延期问题**：[升级] [转待办]\n  用户裁决：接受延期 - 下一 change 首修\n\n## 结论\n\n通过\n');
+      const resDeferredNoId = runGuard(['exit', 'review'], dir);
+      assertExit(resDeferredNoId, 1);
+      assertOut(resDeferredNoId, '前导 id');
+      assertOut(resDeferredNoId, '外部依赖的延期问题');
+      assertNotOut(resDeferredNoId, '缺用户裁决记录');
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n- **F-2 · 外部依赖的延期问题**：[升级] [转待办]\n  用户裁决：接受延期 - 下一 change 首修\n\n## 结论\n\n通过\n');
+      const resDeferredIdAdded = runGuard(['exit', 'review'], dir);
+      assertExit(resDeferredIdAdded, 0);
+      assertOut(resDeferredIdAdded, 'ALL CHECKS PASSED');
+
+      // ⑤ [升级] 三结果门：缺裁决 → BLOCKED（点名条目 + 当前处置 + 期望结果）
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n- **F20 · 无裁决的升级**：某处问题 [升级]\n\n## 结论\n\n通过\n');
+      const resEscalatedNoRuling = runGuard(['exit', 'review'], dir);
+      assertExit(resEscalatedNoRuling, 1);
+      assertOut(resEscalatedNoRuling, 'BLOCKED');
+      assertOut(resEscalatedNoRuling, '用户裁决');
+      assertOut(resEscalatedNoRuling, 'F20 · 无裁决的升级');
+      assertOut(resEscalatedNoRuling, '当前处置 [升级]');
+      assertOut(resEscalatedNoRuling, '缺用户裁决记录');
+      assertOut(resEscalatedNoRuling, '接受不修');
+      // 反向构造（只补裁决）：同一出口放行
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n- **F20 · 无裁决的升级**：某处问题 [升级]\n  用户裁决：接受不修 — 该问题属外部平台限制，接受现状\n\n## 结论\n\n通过\n');
+      const resEscalatedRuled = runGuard(['exit', 'review'], dir);
+      assertExit(resEscalatedRuled, 0);
+      assertOut(resEscalatedRuled, 'ALL CHECKS PASSED');
+      // ⑥ 裁决缺非空理由 → BLOCKED（结果与理由之间的分隔符在场、理由缺失）
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n- **F21 · 裁决无理由的升级**：某处问题 [升级]\n  用户裁决：接受不修 —\n\n## 结论\n\n通过\n');
+      const resRulingNoReason = runGuard(['exit', 'review'], dir);
+      assertExit(resRulingNoReason, 1);
+      assertOut(resRulingNoReason, '缺非空理由');
+      assertOut(resRulingNoReason, 'F21 · 裁决无理由的升级');
+      // ⑦ 裁决结果不是三选一 → BLOCKED
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n- **F22 · 裁决结果非法的升级**：某处问题 [升级]\n  用户裁决：看着办 — 反正先不改\n\n## 结论\n\n通过\n');
+      const resRulingInvalid = runGuard(['exit', 'review'], dir);
+      assertExit(resRulingInvalid, 1);
+      assertOut(resRulingInvalid, '裁决结果非法');
+      assertOut(resRulingInvalid, '三选一');
+      assertOut(resRulingInvalid, 'F22 · 裁决结果非法的升级');
+      // ⑧ 要求修复 + 仍 [升级] → BLOCKED（要求修复的条目应改 [已修]；分隔符用 – 同义）
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n- **F23 · 要求修复的升级**：某处问题 [升级]\n  用户裁决：要求修复 – 本轮修掉\n\n## 结论\n\n通过\n');
+      const resFixRequested = runGuard(['exit', 'review'], dir);
+      assertExit(resFixRequested, 1);
+      assertOut(resFixRequested, '裁决「要求修复」要求条目处置为 [已修]');
+      assertOut(resFixRequested, 'F23 · 要求修复的升级');
+      // ⑨ 要求修复 + [已修] → 通过（结果与处置一致）
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n- **F24 · 要求修复且已修的项**：某处问题 [已修]\n  用户裁决：要求修复 – 本轮已修掉\n\n## 结论\n\n通过\n');
+      const resFixRequestedDone = runGuard(['exit', 'review'], dir);
+      assertExit(resFixRequestedDone, 0);
+      assertOut(resFixRequestedDone, 'ALL CHECKS PASSED');
+      // ⑩ 接受延期 + 仍 [升级] → BLOCKED（接受延期应改 [转待办]；分隔符用 ：同义）
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n- **F25 · 接受延期的升级**：某处问题 [升级]\n  用户裁决：接受延期：下一 change 首修\n\n## 结论\n\n通过\n');
+      const resDeferAccepted = runGuard(['exit', 'review'], dir);
+      assertExit(resDeferAccepted, 1);
+      assertOut(resDeferAccepted, '裁决「接受延期」要求条目处置为 [转待办]');
+      assertOut(resDeferAccepted, 'F25 · 接受延期的升级');
+      // ⑪ 接受不修 + [已修] → BLOCKED（接受不修的条目应保留 [升级]；处置与裁决互相矛盾）
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n- **F26 · 接受不修却已修的项**：某处问题 [已修]\n  用户裁决：接受不修 — 该问题属外部平台限制，接受现状\n\n## 结论\n\n通过\n');
+      const resNoFixYetFixed = runGuard(['exit', 'review'], dir);
+      assertExit(resNoFixYetFixed, 1);
+      assertOut(resNoFixYetFixed, '裁决「接受不修」要求条目保留 [升级]');
+      assertOut(resNoFixYetFixed, 'F26 · 接受不修却已修的项');
+      // ⑫ 接受不修 + 保留 [升级] + 独立段落裁决（逗号分隔符同义）→ 通过
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n- **F27 · 独立段落裁决的升级**：某处问题 [升级]\n\n- 用户裁决：接受不修，发现 F27：该问题属外部平台限制，接受现状\n\n## 结论\n\n通过\n');
+      const resNoFixAccepted = runGuard(['exit', 'review'], dir);
+      assertExit(resNoFixAccepted, 0);
+      assertOut(resNoFixAccepted, 'ALL CHECKS PASSED');
+      assertNotOut(resNoFixAccepted, 'BLOCKED');
+      // 反向构造（只改结果）：同一 F27 条目把结果改成「要求修复」→ 同一出口拦截
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n- **F27 · 独立段落裁决的升级**：某处问题 [升级]\n\n- 用户裁决：要求修复，发现 F27：该问题属外部平台限制，接受现状\n\n## 结论\n\n通过\n');
+      const resNoFixAsFix = runGuard(['exit', 'review'], dir);
+      assertExit(resNoFixAsFix, 1);
+      assertOut(resNoFixAsFix, '裁决「要求修复」要求条目处置为 [已修]');
+
+      // ---------- 与归档同一发现集的两道口径门 ----------
+      // ⑬ 归一 id 唯一：归档按 reviewFindingId 建索引、归一后比较（F1 与 F-1 是同一个 id）——两个
+      // 发现用两种拼写时，归档既拒引用（重复）又要求覆盖（两个 [转待办] 各出现一次），执行者无法靠改
+      // KNOWN-ISSUES 修复。同一发现集（含带 id 的 [已修] 发现）在 review 出口就必须唯一。反向构造只改 id。
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n'
+        + '- **F1 · 重复 id 甲**：某处问题 [已修]\n'
+        + '- **F-1 · 重复 id 乙**：另一处问题 [已修]\n\n## 结论\n\n通过\n');
+      const resDuplicateId = runGuard(['exit', 'review'], dir);
+      assertExit(resDuplicateId, 1);
+      assertOut(resDuplicateId, '重复');
+      assertOut(resDuplicateId, 'F1');
+      assertOut(resDuplicateId, 'F-1');
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n'
+        + '- **F1 · 唯一 id 甲**：某处问题 [已修]\n'
+        + '- **F2 · 唯一 id 乙**：另一处问题 [已修]\n\n## 结论\n\n通过\n');
+      const resUniqueId = runGuard(['exit', 'review'], dir);
+      assertExit(resUniqueId, 0);
+      assertOut(resUniqueId, 'ALL CHECKS PASSED');
+      // ⑭ 裁决指认按**完整 id**：只点名 F10 的裁决不得顺带清掉 F1 的缺裁决（子串匹配的失效形态）。
+      // 反向构造：为 F1 单独补一条裁决后放行。
+      const idBoundaryReview = (extra) => '# REVIEW\n\n## 发现\n\n### Major\n\n'
+        + '- **F1 · 未点名的升级项**：某处问题 [升级]\n'
+        + '- **F10 · 被点名的升级项**：另一处问题 [升级]\n\n'
+        + '- 用户裁决：接受不修 —— 发现 F10：该问题属外部平台限制，接受现状\n'
+        + extra + '\n## 结论\n\n通过\n';
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', idBoundaryReview(''));
+      const resIdBoundary = runGuard(['exit', 'review'], dir);
+      assertExit(resIdBoundary, 1);
+      assertOut(resIdBoundary, 'F1 · 未点名的升级项');
+      assertOut(resIdBoundary, '缺用户裁决记录');
+      assertNotOut(resIdBoundary, 'F10 · 被点名的升级项');
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md',
+        idBoundaryReview('- 用户裁决：接受不修 —— 发现 F1：该问题属外部平台限制，接受现状\n'));
+      const resIdBoundaryOk = runGuard(['exit', 'review'], dir);
+      assertExit(resIdBoundaryOk, 0);
+      assertOut(resIdBoundaryOk, 'ALL CHECKS PASSED');
+      // 同一发现用 F1 / F-1 两种拼写引用仍合法（与归档来源门的归一 id 同口径）
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n'
+        + '- **F1 · 双向拼写的升级项**：某处问题 [升级]\n\n'
+        + '- 用户裁决：接受不修 —— 发现 F-1：该问题属外部平台限制，接受现状\n\n## 结论\n\n通过\n');
+      const resIdSpelling = runGuard(['exit', 'review'], dir);
+      assertExit(resIdSpelling, 0);
+      assertOut(resIdSpelling, 'ALL CHECKS PASSED');
+      // 独立裁决段落必须真的独立：邻条的条目行 + 行内裁决不能被当成本条的独立裁决——F2 的块含
+      // 裁决本身（块内读取），F1 没有裁决必须被拦住（撤掉段落归属判据时 F1 会因段落含本条标题而放行）。
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n'
+        + '- **F1 · 邻条裁决的甲项**：某处问题 [升级]\n'
+        + '- **F2 · 邻条裁决的乙项**：另一处问题 [升级]\n'
+        + '  用户裁决：接受不修 — 发现 F2：该问题属外部平台限制，接受现状\n\n## 结论\n\n通过\n');
+      const resInlineLocality = runGuard(['exit', 'review'], dir);
+      assertExit(resInlineLocality, 1);
+      assertOut(resInlineLocality, 'F1 · 邻条裁决的甲项');
+      assertOut(resInlineLocality, '缺用户裁决记录');
+      assertNotOut(resInlineLocality, 'F2 · 邻条裁决的乙项');
+      // ⑭c 标题只含 id 时也必须按完整 token 绑定：只点名 F10 的裁决不得清掉 F1（"F1" 是 "F10" 的
+      // 子串；标题包含正文时的裸 includes 同样会误吞前缀命中的另一个发现）。
+      const bareIdReview = (extra) => '# REVIEW\n\n## 发现\n\n### Major\n\n'
+        + '- **F1**：[升级]\n'
+        + '- **F10**：[升级]\n\n'
+        + '- 用户裁决：接受不修 — 发现 F10：可接受\n'
+        + extra + '\n## 结论\n\n通过\n';
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', bareIdReview(''));
+      const resBareIdBoundary = runGuard(['exit', 'review'], dir);
+      assertExit(resBareIdBoundary, 1);
+      assertOut(resBareIdBoundary, 'F1');
+      assertOut(resBareIdBoundary, '缺用户裁决记录');
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md',
+        bareIdReview('- 用户裁决：接受不修 — 发现 F1：可接受\n'));
+      const resBareIdBoundaryOk = runGuard(['exit', 'review'], dir);
+      assertExit(resBareIdBoundaryOk, 0);
+      assertOut(resBareIdBoundaryOk, 'ALL CHECKS PASSED');
+      // ⑮ 首行处置唯一：与 [已修] 同行的 [升级] 不得被当作「升级」通过（既有 [升级] [转待办]
+      // 延期形态不受影响——它由细则保留，见上方 m-1 / m-11 的用例）。
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n'
+        + '- **F1 · 同行双处置的项**：某处问题 [已修] [升级]\n'
+        + '  用户裁决：接受不修 — 该问题属外部平台限制，接受现状\n\n## 结论\n\n通过\n');
+      const resConflictingDisposition = runGuard(['exit', 'review'], dir);
+      assertExit(resConflictingDisposition, 1);
+      assertOut(resConflictingDisposition, '处置');
+      assertOut(resConflictingDisposition, 'F1 · 同行双处置的项');
+      // ⑯ 裁决理由必须与结果同一行：分隔符后的换行 + 缩进字段不是理由（跨行空白匹配的失效形态）
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n'
+        + '- **F30 · 跨行理由的升级项**：某处问题 [升级]\n'
+        + '  用户裁决：接受不修 —\n'
+        + '  影响：仅日志\n\n## 结论\n\n通过\n');
+      const resRulingCrossLine = runGuard(['exit', 'review'], dir);
+      assertExit(resRulingCrossLine, 1);
+      assertOut(resRulingCrossLine, '缺非空理由');
+      assertOut(resRulingCrossLine, 'F30 · 跨行理由的升级项');
+      // ⑰ 前导 id 必须是**完整 token**：F1-2 不得被当成 F1（归档侧按同一 id 索引，F1-2 不是前导 id）
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n'
+        + '- **F1-2 · 带后缀的非法 id**：[升级]\n'
+        + '  用户裁决：接受不修 — 该问题属外部平台限制，接受现状\n\n## 结论\n\n通过\n');
+      const resSuffixId = runGuard(['exit', 'review'], dir);
+      assertExit(resSuffixId, 1);
+      assertOut(resSuffixId, '前导 id');
+      assertOut(resSuffixId, 'F1-2 · 带后缀的非法 id');
+
       // 子断言:文档口径与实现对齐——review SKILL 须写明「单独段落（指向条目 + [升级] 承接）」
       // 也是合法裁决位置，避免文档只写「同段或文末」而收窄实现语义（文档未同步 = RED）。
       const reviewSkillText = fs.readFileSync(

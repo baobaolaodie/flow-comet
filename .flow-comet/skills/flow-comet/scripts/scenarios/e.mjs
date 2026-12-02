@@ -1220,10 +1220,14 @@ export const ENTRIES = [
       const archiveBooks = new Map([
         ['flow-comet-archive/SKILL.md', path.join(SCRIPTS_DIR, '..', '..', 'flow-comet-archive', 'SKILL.md')],
         ['flow-comet-integration/SKILL.md', path.join(SCRIPTS_DIR, '..', '..', 'flow-comet-integration', 'SKILL.md')],
+        ['flow-comet-review/SKILL.md', path.join(SCRIPTS_DIR, '..', '..', 'flow-comet-review', 'SKILL.md')],
         ['flow-comet/SKILL.md', path.join(SCRIPTS_DIR, '..', 'SKILL.md')],
+        ['flow-comet/reference/KNOWN-ISSUES-template.md', path.join(SCRIPTS_DIR, '..', 'reference', 'KNOWN-ISSUES-template.md')],
       ].map(([rel, file]) => [rel, fs.readFileSync(file, 'utf8')]));
       const orderRules = [
         ['flow-comet-archive/SKILL.md', '记录步骤先于搬目录', '**Record evidence**', '**Move change to archive**'],
+        ['flow-comet-archive/SKILL.md', '预检先于搬目录', '**Run the pre-move KNOWN-ISSUES preflight**', '**Move change to archive**'],
+        ['flow-comet-archive/SKILL.md', '展示确认先于搬目录', '**Display the full list and get user confirmation**', '**Move change to archive**'],
         ['flow-comet-archive/SKILL.md', '搬目录先于出口', '**Move change to archive**', '## Exit Check'],
         ['flow-comet-archive/SKILL.md', '声明硬规则先于搬目录', '技能加载声明必须先于任何动作', '**Move change to archive**'],
         ['flow-comet-archive/SKILL.md', '出口先于交接段', '## Exit Check', '### 归档完成后的交接'],
@@ -1293,6 +1297,118 @@ export const ENTRIES = [
         const probed = new Map(archiveBooks).set(rel, mutate(before));
         if (probed.get(rel) === before) { problems.push('反向构造前提失效（' + label + '）'); continue; }
         if (!orderProblems(probed).some((problem) => problem.includes(expected))) {
+          problems.push('反向构造判别力缺失（' + label + '：未被判「' + expected + '」）');
+        }
+      }
+      // —— Known-Issue 纪律（搬目录前主判点 · 升级三结果与前导 id · 模板形状）——
+      // 三册 + 模板各有一组必经要素，逐条比对同一份文本表（判定与探针共用，不写第二份实现）：
+      //   ① 归档册：预检排在记录之后、搬目录之前；通过后逐条展示 + 用户确认才搬；四字段 / 三种来源 /
+      //      已知限制四类 / 无遗留两形态；搬后出口复核与恢复面；交接段只读。
+      //   ② review 册：「升级」三选一（要求修复 / 接受延期 / 接受不修）+ 非空理由且与处置一致；
+      //      「转待办」「升级」须带前导 id，「已修」不要求。
+      //   ③ 模板：段名与四字段 / 无遗留两形态 / 中点分隔符；本仓的遗留条目清零（模板是下游的照抄对象）。
+      // 反向构造：抽掉任一要素 ⇒ 必报它自己那句；模板塞回一条本仓遗留 ⇒ 必报。
+      const KI_RULES = [
+        ['flow-comet-archive/SKILL.md', [
+          'exit archive --preflight',
+          '缺遗留清单即 BLOCK',
+          '四字段：来源 / 延期理由 / 再现 / 跟进',
+          'REVIEW <id> · [转待办]',
+          '已知限制 · <类别>',
+          '范围外 / 平台限制 / 设计取舍 / 环境未覆盖',
+          '无遗留问题',
+          'No known leftover issues',
+          'POST-ARCHIVE',
+          '交接段只读',
+        ]],
+        ['flow-comet-review/SKILL.md', [
+          '三选一（要求修复 / 接受延期 / 接受不修）',
+          '非空理由',
+          '前导 id',
+          'F1 / F-1 / m-1 / R1',
+          '不要求 id',
+        ]],
+        ['flow-comet-integration/SKILL.md', [
+          'exit archive --preflight',
+          '搬目录前的主判点',
+          '不豁免门',
+        ]],
+        ['flow-comet/SKILL.md', [
+          '搬目录前必须过',
+          'PREFLIGHT:',
+          'PRE-MOVE:',
+        ]],
+        ['flow-comet/reference/KNOWN-ISSUES-template.md', [
+          '## 遗留清单',
+          '## 使用说明',
+          '来源：',
+          '延期理由：',
+          '再现：',
+          '跟进：',
+          '无遗留问题',
+          'No known leftover issues',
+          '已知限制 · ',
+          'REVIEW F1 · [转待办]',
+        ]],
+      ];
+      // 模板不得残留本仓的遗留条目：它是分发给所有项目的第一个照抄对象，留下具体项目的账会把下游带偏。
+      const KI_TEMPLATE_REPO_LEFTOVERS = ['版本基线', 'INSTALLED_VERSION', 'init-detection.md', '系统测试集', '设计如此，无需修复'];
+      const KI_TEMPLATE_REL = 'flow-comet/reference/KNOWN-ISSUES-template.md';
+      const kiProblems = (docs) => {
+        const out = [];
+        for (const [rel, needles] of KI_RULES) {
+          const text = docs.get(rel);
+          if (typeof text !== 'string') { out.push(rel + ' 不在判据面内'); continue; }
+          for (const needle of needles) {
+            if (!text.includes(needle)) out.push(rel + ' 缺「' + needle + '」');
+          }
+        }
+        const template = docs.get(KI_TEMPLATE_REL);
+        if (typeof template === 'string') {
+          for (const leftover of KI_TEMPLATE_REPO_LEFTOVERS) {
+            if (template.includes(leftover)) out.push(KI_TEMPLATE_REL + ' 残留本仓遗留条目「' + leftover + '」');
+          }
+        }
+        return out;
+      };
+      problems.push(...kiProblems(archiveBooks));
+      for (const [label, rel, mutate, expected] of [
+        ['抽掉搬前预检', 'flow-comet-archive/SKILL.md',
+          (text) => text.split('exit archive --preflight').join('（反向构造：抽掉）'),
+          '缺「exit archive --preflight」'],
+        ['抽掉三来源形态', 'flow-comet-archive/SKILL.md',
+          (text) => text.split('REVIEW <id> · [转待办]').join('（反向构造：抽掉）'),
+          '缺「REVIEW <id> · [转待办]」'],
+        ['抽掉搬后复核提示', 'flow-comet-archive/SKILL.md',
+          (text) => text.split('POST-ARCHIVE').join('（反向构造：抽掉）'),
+          '缺「POST-ARCHIVE」'],
+        ['抽掉三选一结果', 'flow-comet-review/SKILL.md',
+          (text) => text.split('三选一（要求修复 / 接受延期 / 接受不修）').join('（反向构造：抽掉）'),
+          '缺「三选一（要求修复 / 接受延期 / 接受不修）」'],
+        ['抽掉前导 id 门', 'flow-comet-review/SKILL.md',
+          (text) => text.split('前导 id').join('（反向构造：抽掉）'),
+          '缺「前导 id」'],
+        ['抽掉 integration 预检', 'flow-comet-integration/SKILL.md',
+          (text) => text.split('搬目录前的主判点').join('（反向构造：抽掉）'),
+          '缺「搬目录前的主判点」'],
+        ['抽掉入口册提示指针', 'flow-comet/SKILL.md',
+          (text) => text.split('PRE-MOVE:').join('（反向构造：抽掉）'),
+          '缺「PRE-MOVE:」'],
+        ['抽掉模板四字段', KI_TEMPLATE_REL,
+          (text) => text.split('延期理由：').join('（反向构造：抽掉）'),
+          '缺「延期理由：」'],
+        ['抽掉模板无遗留写法', KI_TEMPLATE_REL,
+          (text) => text.split('No known leftover issues').join('（反向构造：抽掉）'),
+          '缺「No known leftover issues」'],
+        ['模板塞回本仓遗留', KI_TEMPLATE_REL,
+          (text) => text + '版本基线',
+          '残留本仓遗留条目「版本基线」'],
+      ]) {
+        const before = archiveBooks.get(rel);
+        if (typeof before !== 'string') { problems.push('反向构造前提失效（' + label + '）'); continue; }
+        const probed = new Map(archiveBooks).set(rel, mutate(before));
+        if (probed.get(rel) === before) { problems.push('反向构造前提失效（' + label + '）'); continue; }
+        if (!kiProblems(probed).some((problem) => problem.includes(expected))) {
           problems.push('反向构造判别力缺失（' + label + '：未被判「' + expected + '」）');
         }
       }
