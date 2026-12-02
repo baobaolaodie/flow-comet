@@ -161,6 +161,14 @@ async function reviewFindingScope() {
 // 段名片段是登记表 structureSubsections 的「2.2 6 维诊断 · 详细发现（…）」；段名清单的派生权威在
 // 骨架模块，本处只在模板缺席（骨架不可派生）时做识别，不参与任何段形校验。
 const REVIEW_TEMPLATE_FINDINGS_HEADING_RE = /详细发现/u;
+// 严重度分区（`### Critical` / `### Major` / `### Minor`）不是结构子段：正常 findings 解析器在
+// 模板位置内把它们当分区继续解析条目（严重度取分区名），不可读计数也必须同口径——否则分区下的发现
+// 会被当成「作用域已结束」而漏计。仅一个严重度 token 的 H3（`### 🔴`）同样是分区。
+function reviewHeadingIsSeverityPartition(text) {
+  const stripped = String(text).replace(REVIEW_SEVERITY_TOKEN_RE, '').trim();
+  if (stripped === '') return true;
+  return /^(?:critical|major|minor)\b/iu.test(stripped);
+}
 function reviewUnreadableTemplateFindings(text) {
   const { lines, headings } = scanHeadings(text);
   const findingsHeading = headings.find((heading) => heading.level === 3
@@ -172,8 +180,13 @@ function reviewUnreadableTemplateFindings(text) {
     if (candidate.index <= findingsHeading.index) continue;
     if (candidate.level === 2) { end = candidate.index; break; }
     if (candidate.level === 3) {
-      // 兄弟结构子段（2.0 / 2.1 / 2.3 …）结束作用域；严重度 H3 是发现条目（模板范例形态），不结束。
-      if (!REVIEW_SEVERITY_TOKEN_RE.test(candidate.text)) { end = candidate.index; break; }
+      // 兄弟结构子段（2.0 / 2.1 / 2.3 …）结束作用域；严重度 H3 是发现条目（模板范例形态）、
+      // `### Critical/Major/Minor` 是严重度分区——两者都不结束作用域，分区下的发现形态行照常计数。
+      if (!REVIEW_SEVERITY_TOKEN_RE.test(candidate.text)) {
+        if (reviewHeadingIsSeverityPartition(candidate.text)) continue;
+        end = candidate.index;
+        break;
+      }
       bodyHeadings.push(candidate);
     }
   }
@@ -337,6 +350,28 @@ function reviewRecordMentionsFindingId(record, id) {
   return false;
 }
 
+// 标题在记录中的出现也是**完整 token**：标题以 ASCII 词字符（字母 / 数字 / 下划线 / 连字符）开头或
+// 结尾时，紧邻处不得继续是同类字符——标题「F1」不得命中「F10」的左前缀（中文紧邻不算词延续，
+// 与归档来源的 id 归一无关）。逐处扫描而非一次 includes，命中的第一处不成立时继续找下一处。
+const REVIEW_TITLE_BOUNDARY_RE = /[A-Za-z0-9_–-]/;
+function reviewRecordMentionsTitle(record, title) {
+  const needle = String(title).trim();
+  if (needle === '') return false;
+  const text = String(record);
+  let from = 0;
+  while (from <= text.length) {
+    const index = text.indexOf(needle, from);
+    if (index < 0) return false;
+    const before = index === 0 ? '' : text[index - 1];
+    const after = index + needle.length >= text.length ? '' : text[index + needle.length];
+    const beforeOk = before === '' || !REVIEW_TITLE_BOUNDARY_RE.test(before);
+    const afterOk = after === '' || !REVIEW_TITLE_BOUNDARY_RE.test(after);
+    if (beforeOk && afterOk) return true;
+    from = index + 1;
+  }
+  return false;
+}
+
 // 独立裁决段落必须真的独立：段落里若起了一条**别的**发现条目（加粗列表项 / 严重度 H3），这段文字
 // 属于那条发现的块（或与它相邻），不是本条目的独立裁决——否则「段落里出现本条的标题」会让邻条的
 // 行内裁决被当成本条的独立裁决。
@@ -351,10 +386,11 @@ function reviewParagraphIsIndependent(paragraph, item) {
   return true;
 }
 
-// 裁决记录是否指向某条发现：条目标题全文 / 完整标识 token（F1 / F-1 / m-2，F10 不等于 F1）/
-// 条目序号（发现 N、第 N 项、#N）/ 标题核心前缀任一命中即视为指认。结构级判定，不做语义判断。
+// 裁决记录是否指向某条发现：条目标题（完整 token，标题「F1」不命中「F10」）/ 完整标识 token
+//（F1 / F-1 / m-2，F10 不等于 F1）/ 条目序号（发现 N、第 N 项、#N）/ 标题核心前缀任一命中即视为
+// 指认。结构级判定，不做语义判断。
 function reviewAdjudicationPointsTo(record, item) {
-  if (record.includes(item.title)) return true;
+  if (reviewRecordMentionsTitle(record, item.title)) return true;
   const id = reviewFindingId(item.title);
   if (id !== null && reviewRecordMentionsFindingId(record, id)) return true;
   if (new RegExp('(?:发现|条目|第|#)\\s*' + item.ordinal + '(?!\\d)').test(record)) return true;

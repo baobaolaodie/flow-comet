@@ -1249,6 +1249,16 @@ export const ENTRIES = [
       assertOut(copyInlineDestination, 'archive 相位');
       // 非 KI 拷贝同一目录、同一形态 → 白名单行为不变（放行）
       assertExit(runCommand('cp /tmp/notes.txt .specs/' + CHANGE_ID + '/'), 0);
+      // ⑤d Copy-Item 的 -Path / -LiteralPath 是**源**（不是写入目标）：命名源与 -Destination 配对后
+      // 同样展开为有效文件目标（review 相位拒；cp 行为不变，非 KI 拷贝不受影响）。
+      kiState('review');
+      const copyNamedPath = runCommand('Copy-Item -Path /tmp/KNOWN-ISSUES.md -Destination .specs/' + CHANGE_ID + '/');
+      assertExit(copyNamedPath, 2);
+      assertOut(copyNamedPath, 'archive 相位');
+      const copyNamedLiteralPath = runCommand('Copy-Item -LiteralPath /tmp/KNOWN-ISSUES.md -Destination .specs/' + CHANGE_ID + '/');
+      assertExit(copyNamedLiteralPath, 2);
+      assertOut(copyNamedLiteralPath, 'archive 相位');
+      assertExit(runCommand('Copy-Item -Path /tmp/notes.txt -Destination .specs/' + CHANGE_ID + '/'), 0);
       kiState('archive');
       const copyIntoForeignArchive = runCommand('cp /tmp/KNOWN-ISSUES.md .specs/archive/2026-01-02-other-change/');
       assertExit(copyIntoForeignArchive, 2);

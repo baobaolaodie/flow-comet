@@ -2262,6 +2262,20 @@ export const ENTRIES = [
       assertOut(archivedSourceBlocked, 'F9');
       assertExitRecoveryUsesApply(archivedSourceBlocked, '归档 KI 来源坏的出口 BLOCK');
       writeFile(dir, archivedKnownIssuesRel, goodArchivedKnownIssues);
+      // 搬后 exit 的同一道门也必须看见「### 2.2 详细发现」下严重度分区（### Major）里的发现：模板缺席时
+      // 把分区当结构子段会让 deferred F1 整段消失，KI 写「无遗留问题」就能过覆盖门。
+      writeFile(dir, archivedDirRel + '/REVIEW.md',
+        '# REVIEW\n\n## 第二轮 · 代码质量审查（6 维衰退风险）\n\n'
+        + '### 2.2 6 维诊断 · 详细发现（4 要素 · 来自 brooks-lint 输出 / 内置回退）\n\n'
+        + '### Major\n\n'
+        + '- **F1 · 分区下的延期**：[升级] [转待办]\n'
+        + '  用户裁决：接受延期 —— 发现 F1：下一 change 首修\n');
+      const archivedSeverityScopeBlocked = runGuard(['exit', 'archive'], dir);
+      assertExit(archivedSeverityScopeBlocked, 1);
+      assertOut(archivedSeverityScopeBlocked, '发现区');
+      assertOut(archivedSeverityScopeBlocked, '模板');
+      assertExitRecoveryUsesApply(archivedSeverityScopeBlocked, '归档发现区不可读的出口 BLOCK');
+      writeFile(dir, archivedDirRel + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n- 无\n');
       // 正例 + 提示：--apply 成功 → 归档路径 + 八步要点 + 三条硬边界全部在场，归档照旧收口
       const archivedApplied = runGuard(['exit', 'archive', '--apply'], dir);
       assertExit(archivedApplied, 0);
@@ -2598,11 +2612,33 @@ export const ENTRIES = [
           + '  用户裁决：接受不修 — 该问题属外部平台限制，接受现状\n',
         keywords: ['来源不合规', '处置', 'F1 · 同行双处置项'],
       });
+      // ⑭b 标题只含 id 时按完整 token 绑定：标题 "F1" 是 "F10" 的子串，裸 includes 会让只点名 F10
+      // 的裁决顺带清掉 F1 的缺裁决（归档侧与 review 出口共用同一判据）。
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('REVIEW F1 · [升级]'),
+        review: '# REVIEW: 夹具\n\n## 发现\n\n### Major\n\n- **F1**：[升级]\n- **F10**：[升级]\n\n'
+          + '- 用户裁决：接受不修 — 发现 F10：可接受\n',
+        keywords: ['来源不合规', '接受不修'],
+      });
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', knownIssuesWithSource('REVIEW F1 · [升级]'));
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md',
+        '# REVIEW: 夹具\n\n## 发现\n\n### Major\n\n- **F1**：[升级]\n- **F10**：[升级]\n\n'
+        + '- 用户裁决：接受不修 — 发现 F10：可接受\n\n- 用户裁决：接受不修 — 发现 F1：可接受\n');
+      const bareIdAdjudicatedPre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(bareIdAdjudicatedPre, 0);
+      assertOut(bareIdAdjudicatedPre, 'ALL CHECKS PASSED');
       // ⑮ 发现区作用域不可读（上游 REVIEW 模板缺席）而发现写在模板位置 → 覆盖判不了：BLOCK 并给
-      // 模板恢复指引。作用域可读时同一 REVIEW 走来源门报覆盖缺口，补齐 KI 后放行（模板在场时真解析）。
+      // 模板恢复指引。两种形态：列表项直属 2.2 / 列表项在严重度分区（### Major）下——后者与正常
+      // findings 解析器的分区语义一致，不得把 ### Major 当结构子段而漏计。作用域可读时同一 REVIEW
+      // 走来源门报覆盖缺口，补齐 KI 后放行（模板在场时真解析）。
       const templatePositionReview = '# REVIEW: 夹具\n\n## 第二轮 · 代码质量审查（6 维衰退风险）\n\n'
         + '### 2.2 6 维诊断 · 详细发现（4 要素 · 来自 brooks-lint 输出 / 内置回退）\n\n'
         + '- **F1 · 模板位置的延期**：[升级] [转待办]\n'
+        + '  用户裁决：接受延期 —— 发现 F1：下一 change 首修\n';
+      const severityPartitionReview = '# REVIEW: 夹具\n\n## 第二轮 · 代码质量审查（6 维衰退风险）\n\n'
+        + '### 2.2 6 维诊断 · 详细发现（4 要素 · 来自 brooks-lint 输出 / 内置回退）\n\n'
+        + '### Major\n\n'
+        + '- **F1 · 分区内的延期**：[升级] [转待办]\n'
         + '  用户裁决：接受延期 —— 发现 F1：下一 change 首修\n';
       writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', goodKnownIssues);
       writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', templatePositionReview);
@@ -2611,6 +2647,11 @@ export const ENTRIES = [
       assertOut(unreadableScopePre, '发现区');
       assertOut(unreadableScopePre, '模板');
       assertOut(unreadableScopePre, 'flow-kit/templates/REVIEW.md');
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', severityPartitionReview);
+      const severityScopePre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(severityScopePre, 1);
+      assertOut(severityScopePre, '发现区');
+      assertOut(severityScopePre, '模板');
       const repoReviewTemplate = path.join(REPO_ROOT, 'flow-kit', 'templates', 'REVIEW.md');
       if (!fs.existsSync(repoReviewTemplate)) {
         // 安装副本 / 非权威源检出没有 vendored 模板：可读作用域分支结构性缺席，显式可见（未验证 ≠ 通过）。

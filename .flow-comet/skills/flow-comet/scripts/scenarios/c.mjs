@@ -2266,6 +2266,23 @@ export const ENTRIES = [
       assertOut(resInlineLocality, 'F1 · 邻条裁决的甲项');
       assertOut(resInlineLocality, '缺用户裁决记录');
       assertNotOut(resInlineLocality, 'F2 · 邻条裁决的乙项');
+      // ⑭c 标题只含 id 时也必须按完整 token 绑定：只点名 F10 的裁决不得清掉 F1（"F1" 是 "F10" 的
+      // 子串；标题包含正文时的裸 includes 同样会误吞前缀命中的另一个发现）。
+      const bareIdReview = (extra) => '# REVIEW\n\n## 发现\n\n### Major\n\n'
+        + '- **F1**：[升级]\n'
+        + '- **F10**：[升级]\n\n'
+        + '- 用户裁决：接受不修 — 发现 F10：可接受\n'
+        + extra + '\n## 结论\n\n通过\n';
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', bareIdReview(''));
+      const resBareIdBoundary = runGuard(['exit', 'review'], dir);
+      assertExit(resBareIdBoundary, 1);
+      assertOut(resBareIdBoundary, 'F1');
+      assertOut(resBareIdBoundary, '缺用户裁决记录');
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md',
+        bareIdReview('- 用户裁决：接受不修 — 发现 F1：可接受\n'));
+      const resBareIdBoundaryOk = runGuard(['exit', 'review'], dir);
+      assertExit(resBareIdBoundaryOk, 0);
+      assertOut(resBareIdBoundaryOk, 'ALL CHECKS PASSED');
       // ⑮ 首行处置唯一：与 [已修] 同行的 [升级] 不得被当作「升级」通过（既有 [升级] [转待办]
       // 延期形态不受影响——它由细则保留，见上方 m-1 / m-11 的用例）。
       writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n'

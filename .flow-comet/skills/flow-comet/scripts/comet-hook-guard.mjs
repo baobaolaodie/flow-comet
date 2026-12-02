@@ -326,8 +326,11 @@ function applyPatchHeredocs(command) {
 // 目的地型命令（cp / mv / Copy-Item / Move-Item / Remove-Item）的**段解析**（单一实现）：命令位置
 // 锚定、引号感知的段边界与「开关取值不是位置参数」三件事只在这里表达一次——写目标提取
 //（codexWriteTargetsFromCommand）与目录目标的 KI 展开（copyEffectiveFileTargets）共用同一份分词，
-// 不各扫一遍命令。返回每项 { name, namedTarget, targetDirectory, positionals }：
+// 不各扫一遍命令。返回每项 { name, namedTarget, namedSources, targetDirectory, positionals }：
 //   namedTarget     = -Destination / -Dest 的取值（目的地语义）；
+//   namedSources    = Copy-Item 的 -Path / -LiteralPath 取值（**源**语义；这些开关在位置参数里会被
+//                     当作「吃下一个 token」的开关跳过，故必须显式读出——否则 -Path 命名源的目录
+//                     拷贝在 KI 展开里没有源可配）；
 //   targetDirectory = -t / --target-directory 的取值（GNU 前置目的地）；
 //   positionals     = 位置参数（按书写顺序；开关与其取值不参与）。
 function destinationCommandEntries(command, masked, starts) {
@@ -342,6 +345,15 @@ function destinationCommandEntries(command, masked, starts) {
     const segment = command.slice(nameEnd, unquotedSegmentEnd(command, masked, nameEnd));
     const named = /-(?:Destination|Dest)(?::|\s)+("[^"]*"|'[^']*'|[^\s;|&]+)/i.exec(segment);
     const targetDir = /(?:^|[\s;&|])(?:--target-directory|-t)(?:\s*=\s*|\s+)("[^"]*"|'[^']*'|[^\s;|&]+)/i.exec(segment);
+    // Copy-Item 的 -Path / -LiteralPath 是源（写入目标提取的路径型模式刻意排除 Copy-Item）：
+    // 取值可能是逗号分隔的数组，引号内逗号不拆；未加引号的取值按逗号拆成多个源。
+    let namedSources = [];
+    if (destMatch[0].toLowerCase() === 'copy-item') {
+      const pathParam = /-(?:Path|LiteralPath)(?::|\s)+("[^"]*"|'[^']*'|[^\s;|&]+)/i.exec(segment);
+      if (pathParam !== null) {
+        namedSources = /^["']/u.test(pathParam[1]) ? [pathParam[1]] : pathParam[1].split(',');
+      }
+    }
     const tokens = segment.match(/"[^"]*"|'[^']*'|[^\s]+/g) || [];
     const positionals = [];
     let skipValue = false;
@@ -363,6 +375,7 @@ function destinationCommandEntries(command, masked, starts) {
     entries.push({
       name: destMatch[0].toLowerCase(),
       namedTarget: named === null ? null : named[1],
+      namedSources,
       targetDirectory: targetDir === null ? null : targetDir[1],
       positionals,
     });
@@ -530,7 +543,11 @@ async function copyEffectiveFileTargets(command) {
     const destination = stripTargetQuotes(destinationRaw);
     if (destination === '') continue;
     const explicitDirectory = entry.namedTarget !== null || entry.targetDirectory !== null;
-    const sourceTokens = explicitDirectory ? entry.positionals : entry.positionals.slice(0, -1);
+    // 源 = 命名源（Copy-Item -Path / -LiteralPath）+ 位置参数：显式目的地形态下所有位置参数都是源；
+    // 位置形态下最后一个位置参数是目的地，其余才是源。
+    const sourceTokens = explicitDirectory
+      ? [...entry.namedSources, ...entry.positionals]
+      : [...entry.namedSources, ...entry.positionals.slice(0, -1)];
     const sources = sourceTokens
       .map((token) => stripTargetQuotes(token))
       .filter((token) => token !== '' && token !== destination);
