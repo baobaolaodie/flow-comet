@@ -2208,6 +2208,13 @@ export const ENTRIES = [
       const archivedDirRel = '.specs/archive/' + todayPrefix + '-' + CHANGE_ID;
       const archivedKnownIssuesRel = archivedDirRel + '/KNOWN-ISSUES.md';
       const goodArchivedKnownIssues = '# KNOWN-ISSUES\n\n无遗留问题\n';
+      // 任意非编号 H3 分区（这里是 ### Security）下的模板位置发现：作用域结束判据只认**编号**兄弟子段
+      //（2.0 / 2.1 / 2.3 …），### Security / ### Major 等非编号 H3 与 findings 解析器同口径按分区继续。
+      const securityPartitionReview = '# REVIEW\n\n## 第二轮 · 代码质量审查（6 维衰退风险）\n\n'
+        + '### 2.2 6 维诊断 · 详细发现（4 要素 · 来自 brooks-lint 输出 / 内置回退）\n\n'
+        + '### Security\n\n'
+        + '- **F1 · 分区下的延期**：[升级] [转待办]\n'
+        + '  用户裁决：接受延期 —— 发现 F1：下一 change 首修\n';
       // F3（出口恢复终点）：搬目录后活动目录已不在，恢复的最后一行必须是**出口**的下一步。门自身的恢复句
       // 此前写死 --preflight——执行者照最后一行执行会被预检拦住（多一轮往返）。这里把「最后一行给 --apply、
       // 且全输出不出现 exit archive --preflight」钉在出口 BLOCK 上；预检侧另断言仍给 --preflight
@@ -2275,6 +2282,15 @@ export const ENTRIES = [
       assertOut(archivedSeverityScopeBlocked, '发现区');
       assertOut(archivedSeverityScopeBlocked, '模板');
       assertExitRecoveryUsesApply(archivedSeverityScopeBlocked, '归档发现区不可读的出口 BLOCK');
+      writeFile(dir, archivedDirRel + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n- 无\n');
+      // 同一道门对**非编号**分区标题（### Security）同判：作用域只在编号兄弟子段处结束，任意分区标题
+      // 下的 deferred F1 都必须被看见——否则换个分区名（Major → Security）即可逃逸。
+      writeFile(dir, archivedDirRel + '/REVIEW.md', securityPartitionReview);
+      const archivedSecurityScopeBlocked = runGuard(['exit', 'archive'], dir);
+      assertExit(archivedSecurityScopeBlocked, 1);
+      assertOut(archivedSecurityScopeBlocked, '发现区');
+      assertOut(archivedSecurityScopeBlocked, '模板');
+      assertExitRecoveryUsesApply(archivedSecurityScopeBlocked, '归档非编号分区作用域不可读的出口 BLOCK');
       writeFile(dir, archivedDirRel + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n- 无\n');
       // 正例 + 提示：--apply 成功 → 归档路径 + 八步要点 + 三条硬边界全部在场，归档照旧收口
       const archivedApplied = runGuard(['exit', 'archive', '--apply'], dir);
@@ -2628,9 +2644,10 @@ export const ENTRIES = [
       assertExit(bareIdAdjudicatedPre, 0);
       assertOut(bareIdAdjudicatedPre, 'ALL CHECKS PASSED');
       // ⑮ 发现区作用域不可读（上游 REVIEW 模板缺席）而发现写在模板位置 → 覆盖判不了：BLOCK 并给
-      // 模板恢复指引。两种形态：列表项直属 2.2 / 列表项在严重度分区（### Major）下——后者与正常
-      // findings 解析器的分区语义一致，不得把 ### Major 当结构子段而漏计。作用域可读时同一 REVIEW
-      // 走来源门报覆盖缺口，补齐 KI 后放行（模板在场时真解析）。
+      // 模板恢复指引。三种形态：列表项直属 2.2 / 严重度分区（### Major）/ 任意非编号分区（### Security）
+      // ——后两者与正常 findings 解析器的分区语义一致；作用域结束判据只认**编号**兄弟子段
+      //（2.0 / 2.1 / 2.3 …），其它非编号 H3 一律按分区继续计数。作用域可读时同一 REVIEW 走来源门报
+      // 覆盖缺口，补齐 KI 后放行（模板在场时真解析）。
       const templatePositionReview = '# REVIEW: 夹具\n\n## 第二轮 · 代码质量审查（6 维衰退风险）\n\n'
         + '### 2.2 6 维诊断 · 详细发现（4 要素 · 来自 brooks-lint 输出 / 内置回退）\n\n'
         + '- **F1 · 模板位置的延期**：[升级] [转待办]\n'
@@ -2652,12 +2669,30 @@ export const ENTRIES = [
       assertExit(severityScopePre, 1);
       assertOut(severityScopePre, '发现区');
       assertOut(severityScopePre, '模板');
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', securityPartitionReview);
+      const securityScopePre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(securityScopePre, 1);
+      assertOut(securityScopePre, '发现区');
+      assertOut(securityScopePre, '模板');
+      // 反方向（判别力）：编号兄弟子段（### 2.3）结束作用域——其下的加粗条目不属于发现区，不得因
+      // 「永不出作用域」的过度修复而被计入并误拦。
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md',
+        '# REVIEW: 夹具\n\n## 第二轮 · 代码质量审查（6 维衰退风险）\n\n'
+        + '### 2.2 6 维诊断 · 详细发现（4 要素 · 来自 brooks-lint 输出 / 内置回退）\n\n'
+        + '### 2.3 架构依赖图（大型 change · 来自 /brooks-audit）\n\n'
+        + '- **F9 · 其它段落的条目**：[已修]\n');
+      const siblingEndsScopePre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(siblingEndsScopePre, 0);
+      assertOut(siblingEndsScopePre, 'ALL CHECKS PASSED');
       const repoReviewTemplate = path.join(REPO_ROOT, 'flow-kit', 'templates', 'REVIEW.md');
       if (!fs.existsSync(repoReviewTemplate)) {
         // 安装副本 / 非权威源检出没有 vendored 模板：可读作用域分支结构性缺席，显式可见（未验证 ≠ 通过）。
         console.log('SKIP: 22 的可读作用域子断言（' + repoReviewTemplate + ' 缺席——本检出无 vendored REVIEW 模板）');
       } else {
         writeFile(dir, 'flow-kit/templates/REVIEW.md', fs.readFileSync(repoReviewTemplate, 'utf8'));
+        // 可读作用域 · ### Major 分区
+        writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', goodKnownIssues);
+        writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', severityPartitionReview);
         const readableScopePre = runGuard(['exit', 'archive', '--preflight'], dir);
         assertExit(readableScopePre, 1);
         assertOut(readableScopePre, '来源不合规');
@@ -2667,6 +2702,18 @@ export const ENTRIES = [
         const readableScopeCoveredPre = runGuard(['exit', 'archive', '--preflight'], dir);
         assertExit(readableScopeCoveredPre, 0);
         assertOut(readableScopeCoveredPre, 'ALL CHECKS PASSED');
+        // 可读作用域 · ### Security 非编号分区（同一判据，不因分区标题不同而异）
+        writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', goodKnownIssues);
+        writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', securityPartitionReview);
+        const readableSecurityPre = runGuard(['exit', 'archive', '--preflight'], dir);
+        assertExit(readableSecurityPre, 1);
+        assertOut(readableSecurityPre, '来源不合规');
+        assertOut(readableSecurityPre, 'F1');
+        writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md',
+          knownIssuesWithSource('REVIEW F1 · [转待办]'));
+        const readableSecurityCoveredPre = runGuard(['exit', 'archive', '--preflight'], dir);
+        assertExit(readableSecurityCoveredPre, 0);
+        assertOut(readableSecurityCoveredPre, 'ALL CHECKS PASSED');
         fs.rmSync(path.join(dir, 'flow-kit'), { recursive: true, force: true });
       }
       // 全部修好（最后一次反向构造）：同一预检通过

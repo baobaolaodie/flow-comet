@@ -161,33 +161,38 @@ async function reviewFindingScope() {
 // 段名片段是登记表 structureSubsections 的「2.2 6 维诊断 · 详细发现（…）」；段名清单的派生权威在
 // 骨架模块，本处只在模板缺席（骨架不可派生）时做识别，不参与任何段形校验。
 const REVIEW_TEMPLATE_FINDINGS_HEADING_RE = /详细发现/u;
-// 严重度分区（`### Critical` / `### Major` / `### Minor`）不是结构子段：正常 findings 解析器在
-// 模板位置内把它们当分区继续解析条目（严重度取分区名），不可读计数也必须同口径——否则分区下的发现
-// 会被当成「作用域已结束」而漏计。仅一个严重度 token 的 H3（`### 🔴`）同样是分区。
-function reviewHeadingIsSeverityPartition(text) {
-  const stripped = String(text).replace(REVIEW_SEVERITY_TOKEN_RE, '').trim();
-  if (stripped === '') return true;
-  return /^(?:critical|major|minor)\b/iu.test(stripped);
+// 兄弟结构子段按**编号形态**识别：`### 2.0` / `### 2.1` / `### 2.3` …（`<数字>.<数字>` 且其后不再是
+// 点或数字——`### 2.2.1` 是更深编号，按分区继续）。只有编号且不等于当前 findings 段号的 H3 才结束
+// 作用域；`### Security` / `### Major` 等任意非编号 H3 与 findings 解析器同口径按分区继续——正常
+// 解析器只把登记表里的兄弟子段当结束，不可读时没有登记表可依，这里用编号形态作为代理（不新增第二份
+// 段名表）。严重度 token 的 H3 仍是模板范例形态的发现条目（单独计数）。
+const REVIEW_SIBLING_SUBSECTION_RE = /^(\d+\.\d+)(?![.\d])/u;
+function reviewSiblingSubsectionNumber(text) {
+  const matched = REVIEW_SIBLING_SUBSECTION_RE.exec(String(text).trim());
+  return matched === null ? null : matched[1];
 }
 function reviewUnreadableTemplateFindings(text) {
   const { lines, headings } = scanHeadings(text);
   const findingsHeading = headings.find((heading) => heading.level === 3
     && REVIEW_TEMPLATE_FINDINGS_HEADING_RE.test(heading.text));
   if (findingsHeading === undefined) return 0;
+  const findingsNumber = reviewSiblingSubsectionNumber(findingsHeading.text);
   const bodyHeadings = [];
   let end = lines.length;
   for (const candidate of headings) {
     if (candidate.index <= findingsHeading.index) continue;
     if (candidate.level === 2) { end = candidate.index; break; }
     if (candidate.level === 3) {
-      // 兄弟结构子段（2.0 / 2.1 / 2.3 …）结束作用域；严重度 H3 是发现条目（模板范例形态）、
-      // `### Critical/Major/Minor` 是严重度分区——两者都不结束作用域，分区下的发现形态行照常计数。
-      if (!REVIEW_SEVERITY_TOKEN_RE.test(candidate.text)) {
-        if (reviewHeadingIsSeverityPartition(candidate.text)) continue;
-        end = candidate.index;
-        break;
+      // 严重度 token = 发现条目（模板范例形态），单独计数；其余 H3：编号且非本段号 = 兄弟结构子段
+      //（结束作用域），任意非编号 H3（### Security / ### Major / ### Critical …）= 分区，继续计数。
+      if (REVIEW_SEVERITY_TOKEN_RE.test(candidate.text)) {
+        bodyHeadings.push(candidate);
+        continue;
       }
-      bodyHeadings.push(candidate);
+      const candidateNumber = reviewSiblingSubsectionNumber(candidate.text);
+      if (candidateNumber === null || candidateNumber === findingsNumber) continue;
+      end = candidate.index;
+      break;
     }
   }
   let count = bodyHeadings.length;
