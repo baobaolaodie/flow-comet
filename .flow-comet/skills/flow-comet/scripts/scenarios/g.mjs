@@ -580,6 +580,10 @@ export const ENTRIES = [
       const res = runGuard(['exit', 'archive', '--apply'], dir);
       assertExit(res, 0);
       assertOut(res, 'NEXT: done');
+      // 活动目录仍在场（夹具未搬目录）→ 位置解析为 active：不得打印 POST-ARCHIVE（它会指向没有遗留
+      // 清单的活动路径）；活动位置的说明保持独立可见。
+      assertNotOut(res, 'POST-ARCHIVE');
+      assertOut(res, 'RECHECK: 出口复核不适用');
       const nextRes = runStateWithProtocol(dir, ['next']);
       assertExit(nextRes, 0);
       assertOut(nextRes, 'NEXT: done');
@@ -972,6 +976,9 @@ export const ENTRIES = [
       const resArch = runGuard(['exit', 'archive', '--apply'], dir);
       assertExit(resArch, 0);
       assertOut(resArch, 'NEXT: done');
+      // 活动目录仍在场（夹具未搬目录）：POST-ARCHIVE 只在真正归档后打印，活动位置只给独立的复核说明。
+      assertNotOut(resArch, 'POST-ARCHIVE');
+      assertOut(resArch, 'RECHECK: 出口复核不适用');
       const nextRes = runStateWithProtocol(dir, ['next']);
       assertExit(nextRes, 0);
       assertOut(nextRes, 'NEXT: done');

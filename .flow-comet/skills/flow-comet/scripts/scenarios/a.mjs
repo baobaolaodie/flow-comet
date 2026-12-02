@@ -21,6 +21,7 @@ import {
 } from '../lib/test-helpers.mjs';
 import {
   CHANGE_ID,
+  REPO_ROOT,
   SCRIPTS_DIR,
   TASK_DONE,
   TASK_P1,
@@ -2538,6 +2539,95 @@ export const ENTRIES = [
       const commaAdjudicationPre = runGuard(['exit', 'archive', '--preflight'], dir);
       assertExit(commaAdjudicationPre, 0);
       assertOut(commaAdjudicationPre, 'ALL CHECKS PASSED');
+      // ---------- 归档门收紧口径（in-place 扩展）----------
+      // ⑩ 清单段存在时必须逐条四字段：「无遗留问题」只写在文件头（没有清单段的形态）——段内写它不得
+      // 跳过条目校验（否则「清单段 + 一句无遗留」比「清单段为空」更宽松）。
+      expectKnownIssuesBlocked({
+        ki: '# KNOWN-ISSUES\n\n## 遗留清单\n\n无遗留问题\n',
+        keywords: ['形状不合规', '遗留清单', '无遗留问题'],
+      });
+      expectKnownIssuesBlocked({
+        ki: '# KNOWN-ISSUES\n\n## 遗留清单\n\n无遗留问题\nNo known leftover issues\n',
+        keywords: ['形状不合规', '遗留清单'],
+      });
+      // ⑪ 已知限制裁决的分隔符必须是真分隔符：字符类里的连字符曾构成范围，把「接受为已知限制无需跟进」
+      // 的第一个汉字当成分隔符（理由从第二个汉字开始）。无分隔符必须拒；文档化分隔符仍放行（冒号形态）。
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('已知限制 · 平台限制（用户裁决：接受为已知限制无需跟进）'),
+        keywords: ['来源不合规', '接受为已知限制'],
+      });
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md',
+        knownIssuesWithSource('已知限制 · 平台限制（用户裁决：接受为已知限制：仅本机适用）'));
+      const colonAdjudicationPre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(colonAdjudicationPre, 0);
+      assertOut(colonAdjudicationPre, 'ALL CHECKS PASSED');
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', goodKnownIssues);
+      // ⑫ 归档侧「接受不修」与 review 出口同一判据：结果匹配 + 非空理由（块内 / 独立段落两处都支持）；
+      // 只有前缀、没有理由的裁决不得放行（review 出口拒绝同一记录，归档此前只看前缀）。
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('REVIEW N1 · [升级]'),
+        review: '# REVIEW: 夹具\n\n## 发现\n\n### Major\n\n- **N1 · 接受不修的升级项**：[升级]\n'
+          + '  用户裁决：接受不修 —\n',
+        keywords: ['来源不合规', '接受不修', '理由'],
+      });
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', knownIssuesWithSource('REVIEW N1 · [升级]'));
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md',
+        '# REVIEW: 夹具\n\n## 发现\n\n### Major\n\n- **N1 · 接受不修的升级项**：[升级]\n'
+        + '  用户裁决：接受不修 — 该问题属外部平台限制，接受现状\n');
+      const noFixInlinePre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(noFixInlinePre, 0);
+      assertOut(noFixInlinePre, 'ALL CHECKS PASSED');
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', knownIssuesWithSource('REVIEW N2 · [升级]'));
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md',
+        '# REVIEW: 夹具\n\n## 发现\n\n### Major\n\n- **N2 · 独立段落裁决的升级项**：[升级]\n\n'
+        + '- 用户裁决：接受不修 — 发现 N2：该问题属外部平台限制，接受现状\n');
+      const noFixParagraphPre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(noFixParagraphPre, 0);
+      assertOut(noFixParagraphPre, 'ALL CHECKS PASSED');
+      // ⑬ 归档索引与 review 出口同一 id 口径：F1-2 不是前导 id → 引用 F1 的来源找不到发现
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('REVIEW F1 · [升级]'),
+        review: '# REVIEW: 夹具\n\n## 发现\n\n### Major\n\n- **F1-2 · 带后缀的非法 id**：[升级]\n'
+          + '  用户裁决：接受不修 — 该问题属外部平台限制，接受现状\n',
+        keywords: ['来源不合规', '找不到前导 id', 'F1'],
+      });
+      // ⑭ 处置标记互相矛盾（[已修] 与 [升级]/[转待办] 同行）→ 归档点名该发现，不得按其中一种处置放行
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('REVIEW F1 · [升级]'),
+        review: '# REVIEW: 夹具\n\n## 发现\n\n### Major\n\n- **F1 · 同行双处置项**：[已修] [升级]\n'
+          + '  用户裁决：接受不修 — 该问题属外部平台限制，接受现状\n',
+        keywords: ['来源不合规', '处置', 'F1 · 同行双处置项'],
+      });
+      // ⑮ 发现区作用域不可读（上游 REVIEW 模板缺席）而发现写在模板位置 → 覆盖判不了：BLOCK 并给
+      // 模板恢复指引。作用域可读时同一 REVIEW 走来源门报覆盖缺口，补齐 KI 后放行（模板在场时真解析）。
+      const templatePositionReview = '# REVIEW: 夹具\n\n## 第二轮 · 代码质量审查（6 维衰退风险）\n\n'
+        + '### 2.2 6 维诊断 · 详细发现（4 要素 · 来自 brooks-lint 输出 / 内置回退）\n\n'
+        + '- **F1 · 模板位置的延期**：[升级] [转待办]\n'
+        + '  用户裁决：接受延期 —— 发现 F1：下一 change 首修\n';
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', goodKnownIssues);
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', templatePositionReview);
+      const unreadableScopePre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(unreadableScopePre, 1);
+      assertOut(unreadableScopePre, '发现区');
+      assertOut(unreadableScopePre, '模板');
+      assertOut(unreadableScopePre, 'flow-kit/templates/REVIEW.md');
+      const repoReviewTemplate = path.join(REPO_ROOT, 'flow-kit', 'templates', 'REVIEW.md');
+      if (!fs.existsSync(repoReviewTemplate)) {
+        // 安装副本 / 非权威源检出没有 vendored 模板：可读作用域分支结构性缺席，显式可见（未验证 ≠ 通过）。
+        console.log('SKIP: 22 的可读作用域子断言（' + repoReviewTemplate + ' 缺席——本检出无 vendored REVIEW 模板）');
+      } else {
+        writeFile(dir, 'flow-kit/templates/REVIEW.md', fs.readFileSync(repoReviewTemplate, 'utf8'));
+        const readableScopePre = runGuard(['exit', 'archive', '--preflight'], dir);
+        assertExit(readableScopePre, 1);
+        assertOut(readableScopePre, '来源不合规');
+        assertOut(readableScopePre, 'F1');
+        writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md',
+          knownIssuesWithSource('REVIEW F1 · [转待办]'));
+        const readableScopeCoveredPre = runGuard(['exit', 'archive', '--preflight'], dir);
+        assertExit(readableScopeCoveredPre, 0);
+        assertOut(readableScopeCoveredPre, 'ALL CHECKS PASSED');
+        fs.rmSync(path.join(dir, 'flow-kit'), { recursive: true, force: true });
+      }
       // 全部修好（最后一次反向构造）：同一预检通过
       writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', goodKnownIssues);
       writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', cleanReview);

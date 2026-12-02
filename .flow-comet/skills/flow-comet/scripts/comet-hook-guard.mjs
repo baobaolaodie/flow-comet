@@ -80,6 +80,12 @@ const DEST_VALUE_FLAGS = new Set([
   'destination', 'dest', 'path', 'literalpath', 'filepath', 'filter', 'include', 'exclude',
 ]);
 
+// 命令级目标的词法归一（单一实现：写目标提取与目录目标展开共用）：去首尾空白与包裹引号。
+function stripTargetQuotes(raw) {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  return trimmed === '' ? '' : trimmed.replace(/^["']|["']$/g, '');
+}
+
 // 注释起点（词首 `#`）：行首，或前一字符是空白 / `; | & (`——`foo#bar` 里的不是注释。
 // `)` **不在**集合里：`echo $(date)# > f` 的 `#` 与命令替换同属一个词（bash 先认词、再看 `#`），
 // 把它当注释会将其后的真重定向整段掩成字面量（fail-open）。代价是 `(…)#` 这种以 `)` 收尾的
@@ -317,13 +323,59 @@ function applyPatchHeredocs(command) {
   return bodies;
 }
 
+// 目的地型命令（cp / mv / Copy-Item / Move-Item / Remove-Item）的**段解析**（单一实现）：命令位置
+// 锚定、引号感知的段边界与「开关取值不是位置参数」三件事只在这里表达一次——写目标提取
+//（codexWriteTargetsFromCommand）与目录目标的 KI 展开（copyEffectiveFileTargets）共用同一份分词，
+// 不各扫一遍命令。返回每项 { name, namedTarget, targetDirectory, positionals }：
+//   namedTarget     = -Destination / -Dest 的取值（目的地语义）；
+//   targetDirectory = -t / --target-directory 的取值（GNU 前置目的地）；
+//   positionals     = 位置参数（按书写顺序；开关与其取值不参与）。
+function destinationCommandEntries(command, masked, starts) {
+  const entries = [];
+  const destinationRe = /(?:Copy-Item|Move-Item|Remove-Item|cp|mv)/gi;
+  let destMatch;
+  while ((destMatch = destinationRe.exec(command)) !== null) {
+    const nameEnd = destMatch.index + destMatch[0].length;
+    if (!starts.has(destMatch.index)) continue; // 非命令位置(如 `grep -n cp <file>` 的参数)
+    const afterName = command[nameEnd];
+    if (afterName !== undefined && !/\s/.test(afterName)) continue; // 命令名后须接空白(`cpio` 不是 `cp`)
+    const segment = command.slice(nameEnd, unquotedSegmentEnd(command, masked, nameEnd));
+    const named = /-(?:Destination|Dest)(?::|\s)+("[^"]*"|'[^']*'|[^\s;|&]+)/i.exec(segment);
+    const targetDir = /(?:^|[\s;&|])(?:--target-directory|-t)(?:\s*=\s*|\s+)("[^"]*"|'[^']*'|[^\s;|&]+)/i.exec(segment);
+    const tokens = segment.match(/"[^"]*"|'[^']*'|[^\s]+/g) || [];
+    const positionals = [];
+    let skipValue = false;
+    for (const token of tokens) {
+      if (skipValue) {
+        skipValue = false; // 上一个开关的取值不是位置参数
+        continue;
+      }
+      if (token.startsWith('-')) {
+        // `-Destination:<dir>` 自带取值（冒号形态）：它不是「吃下一个 token」的开关——把紧随其后的
+        // 源文件名当成开关取值跳过，会让目录目标展开拿不到源（Copy-Item -Destination:dir src 逃逸）。
+        const inlineValue = /^[-/][^:]*:/u.test(token);
+        const flag = token.replace(/^[-/]+/, '').replace(/:.*$/, '').toLowerCase();
+        skipValue = !inlineValue && DEST_VALUE_FLAGS.has(flag);
+        continue;
+      }
+      positionals.push(token);
+    }
+    entries.push({
+      name: destMatch[0].toLowerCase(),
+      namedTarget: named === null ? null : named[1],
+      targetDirectory: targetDir === null ? null : targetDir[1],
+      positionals,
+    });
+  }
+  return entries;
+}
+
 function codexWriteTargetsFromCommand(command) {
   if (typeof command !== 'string' || command.trim() === '') return [];
   const targets = [];
   // 目标归一化(剥引号 / 过滤空值与空设备 / 去重)——下方各模式共用,防多处口径漂移
   const addTarget = (raw) => {
-    let t = raw && raw.trim();
-    if (t) t = t.replace(/^["']|["']$/g, ''); // 剥引号
+    const t = stripTargetQuotes(raw); // 去空白 / 剥引号（单一实现见 stripTargetQuotes）
     if (t) {
       // 空设备不是写入目标，但"是设备"取决于执行它的 shell：
       //   - `nul` 只在 Windows 是空设备（大小写不敏感）；POSIX shell 上 `>nul` 会真的
@@ -418,44 +470,22 @@ function codexWriteTargetsFromCommand(command) {
   //      行命令时,「最后一个位置参数」取到下一行的参数,真正被写的 <dst> 反而从不被检查(逃逸)。
   // 非命令位置的内嵌形态(如 powershell -Command "…")不提取,属命令级检测的既有边界。
   // 命令结构与引号/注释/heredoc 掩码取自**本函数开头那一次**扫描（同一口径只算一次，此处不重复扫描）。
-  const destinationRe = /(?:Copy-Item|Move-Item|Remove-Item|cp|mv)/gi;
-  let destMatch;
-  while ((destMatch = destinationRe.exec(command)) !== null) {
-    const nameEnd = destMatch.index + destMatch[0].length;
-    if (!starts.has(destMatch.index)) continue; // 非命令位置(如 `grep -n cp <file>` 的参数)
-    const afterName = command[nameEnd];
-    if (afterName !== undefined && !/\s/.test(afterName)) continue; // 命令名后须接空白(`cpio` 不是 `cp`)
-    const segment = command.slice(nameEnd, unquotedSegmentEnd(command, masked, nameEnd));
-    const named = /-(?:Destination|Dest)(?::|\s)+("[^"]*"|'[^']*'|[^\s;|&]+)/i.exec(segment);
-    if (named) {
-      addTarget(named[1]);
+  // 命令段解析（命令位置锚定 / 段边界 / 开关取值）在 destinationCommandEntries 单点实现——本处只按
+  // 目的地语义取值，与目录目标的 KI 展开（copyEffectiveFileTargets）共用同一份分词。
+  for (const entry of destinationCommandEntries(command, masked, starts)) {
+    if (entry.namedTarget !== null) {
+      addTarget(entry.namedTarget);
       continue;
     }
     // GNU 前置目的地:只把 `-t` 当普通开关跳过取值并不够——那样仍会取到最后一个位置参数
     // (即源,通常在白名单内)而真正被写的目录不被检查(fail-open)。
-    const targetDir = /(?:^|[\s;&|])(?:--target-directory|-t)(?:\s*=\s*|\s+)("[^"]*"|'[^']*'|[^\s;|&]+)/i.exec(segment);
-    if (targetDir) {
-      addTarget(targetDir[1]);
+    if (entry.targetDirectory !== null) {
+      addTarget(entry.targetDirectory);
       continue;
     }
     // 位置形态:取最后一个位置参数——开关与开关取值不参与(Remove-Item 无 -Destination 语义,
     // 其 -Path 由上方路径型模式按既有语义提取,此处只兜底纯位置形态)。
-    const tokens = segment.match(/"[^"]*"|'[^']*'|[^\s]+/g) || [];
-    let positional = '';
-    let skipValue = false;
-    for (const token of tokens) {
-      if (skipValue) {
-        skipValue = false; // 上一个开关的取值不是位置参数
-        continue;
-      }
-      if (token.startsWith('-')) {
-        const flag = token.replace(/^[-/]+/, '').replace(/:.*$/, '').toLowerCase();
-        skipValue = DEST_VALUE_FLAGS.has(flag);
-        continue;
-      }
-      positional = token;
-    }
-    addTarget(positional);
+    addTarget(entry.positionals.length > 0 ? entry.positionals[entry.positionals.length - 1] : '');
   }
   // .NET File API:写 API 的目标参数按语义区分——WriteAll*/AppendAll*/Delete 目标 = 第一参数;
   // Copy(source, destination) / Move(source, destination) 目标 = 第二参数(第一参数是源路径,守卫应检查写入目标)
@@ -477,6 +507,46 @@ function codexWriteTargetsFromCommand(command) {
     for (const rawLine of body.split('\n')) {
       const header = patchHeaderRe.exec(rawLine.replace(/\r$/, ''));
       if (header) addTarget(header[1]);
+    }
+  }
+  return targets;
+}
+
+// 目录型拷贝的**有效文件目标**（KI 门专用）：cp / Copy-Item 把文件拷进一个**已存在的目录**时，真正
+// 落笔的是 `<目录>/<源文件名>`——目录串里没有文件名，KI 文件名判据（以及「父目录是否本 change」）
+// 都看不见它，而 .specs/ 白名单会放行目录目标（如 review 相位 `cp /tmp/KNOWN-ISSUES.md .specs/<change>/`）。
+// 边界：只展开拷贝类命令与目录型目的地（-Destination / -t / 位置形态的最后一个位置参数）；目录不存在 /
+// 不可读 / 非目录 ⇒ 不展开（拷贝本身会失败，不做猜测）。返回调用方拼写的路径串，归一 / 根外 / 物理落点
+// 仍走 resolveWriteTarget（不新增第二份路径解析）；结果**只进 KI 门**——白名单判定仍只用
+// codexWriteTargetsFromCommand 的返回值，非 KI 拷贝行为零变化。
+async function copyEffectiveFileTargets(command) {
+  if (typeof command !== 'string' || command.trim() === '') return [];
+  const { masked, starts } = scanCommandStructure(command);
+  const targets = [];
+  for (const entry of destinationCommandEntries(command, masked, starts)) {
+    if (entry.name !== 'cp' && entry.name !== 'copy-item') continue;
+    const destinationRaw = entry.namedTarget ?? entry.targetDirectory
+      ?? (entry.positionals.length > 0 ? entry.positionals[entry.positionals.length - 1] : '');
+    const destination = stripTargetQuotes(destinationRaw);
+    if (destination === '') continue;
+    const explicitDirectory = entry.namedTarget !== null || entry.targetDirectory !== null;
+    const sourceTokens = explicitDirectory ? entry.positionals : entry.positionals.slice(0, -1);
+    const sources = sourceTokens
+      .map((token) => stripTargetQuotes(token))
+      .filter((token) => token !== '' && token !== destination);
+    if (sources.length === 0) continue;
+    let isDirectory = false;
+    try {
+      isDirectory = (await fs.stat(path.resolve(runRoot, destination))).isDirectory();
+    } catch {
+      isDirectory = false; // 不存在 / 不可读 / 非目录 ⇒ 不展开（拷贝本身会失败）
+    }
+    if (!isDirectory) continue;
+    for (const source of sources) {
+      const base = path.basename(source.replace(/[\\/]+$/u, ''));
+      if (base === '' || base === '.' || base === '..') continue;
+      const effective = path.join(destination, base);
+      if (!targets.includes(effective)) targets.push(effective);
     }
   }
   return targets;
@@ -761,7 +831,8 @@ function blockUnsafeWriteTarget(rawTarget, reason, label = '写入') {
 //   · 物理目标 basename = KNOWN-ISSUES.md（win32/darwin 归一为小写比较；其它平台按原样）；
 //   · 空闲（无 state / 无 activeChange / status === completed）→ 放行；
 //   · 非 archive 相位 → 拒（任何路径：docs、worktree 隔离区、项目根外同判）；
-//   · archive 相位 → 只放行父目录 = activeChange 或以 `-<activeChange>` 结尾的路径。
+//   · archive 相位 → 只放行父目录 = activeChange，或严格形如 `<YYYY-MM-DD>-<activeChange>` 的
+//     归档目录（不做后缀匹配——别的 change 的目录不能因为以 `-<activeChange>` 结尾就被认作本 change 的）。
 // 物理目标取 resolveWriteTarget 的 physicalRel（链接遵循后的真实落点），不另写第二份路径解析；
 // 大小写归一沿用 CASE_INSENSITIVE_FS 策略常量（与 state 文件判据同口径）——win32/darwin 上
 // 大小写变体与 `<日期>-<change>` 目录名的大小写变体都是同一实体，逐字节比较会误拒本 change 的
@@ -785,17 +856,23 @@ function physicalWriteTargetPath(resolvedTarget) {
   return path.join(runRoot, ...resolvedTarget.targetRel.split('/'));
 }
 
-// archive 相位的父目录归属：目录名 = activeChange，或以 `-<activeChange>` 结尾（归档目录形态
-// `<日期>-<change-id>`）。空闲放行由调用方先判（见 enforceKnownIssuesPhaseGate）。
-function knownIssuesParentBelongsToChange(parentName, activeChange) {
+// archive 相位的父目录归属：目录名 = activeChange，或**严格**形如 `<YYYY-MM-DD>-<activeChange>`
+// 的归档目录。后缀匹配（endswith('-'+change)）会把别的 change 的归档目录判成本 change 的——
+// `2026-12-01-x-foo` 属于 `x-foo`，却以 `-foo` 结尾，于是协调者可以覆盖另一份冻结件。
+// 归档目录名规则的单源判据是状态族的 isArchivedChangeDirName（日期前缀与日历自洽由 time-utils
+// 单源表达；本文件不写第二份日期前缀正则——日期前缀形态另有引擎单源机检）。动态取用：只有
+// archive 相位写 KI 才走到这里，普通工具调用不为一次判定加载整个状态族模块图。空闲放行由调用方先判。
+async function knownIssuesParentBelongsToChange(parentName, activeChange) {
   const parent = foldCaseValue(parentName);
   const change = foldCaseValue(activeChange);
-  return parent === change || parent.endsWith('-' + change);
+  if (parent === change) return true;
+  const { isArchivedChangeDirName } = await import('./lib/state-io.mjs');
+  return isArchivedChangeDirName(parent, change);
 }
 
 // 拦截报文沿用既有 hookBlock 形态（BLOCKED + 恢复指引）：点名当前节点 / activeChange / 目标父目录，
 // 并给出允许形态（照抄即可推进）。
-function enforceKnownIssuesPhaseGate(resolvedTarget, phase) {
+async function enforceKnownIssuesPhaseGate(resolvedTarget, phase) {
   const physicalTarget = physicalWriteTargetPath(resolvedTarget);
   if (physicalTarget === null) return;
   if (!isKnownIssuesFileName(path.basename(physicalTarget))) return;
@@ -816,10 +893,10 @@ function enforceKnownIssuesPhaseGate(resolvedTarget, phase) {
     );
   }
   const parentName = path.basename(path.dirname(physicalTarget));
-  if (knownIssuesParentBelongsToChange(parentName, phase.activeChange)) return;
+  if (await knownIssuesParentBelongsToChange(parentName, phase.activeChange)) return;
   hookBlock(
     'BLOCKED: KNOWN-ISSUES.md "' + resolvedTarget.raw + '" 的父目录 "' + parentName + '" 不是当前 change 的遗留清单（activeChange = ' + phase.activeChange + '）',
-    '恢复: archive 相位只放行本 change 的 KI——父目录须为 "' + phase.activeChange + '" 或以 "-' + phase.activeChange + '" 结尾（例: .specs/' + phase.activeChange + '/KNOWN-ISSUES.md、.specs/archive/<日期>-' + phase.activeChange + '/KNOWN-ISSUES.md）',
+    '恢复: archive 相位只放行本 change 的 KI——父目录须为 "' + phase.activeChange + '" 本身，或严格形如 <YYYY-MM-DD>-' + phase.activeChange + ' 的归档目录（例: .specs/' + phase.activeChange + '/KNOWN-ISSUES.md、.specs/archive/<日期>-' + phase.activeChange + '/KNOWN-ISSUES.md）',
   );
 }
 
@@ -1279,6 +1356,11 @@ async function main() {
     // **状态文件**恒拦——否则删掉 state 文件就能重建 executionMode=direct 的状态造成持久降级。
     // 协议文件、链接/硬链拒绝、隔离区放行与白名单仍只在活跃流程生效（用户裁决 2026-11-09）。
     if (writeTargets.length > 0) {
+      // 目录型拷贝的有效文件目标（KI 门专用）：目录串里没有文件名，KI 判据此前看不见
+      // `cp <src> <已存在目录>/` 真正落笔的文件；白名单仍只判下方 writeTargets（非 KI 拷贝行为不变）。
+      for (const effectiveTarget of await copyEffectiveFileTargets(command)) {
+        await enforceKnownIssuesPhaseGate(await resolveWriteTarget(effectiveTarget), knownIssuesPhase);
+      }
       for (const t of writeTargets) {
         const resolvedTarget = await resolveWriteTarget(t);
         const targetRel = resolvedTarget ? resolvedTarget.targetRel : null;
@@ -1307,7 +1389,7 @@ async function main() {
         }
         // KI 相位门（两通道同判之一）：在 resolveWriteTarget 与 state/protocol/链接检查之后、
         // 隔离区早退与相位白名单之前——两处早退都不得豁免它（否则同一 KI 换个工具/换个目录就能写）。
-        enforceKnownIssuesPhaseGate(resolvedTarget, knownIssuesPhase);
+        await enforceKnownIssuesPhaseGate(resolvedTarget, knownIssuesPhase);
         // worktree 隔离区放行(与 file_path 判定共用同一判定——同路径同结论);
         // 放行前置 = 物理包含性(词法命中但真实落点在区外 → 拒,不放行)
         if (targetRel !== null && isInsideAgentWorktree(targetRel)) {
@@ -1364,7 +1446,7 @@ async function main() {
   // ── KI 相位门（两通道同判之二）──────────────────────────────────────────────
   // 在 target 解析与 blocked/保护集检查之后、worktree 早退与相位白名单之前：与上方 Bash 分支
   // 调用同一判据（不写第二份），隔离区早退与白名单前缀因此都豁免不了它。
-  enforceKnownIssuesPhaseGate(fileTarget, knownIssuesPhase);
+  await enforceKnownIssuesPhaseGate(fileTarget, knownIssuesPhase);
 
   // ── worktree 隔离区放行（CC Agent isolation:"worktree"）────────────────────
   // 判定实现见 isInsideAgentWorktree + agentWorktreeWriteStaysIsolated（与上方 Bash 命令写入

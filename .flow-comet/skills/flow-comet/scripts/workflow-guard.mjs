@@ -588,7 +588,12 @@ async function main() {
     // 八步要点与三条硬边界放到同一屏——否则遗留清单会停在 NEXT: done，而交接段是只读的（不改归档 KI）。
     // 位置在状态落盘之后：提示不改退出码、不写 state、不是门禁；不带 --apply 的预演不打印（交接的前提
     // 是归档真的落盘，预演时还没有冻结件）。
-    if (isArchive) printPostArchiveNotice(archiveResolution);
+    // 只在位置解析为 archived 时打印：活动目录仍在场（夹具或恢复路径）时 archiveResolution.display 指向
+    // 活动路径——那里没有冻结件，交接指引会把读者带到一份不存在的归档清单。活动位置的说明由上方
+    // RECHECK 行独立给出，两者不合并。
+    if (isArchive && archiveResolution !== null && archiveResolution.status === 'archived') {
+      printPostArchiveNotice(archiveResolution);
+    }
     return;
   }
   console.log('ALL CHECKS PASSED');

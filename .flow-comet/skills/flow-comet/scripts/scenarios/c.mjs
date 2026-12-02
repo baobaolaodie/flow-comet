@@ -2212,6 +2212,76 @@ export const ENTRIES = [
       assertExit(resNoFixAsFix, 1);
       assertOut(resNoFixAsFix, '裁决「要求修复」要求条目处置为 [已修]');
 
+      // ---------- 与归档同一发现集的两道口径门 ----------
+      // ⑬ 归一 id 唯一：归档按 reviewFindingId 建索引、归一后比较（F1 与 F-1 是同一个 id）——两个
+      // 发现用两种拼写时，归档既拒引用（重复）又要求覆盖（两个 [转待办] 各出现一次），执行者无法靠改
+      // KNOWN-ISSUES 修复。同一发现集（含带 id 的 [已修] 发现）在 review 出口就必须唯一。反向构造只改 id。
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n'
+        + '- **F1 · 重复 id 甲**：某处问题 [已修]\n'
+        + '- **F-1 · 重复 id 乙**：另一处问题 [已修]\n\n## 结论\n\n通过\n');
+      const resDuplicateId = runGuard(['exit', 'review'], dir);
+      assertExit(resDuplicateId, 1);
+      assertOut(resDuplicateId, '重复');
+      assertOut(resDuplicateId, 'F1');
+      assertOut(resDuplicateId, 'F-1');
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n'
+        + '- **F1 · 唯一 id 甲**：某处问题 [已修]\n'
+        + '- **F2 · 唯一 id 乙**：另一处问题 [已修]\n\n## 结论\n\n通过\n');
+      const resUniqueId = runGuard(['exit', 'review'], dir);
+      assertExit(resUniqueId, 0);
+      assertOut(resUniqueId, 'ALL CHECKS PASSED');
+      // ⑭ 裁决指认按**完整 id**：只点名 F10 的裁决不得顺带清掉 F1 的缺裁决（子串匹配的失效形态）。
+      // 反向构造：为 F1 单独补一条裁决后放行。
+      const idBoundaryReview = (extra) => '# REVIEW\n\n## 发现\n\n### Major\n\n'
+        + '- **F1 · 未点名的升级项**：某处问题 [升级]\n'
+        + '- **F10 · 被点名的升级项**：另一处问题 [升级]\n\n'
+        + '- 用户裁决：接受不修 —— 发现 F10：该问题属外部平台限制，接受现状\n'
+        + extra + '\n## 结论\n\n通过\n';
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', idBoundaryReview(''));
+      const resIdBoundary = runGuard(['exit', 'review'], dir);
+      assertExit(resIdBoundary, 1);
+      assertOut(resIdBoundary, 'F1 · 未点名的升级项');
+      assertOut(resIdBoundary, '缺用户裁决记录');
+      assertNotOut(resIdBoundary, 'F10 · 被点名的升级项');
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md',
+        idBoundaryReview('- 用户裁决：接受不修 —— 发现 F1：该问题属外部平台限制，接受现状\n'));
+      const resIdBoundaryOk = runGuard(['exit', 'review'], dir);
+      assertExit(resIdBoundaryOk, 0);
+      assertOut(resIdBoundaryOk, 'ALL CHECKS PASSED');
+      // 同一发现用 F1 / F-1 两种拼写引用仍合法（与归档来源门的归一 id 同口径）
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n'
+        + '- **F1 · 双向拼写的升级项**：某处问题 [升级]\n\n'
+        + '- 用户裁决：接受不修 —— 发现 F-1：该问题属外部平台限制，接受现状\n\n## 结论\n\n通过\n');
+      const resIdSpelling = runGuard(['exit', 'review'], dir);
+      assertExit(resIdSpelling, 0);
+      assertOut(resIdSpelling, 'ALL CHECKS PASSED');
+      // ⑮ 首行处置唯一：与 [已修] 同行的 [升级] 不得被当作「升级」通过（既有 [升级] [转待办]
+      // 延期形态不受影响——它由细则保留，见上方 m-1 / m-11 的用例）。
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n'
+        + '- **F1 · 同行双处置的项**：某处问题 [已修] [升级]\n'
+        + '  用户裁决：接受不修 — 该问题属外部平台限制，接受现状\n\n## 结论\n\n通过\n');
+      const resConflictingDisposition = runGuard(['exit', 'review'], dir);
+      assertExit(resConflictingDisposition, 1);
+      assertOut(resConflictingDisposition, '处置');
+      assertOut(resConflictingDisposition, 'F1 · 同行双处置的项');
+      // ⑯ 裁决理由必须与结果同一行：分隔符后的换行 + 缩进字段不是理由（跨行空白匹配的失效形态）
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n'
+        + '- **F30 · 跨行理由的升级项**：某处问题 [升级]\n'
+        + '  用户裁决：接受不修 —\n'
+        + '  影响：仅日志\n\n## 结论\n\n通过\n');
+      const resRulingCrossLine = runGuard(['exit', 'review'], dir);
+      assertExit(resRulingCrossLine, 1);
+      assertOut(resRulingCrossLine, '缺非空理由');
+      assertOut(resRulingCrossLine, 'F30 · 跨行理由的升级项');
+      // ⑰ 前导 id 必须是**完整 token**：F1-2 不得被当成 F1（归档侧按同一 id 索引，F1-2 不是前导 id）
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n'
+        + '- **F1-2 · 带后缀的非法 id**：[升级]\n'
+        + '  用户裁决：接受不修 — 该问题属外部平台限制，接受现状\n\n## 结论\n\n通过\n');
+      const resSuffixId = runGuard(['exit', 'review'], dir);
+      assertExit(resSuffixId, 1);
+      assertOut(resSuffixId, '前导 id');
+      assertOut(resSuffixId, 'F1-2 · 带后缀的非法 id');
+
       // 子断言:文档口径与实现对齐——review SKILL 须写明「单独段落（指向条目 + [升级] 承接）」
       // 也是合法裁决位置，避免文档只写「同段或文末」而收窄实现语义（文档未同步 = RED）。
       const reviewSkillText = fs.readFileSync(
