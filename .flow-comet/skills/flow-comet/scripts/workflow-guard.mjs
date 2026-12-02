@@ -258,7 +258,7 @@ async function checkPromptDeclarations({ node, state }) {
   process.exit(1);
 }
 
-// POST-ARCHIVE 提示（AC-12）：归档路径 + 交接八步要点 + 三条硬边界。文案固定（可断言），措辞与归档册
+// POST-ARCHIVE 提示：归档路径 + 交接八步要点 + 三条硬边界。文案固定（可断言），措辞与归档册
 // 「归档完成后的交接」段、reference/post-archive-handoff.md 同一口径；这里只打印，不做任何判定。
 function printPostArchiveNotice(resolution) {
   console.log('POST-ARCHIVE: 归档路径 ' + resolution.display);
@@ -266,7 +266,7 @@ function printPostArchiveNotice(resolution) {
   console.log('POST-ARCHIVE: 三条硬边界 —— 不做分支操作 / 不修改归档 KI / 不写 state');
 }
 
-// PRE-MOVE 提示（AC-10）：`exit archive --preflight` 通过、`ALL CHECKS PASSED` 之后打印——预检只读，
+// PRE-MOVE 提示：`exit archive --preflight` 通过、`ALL CHECKS PASSED` 之后打印——预检只读，
 // 搬目录仍是人要先看清单再做的不可逆动作。文案固定（可断言），措辞与归档册「预检 → 展示确认 → 搬目录」
 // 同一口径；这里只打印，不做任何判定：不改退出码、不写 state、不是门禁。非 archive 节点不打印（archive
 // 专属行，不与 execute 家族的 PREFLIGHT 行混淆）。
@@ -369,7 +369,7 @@ async function main() {
     await runStructuralPreflight({ protocol, node, state });
     console.log('ALL CHECKS PASSED');
     console.log('PREFLIGHT: structural checks only（结构预检通过；推进仍由 exit ' + node.id + ' --apply 负责）');
-    // 三处同屏提示之一（AC-10）：预检通过 = 「清单已判过，下一步是展示确认后搬目录」。同样只 console，
+    // 三处同屏提示之一：预检通过 = 「清单已判过，下一步是展示确认后搬目录」。同样只 console，
     // 预检仍是只读（不写 state），仍不改退出码、不替代门禁；非 archive 节点不打印。
     if (node.id === 'archive') printPreMoveNotice();
     return;
@@ -426,7 +426,7 @@ async function main() {
   // 给出该绑定的补齐命令），也可能表现为声明标记没覆盖必需项（本门的报文逐项点名缺哪个协议文件 /
   // 哪个必需技能）。证据门先说话，本门收口——两者都说同一件事时不会各给一条互相打断的路径。
   await runSkillLoadMarkerGate({ node, state });
-  // —— 归档出口复核（AC-11）——
+  // —— 归档出口复核 ——
   // 搬目录是全程唯一不可逆动作：搬完之后归档目录里的 KNOWN-ISSUES.md 就是**冻结件**，而交接段边界
   // 明确「不修改归档 KI」——坏 KI 一旦被搬走就再也修不回来。所以出口在搬之后用**同一** KI 门复核它
   // （判据单源在 guard-gates 的 runKnownIssuesGate，与搬目录前的预检同一实现；本处只做目录定位与一行
@@ -584,7 +584,7 @@ async function main() {
     await writeJson(file, state);
     console.log('ALL CHECKS PASSED');
     printNext(protocol, next);
-    // POST-ARCHIVE 提示（AC-12）：exit archive --apply 成功、NEXT: done 已打印之后，把归档路径、交接
+    // POST-ARCHIVE 提示：exit archive --apply 成功、NEXT: done 已打印之后，把归档路径、交接
     // 八步要点与三条硬边界放到同一屏——否则遗留清单会停在 NEXT: done，而交接段是只读的（不改归档 KI）。
     // 位置在状态落盘之后：提示不改退出码、不写 state、不是门禁；不带 --apply 的预演不打印（交接的前提
     // 是归档真的落盘，预演时还没有冻结件）。

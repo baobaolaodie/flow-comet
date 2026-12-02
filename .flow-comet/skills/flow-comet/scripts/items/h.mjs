@@ -221,12 +221,12 @@ export const ENTRIES = [
       // 归档提名随证据落盘（该 change 无任务 SUMMARY → 扫描 0 份，理由写明无候选入库）
       const archiveRecorded = runState(['record', 'archive', archiveRecordJson('archived')], dir);
       assertExit(archiveRecorded, 0);
-      // 同屏提示（AC-10）：record archive 成功 → 一行 PRE-MOVE 把「展示 + 确认 + 搬目录」放到同一屏。
+      // 同屏提示：record archive 成功 → 一行 PRE-MOVE 把「展示 + 确认 + 搬目录」放到同一屏。
       // 只多打一行：退出码不变、不写 state（本命令的写面仍只有它自己的证据）。
       assertOut(archiveRecorded, 'PRE-MOVE: ');
       assertOut(archiveRecorded, '用户确认');
       assertOut(archiveRecorded, '搬目录');
-      // 同屏提示（AC-10）：next 路由到 archive → 一行 PREFLIGHT 把「先编 KI → 预检 → 展示确认 → 搬目录」
+      // 同屏提示：next 路由到 archive → 一行 PREFLIGHT 把「先编 KI → 预检 → 展示确认 → 搬目录」
       // 放在同一屏。路由到 archive 需要前序节点的产物面在场，故临时补一份最小面、用完即删——下面的归档
       // 提名按活动目录里的 SUMMARY 份数对账，多一份就会改变判定。
       const routeSurface = {
@@ -294,7 +294,7 @@ export const ENTRIES = [
       const preMove = runGuard(['exit', 'archive', '--preflight'], dir);
       assertExit(preMove, 0);
       assertOut(preMove, 'ALL CHECKS PASSED');
-      // 同屏提示（AC-10）：预检通过 → PRE-MOVE（预检只读、未搬目录；展示 + 确认 + 搬目录）。
+      // 同屏提示：预检通过 → PRE-MOVE（预检只读、未搬目录；展示 + 确认 + 搬目录）。
       assertOut(preMove, 'PRE-MOVE: ');
       assertOut(preMove, '未搬目录');
       assertOut(preMove, '用户确认');
@@ -308,9 +308,9 @@ export const ENTRIES = [
       if (!fs.existsSync(path.join(dir, '.specs', 'archive', '2026-08-11-arch-demo', 'KNOWN-ISSUES.md'))) {
         throw new Error('遗留问题清单应随工件归档');
       }
-      // ③' 搬后出口复核（AC-11）：真实移动之后归档目录里的 KI 就是冻结件，exit --apply 用同一门复核
+      // ③' 搬后出口复核：真实移动之后归档目录里的 KI 就是冻结件，exit --apply 用同一门复核
       // 它。先把归档 KI 改坏 → BLOCK 且 state 未 apply（字节零改写、activeChange 仍非空、未进入完成态）；
-      // 只修这一处 → 同一 exit 通过并打印 POST-ARCHIVE 提示（AC-12）。
+      // 只修这一处 → 同一 exit 通过并打印 POST-ARCHIVE 提示。
       const archivedKnownIssues = path.join(dir, '.specs', 'archive', '2026-08-11-arch-demo', 'KNOWN-ISSUES.md');
       const recheckStateBefore = readStateBytes(dir);
       fs.writeFileSync(archivedKnownIssues, '# 遗留问题\n\n无。\n', 'utf8');
@@ -387,8 +387,8 @@ export const ENTRIES = [
       if (!fs.existsSync(markerInArchive)) throw new Error('声明标记应随目录移入归档路径');
       // 出口：标记经归档路径解析命中（活动路径已不存在）→ 通过且无兼容警告
       assertExit(runGuard(['entry', 'archive'], dir), 0);
-      // 搬后出口复核（AC-11 · 负 / 恢复）：真实移动后把归档 KI 改坏 → exit --apply BLOCK，state 未 apply
-      // （字节零改写）；只改本 change 自己的归档 KI 后重跑通过——与 H2 同一判据的另一条路径。
+      // 搬后出口复核（负 / 恢复）：真实移动后把归档 KI 改坏 → exit --apply BLOCK，state 未 apply
+      // （字节零改写）；只改本 change 自己的归档 KI 后重跑通过——同一判据的另一条路径。
       const archivedKnownIssues = path.join(dir, '.specs', 'archive', '2026-08-11-arch-mk', 'KNOWN-ISSUES.md');
       const recheckStateBefore = readStateBytes(dir);
       fs.writeFileSync(archivedKnownIssues, '# 遗留问题\n\n无。\n', 'utf8');

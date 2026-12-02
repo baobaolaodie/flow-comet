@@ -405,7 +405,7 @@ export function structuralPreflightHint(nodeId) {
   }) + ' 做结构预检（只跑结构性门禁，不写 state、不推进状态）；完整 exit（不带 --apply）是节点收尾的全链预演';
 }
 
-// 归档路由的预检提示（AC-10）：archive 不是「跑一次结构预检」就够了——搬目录是本流程唯一的不可逆
+// 归档路由的预检提示：archive 不是「跑一次结构预检」就够了——搬目录是本流程唯一的不可逆
 // 动作，提示必须把「先编 KI → 预检（主判点）→ 展示确认 → 搬目录」这条顺序放在同一行，否则执行者
 // 跳过预检直接 mv 时，同屏没有任何召回。命令文本与其余 PREFLIGHT 走同一实现（scriptCommand），
 // 不手拼裸脚本名。提示只 console：不改退出码、不写 state、不替代门禁。
@@ -417,7 +417,7 @@ function archivePreflightHint() {
     + ' 做主判点（只读，不搬目录）→ 逐条展示全部 KI 与门结果并取得用户确认 → 搬目录';
 }
 
-// 搬目录前的同屏提示（AC-10）：record archive 成功打印一次，exit archive --preflight 通过后在守卫侧
+// 搬目录前的同屏提示：record archive 成功打印一次，exit archive --preflight 通过后在守卫侧
 // 打印一次。搬目录是本流程唯一的不可逆动作，「展示全部 KI + 门结果 → 用户确认」必须在这一屏被召回；
 // 预检之后改动 KI 就得重跑预检，否则展示的是没被预检过的那份清单。本常量只承载文案，打印处只 console：
 // 不改退出码、不写 state、不替代门禁。
@@ -1155,7 +1155,7 @@ export async function runRecord(protocol, argv) {
     return;
   }
   printNext(protocol, nodeView?.routeNode ?? null, state.executionMode ?? 'subagent');
-  // 三处同屏提示之一（AC-10）：record archive 成功 = 「KI 已记录，下一步是搬目录」。提示追加在既有
+  // 三处同屏提示之一：record archive 成功 = 「KI 已记录，下一步是搬目录」。提示追加在既有
   // 尾部视图之后、只在本次记录的是 archive 节点时打印——非 archive 的记录不出现 archive 专属行；
   // 不改退出码、不写 state（本命令的写面仍只有它自己的证据）。
   if (nodeId === 'archive') console.log('PRE-MOVE: ' + PRE_MOVE_NOTICE);

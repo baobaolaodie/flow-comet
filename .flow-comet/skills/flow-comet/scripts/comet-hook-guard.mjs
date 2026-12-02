@@ -844,7 +844,7 @@ function blockUnsafeWriteTarget(rawTarget, reason, label = '写入') {
 //      各相位都落在前缀内——而遗留清单只在 archive 相位编（否则它成了各相位的待办停车场）；
 //   ② archive 白名单含 `.specs/archive/`，别的 change 的归档 KI 同样落在前缀内（改写别人的归档
 //      遗留项本不该被放行）。
-// 判据（DESIGN §1 决策 2）：
+// 判据：
 //   · 物理目标 basename = KNOWN-ISSUES.md（win32/darwin 归一为小写比较；其它平台按原样）；
 //   · 空闲（无 state / 无 activeChange / status === completed）→ 放行；
 //   · 非 archive 相位 → 拒（任何路径：docs、worktree 隔离区、项目根外同判）；

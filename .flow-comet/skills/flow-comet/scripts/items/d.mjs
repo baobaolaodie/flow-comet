@@ -84,7 +84,7 @@ export const ENTRIES = [
       const blocked = runHook(['before_tool'], dir,
         { tool_name: 'Write', tool_input: { file_path: path.join(dir, 'src', 'evil.py') } });
       assertExit(blocked, 2);
-      // ── KI 相位门（known-issue 纪律 · 单一判据两通道）────────────────────────────
+      // ── KI 相位门（单一判据两通道）────────────────────────────
       // archive 相位按父目录规则放行本 change 的 KI（活动目录 / 归档目录都算），别的 change 的
       // 归档 KI 仍拒——归档白名单的 .specs/archive/ 前缀本会放行它，KI 门是白名单之前的独立判据。
       const kiAbs = path.join(dir, '.specs', CHANGE_ID, 'KNOWN-ISSUES.md');
