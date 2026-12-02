@@ -2087,6 +2087,21 @@ export async function runKnownIssuesGate({ changeDir, displayDir, nodeId, recove
 export async function runKnownIssuesPreflightGate({ node, state }) {
   if (node.id !== 'archive') return;
   if (!state.activeChange) return; // 无活跃 change 由 runStructuralPreflight 的前置判据报（不在这里给第二种说法）
+  // 预检只判**活动目录**：change 已经归档（活动目录整份搬走）时必须先说清这一点——否则缺件恢复句会让
+  // 执行者在 .specs/<id>/ 重建活动目录，位置解析活动优先，出口复核随之转成「不适用」，归档清单反而
+  // 没人复核。已归档时只给归档清单的修改路径；其它状态（active / missing）保持既有判据与恢复句。
+  const location = await resolveChangeDir({
+    root: runRoot,
+    changeName: state.activeChange,
+    createdAt: state.createdAt,
+  });
+  if (location.status === 'archived') {
+    console.error('BLOCKED: 本 change 已归档——预检只判活动目录: ' + location.display);
+    console.error('恢复: 归档清单已定稿（冻结件），出口会用同一道门复核它；要改就改 '
+      + location.display + '/KNOWN-ISSUES.md 后重跑 exit archive --apply（不要重建 .specs/'
+      + state.activeChange + '/ 活动目录——重建会改变位置解析并跳过归档清单复核）');
+    process.exit(1);
+  }
   await runKnownIssuesGate({
     changeDir: path.join(runRoot, '.specs', state.activeChange),
     displayDir: '.specs/' + state.activeChange,

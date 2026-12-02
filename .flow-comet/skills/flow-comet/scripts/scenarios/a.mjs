@@ -2200,7 +2200,7 @@ export const ENTRIES = [
       // 反向构造（单变量 = 只改名）：照抄上面的改名命令后同一 exit 通过——恢复动作真的可执行。
       fs.renameSync(path.join(dir, '.specs/archive', 'foo-' + CHANGE_ID),
         path.join(dir, '.specs/archive', todayPrefix + '-' + CHANGE_ID));
-      // 子断言（搬后出口复核 · in-place 扩展 AC-11 / AC-12）：真实搬目录之后，归档目录就是**冻结件**，
+      // 子断言（搬后出口复核 · in-place 扩展）：真实搬目录之后，归档目录就是**冻结件**，
       // exit 用同一 KI 门复核它（同一判据、不同位置——不另写形状 / 来源判定）。四类各一：
       //   负（来源面判不了：归档 REVIEW 缺席 → fail-closed）→ 补上即通过；
       //   负（形状）/ 负（来源）→ 每条 BLOCK 且 state 字节零改写（门禁不写盘、不替人 apply）；
@@ -2239,6 +2239,14 @@ export const ENTRIES = [
       assertOut(resArchivedRenamed, '重跑 exit archive --apply');
       // 预演不推销交接：不带 --apply 时 POST-ARCHIVE 提示不在场。
       assertNotOut(resArchivedRenamed, 'POST-ARCHIVE');
+      // 已归档 + 只预检（活动目录已不在）：预检只判活动目录——不得给「在 .specs/<id>/ 创建」的恢复句
+      //（照做会重建活动目录，位置解析活动优先，出口复核转成「不适用」而跳过归档清单复核）；应指向归档
+      // 清单与 exit archive --apply。
+      const archivedPreflight = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(archivedPreflight, 1);
+      assertOut(archivedPreflight, '已归档');
+      assertOut(archivedPreflight, 'exit archive --apply');
+      assertNotOut(archivedPreflight, '在 .specs/' + CHANGE_ID + '/ 创建');
       // 负例①：归档 KI 形状坏（记录式无遗留）→ BLOCK，state 未 apply（字节零改写 + 身份 / 状态不动）
       const archivedStateBefore = readStateBytes(dir);
       writeFile(dir, archivedKnownIssuesRel, '# 遗留问题\n\n无。\n');
@@ -2331,7 +2339,7 @@ export const ENTRIES = [
       const preflightBytes = readStateBytes(dir);
       const preflightArchive = runGuard(['exit', 'archive', '--preflight'], dir);
       assertExit(preflightArchive, 0);
-      // 三处同屏提示之一（AC-10）：预检通过后把「展示全部 KI + 门结果 → 用户确认 → 搬目录」放到同一屏。
+      // 三处同屏提示之一：预检通过后把「展示全部 KI + 门结果 → 用户确认 → 搬目录」放到同一屏。
       // 只多打一行：预检仍是只读（state 字节零改写），仍不改退出码、不替代门禁。
       assertOut(preflightArchive, 'PRE-MOVE: ');
       assertOut(preflightArchive, '未搬目录');
@@ -2468,7 +2476,7 @@ export const ENTRIES = [
         const blocked = runGuard(['exit', 'archive', '--preflight'], dir);
         assertExit(blocked, 1);
         for (const keyword of keywords) assertOut(blocked, keyword);
-        // F3 的反向对照：同一条恢复句在搬目录前（预检侧）仍给 --preflight——终点按调用方给，不是全局改词。
+        // 反向对照：同一条恢复句在搬目录前（预检侧）仍给 --preflight——终点按调用方给，不是全局改词。
         assertTrue(lastLineOf(blocked).includes('exit archive --preflight'),
           '预检 BLOCK 的最后一行恢复应仍给 exit archive --preflight，实际: ' + lastLineOf(blocked));
         writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', goodKnownIssues);
