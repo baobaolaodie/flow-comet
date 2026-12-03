@@ -42,26 +42,40 @@ This node finalizes a completed change by extracting reusable lessons from the d
 
 5. **Compile the leftover issues list (problem-handling principle)**: Before the move, collect everything that remains open or known-limited in this change:
    - REVIEW.md findings marked `[转待办]` (deferred — recorded but not fixed) plus any known limitations captured during the change.
-   - **需要模板时**读 `../flow-comet/reference/KNOWN-ISSUES-template.md`（当你归档时要编遗留清单、需要模板时读它）——含「遗留清单」段骨架与「使用说明」（模板本身是分发产物：零过程代号；归档实例不受此限）。
-   - Write `.specs/<change-id>/KNOWN-ISSUES.md` — each entry: issue description, why it was deferred, and where it may surface again.
+   - **需要模板时**读 `../flow-comet/reference/KNOWN-ISSUES-template.md`（当你归档时要编遗留清单、需要模板时读它）——含「遗留清单」段骨架、一条四字段示例、无遗留写法与「使用说明」（模板本身是分发产物：零过程代号；归档实例不受此限）。
+   - Write `.specs/<change-id>/KNOWN-ISSUES.md`——每条 = 一个顶层列表项 + 四字段：来源 / 延期理由 / 再现 / 跟进（四行缩进子行，各恰一次、非空；条目内除标题与这四行外不写别的正文，过程叙述不属于本文件）。
+   - **来源只有三种形态**（分隔符只写中点「·」）：`REVIEW <id> · [转待办]`（REVIEW.md 侧该发现须有 `[升级]` 承接 + 「用户裁决：接受延期」）· `已知限制 · <类别>`（类别写在来源行，不新增第五字段）· `REVIEW <id> · [升级]`（REVIEW.md 侧须有「用户裁决：接受不修 — 理由」）。REVIEW.md 的每个 `[转待办]` 都必须出现在本文件里；引用已修 / 不存在 / 无裁决的条目一律不合规。
+   - **已知限制的类别** ∈ 范围外 / 平台限制 / 设计取舍 / 环境未覆盖；第五类「其他」须逐条向用户取得例外裁决。类别与「用户裁决：接受为已知限制 — <理由>」都写在来源行；范围内的可复现缺陷不得走这一形态——只能修掉，或走 REVIEW `[转待办]` + 用户裁决。
+   - **形状**：可以有一行 H1；正文只允许 `## 遗留清单`（其后可选 `## 使用说明`）；**文件头不写元信息**（change 标识 / 归档日期 / 裁决摘要都不写进本文件）；**不写记录段**；多余的段与多余的字段一律不写。
+   - **无遗留**：只写 `无遗留问题` 或 `No known leftover issues`——两种形态逐字二选一（不加句号、不做大小写变体），此时不写 `## 遗留清单`。
    - The file moves with the change into `.specs/archive/<YYYY-MM-DD>-<change-id>/` (archived alongside the other artifacts), so the leftover issues never silently vanish after archive.
-   - If there are no leftovers, still state that explicitly in the file (e.g. "无遗留问题" / "No known leftover issues").
    - **本步必须在搬目录之前完成**：工件随目录一起归档，搬完再补只是恢复路径（与上方硬规则的「先记录、后搬目录」同一条顺序纪律）。
 
 6. **Record evidence**: Run `node .claude/skills/flow-comet/scripts/workflow-state.mjs record archive '<evidence JSON>'` to record archive completion——**记录是搬目录之前的最后一件证据动作**（LESSONS 提名与遗留清单都已就位）；搬目录之后补记录只是兼容 / 恢复路径，不是规范顺序。
 
-7. **Move change to archive**: After user confirmation——**搬目录是本节点唯一的不可逆动作，声明与记录都已就位后才执行**：
+7. **Run the pre-move KNOWN-ISSUES preflight**: `node .claude/skills/flow-comet/scripts/workflow-guard.mjs exit archive --preflight`——**搬目录前的主判点**（只读：不搬目录、不写 state、不产生证据），判的还是活动目录里那份 `KNOWN-ISSUES.md`：
+   - **形状**：文件在场且非空；只允许 `## 遗留清单`（其后可选 `## 使用说明`）；文件头只允许一行 H1；记录段与文件头元信息一律拒绝；每条四字段齐全（见上一步）。
+   - **来源**：只能是上一步的三种形态；REVIEW.md 的每个 `[转待办]` 都必须出现；引用已修 / 不存在 / 无裁决的条目一律拒绝。
+   - **覆盖**：缺遗留清单即 BLOCK——它是本节点的必选产物；没有遗留也要显式写 `无遗留问题` 或 `No known leftover issues`。
+   - 任一不合规 → BLOCK 并点名文件 / 条目 / 字段；缺件同样 BLOCK，**不得搬目录**（引擎只拒绝，不替你挡住 `mv`）。
+
+8. **Display the full list and get user confirmation**: 预检通过后、搬目录之前，把**全部**条目逐条列给用户——标题 + 来源 + 跟进（不截断、不用摘要代替），并给出预检的门结果：
+   - 用户确认之后才搬目录；用户不确认就不搬（改条目后回到上一步重跑）。
+   - **预检之后改过遗留清单**（补条目、改来源行、改类别）→ 必须重跑预检并重新确认，再搬目录——预检结论只对当时那份文件成立。
+   - 用户可以显式说「不用列，直接归档」——这只免去逐条展示这一步，**不豁免门**（预检仍须通过，缺件仍即 BLOCK）。
+
+9. **Move change to archive**: After user confirmation——**搬目录是本节点唯一的不可逆动作，声明与记录都已就位后才执行**：
    - Move `.specs/<change-id>/` to `.specs/archive/<YYYY-MM-DD>-<change-id>/`.
    - Date format: YYYY-MM-DD of the archive date.
    - Verify the move completed successfully (source no longer exists, destination has all files).
    - **git 索引同步**:移动含 `.skill-loads/` 等隐藏目录时,用 `git mv` 逐项移动或移动后用 `git add -A .specs/` 同步索引——文件系统 `mv` 后 git 索引不同步,`git checkout` 会从树恢复残留文件(实测:归档后 checkout 恢复 9 个 .skill-loads 源路径文件)。
 
-8. **Update CHANGELOG.md**: 在 `.specs/CHANGELOG.md` **顶部**按日期倒序插入新条目（倒序约定：新条目永远在最新日期行之上；文件不存在则从模板创建）。若项目既有 CHANGELOG 采用其他格式（如 `## 日期 + 列表`），**跟随项目既有格式**在顶部插入（不强制转表格——保持仓库一致性；guard 的倒序检测只针对表格格式行）:
+10. **Update CHANGELOG.md**: 在 `.specs/CHANGELOG.md` **顶部**按日期倒序插入新条目（倒序约定：新条目永远在最新日期行之上；文件不存在则从模板创建）。若项目既有 CHANGELOG 采用其他格式（如 `## 日期 + 列表`），**跟随项目既有格式**在顶部插入（不强制转表格——保持仓库一致性；guard 的倒序检测只针对表格格式行）:
    - 表格格式: `| YYYY-MM-DD | <change-id> | one-line summary | PR link | new L-NNN entries |`
 
-9. **Update STATE.md（可选决策日志）**: 若项目维护 `STATE.md`，新决策日志条目**顶部**插入（倒序约定，**禁止文件尾追加**）。flow-comet 的活动 change 状态由 `.flow-comet/flow-comet-state.json` 管理——STATE.md 无 active change 字段，不需要也不应手动清除。
+11. **Update STATE.md（可选决策日志）**: 若项目维护 `STATE.md`，新决策日志条目**顶部**插入（倒序约定，**禁止文件尾追加**）。flow-comet 的活动 change 状态由 `.flow-comet/flow-comet-state.json` 管理——STATE.md 无 active change 字段，不需要也不应手动清除。
 
-10. **Notify user of architecture sedimentation + leftover issues**: Check DESIGN.md section 9 for sedimentation suggestions. If N > 0 suggestions exist, tell user — and always explicitly enumerate the leftover issues from KNOWN-ISSUES.md in the archive notification (they must not silently disappear after archive):
+12. **Notify user of architecture sedimentation + leftover issues**: Check DESIGN.md section 9 for sedimentation suggestions. If N > 0 suggestions exist, tell user — and always explicitly enumerate the leftover issues from KNOWN-ISSUES.md in the archive notification (they must not silently disappear after archive):
    ```
    Archived to .specs/archive/<YYYY-MM-DD>-<change-id>/
    遗留问题清单（KNOWN-ISSUES.md，随工件归档）: <each leftover issue, or 无>
@@ -69,7 +83,7 @@ This node finalizes a completed change by extracting reusable lessons from the d
    Recommended: run A-evolve workflow after >= 5 个带 `§9` 的归档 change，或距上次沉淀 > 60 天（阈值与入口册 `EVOLVE-DUE` 提示同口径）——批量 review 后 patch CONTEXT.md。
    ```
 
-11. **Exit check**: Run exit check——搬目录仍是 `exit` 的前置：归档目录不在场时出口的产物门会直接拦下；登记与通知的措辞也一律按归档后的位置写。
+13. **Exit check**: Run exit check——搬目录仍是 `exit` 的前置：归档目录不在场时出口的产物门会直接拦下；登记与通知的措辞也一律按归档后的位置写。
 
 ### 归档后发现缺陷（受控重入）
 
@@ -200,6 +214,10 @@ node .claude/skills/flow-comet/scripts/workflow-guard.mjs exit archive --apply
 
 If the script prints `NEXT: done`, run the 「归档完成后的交接」 section below first, then summarize the workflow evidence and stop. The change is complete.
 
+**出口复核的是同一道 KI 门**：`--apply` 在搬目录之后，用与预检完全相同的形状 / 来源 / 覆盖三项判据复核 `.specs/archive/<YYYY-MM-DD>-<change-id>/KNOWN-ISSUES.md`。复核不过即 BLOCK，交接不开始。恢复路径只有一条——**只改本 change 自己的归档遗留清单**（别的 change 的归档 KI 仍被拒绝），改完重跑同一个 `exit`。**例外**：若失败原因是归档 `REVIEW.md` 缺失或不可读，改 KI 修不了——按报文补齐 `REVIEW.md`（重跑 review 出口）或走归档缺陷的人工处置；KI-only 只适用于清单本身的问题。
+
+成功后出口打印 `POST-ARCHIVE` 提示块：归档路径 + 交接八步要点 + 三条硬边界（不做分支操作 / 不修改归档的遗留清单 / 不写 state）。提示不改退出码、不写 state、不是门禁——它只负责把下一步召回到眼前。
+
 ### 归档完成后的交接（Known-Issue 后续处理）
 
 **触发**：`exit archive --apply` 打印 `NEXT: done`、状态已变为 `completed` 之后才进入本段。归档在此之前已经闭合——**本段不阻断归档**：不重跑出口、不改出口判据、不改变 `entry → record → move → exit` 的顺序；用户选择稍后处理或直接跳过，归档结果同样成立。
@@ -216,6 +234,8 @@ If the script prints `NEXT: done`, run the 「归档完成后的交接」 sectio
 8. **报告**——逐条给出成功 / 跳过 / 失败原因与草稿位置，并说明遗留清单最终落在何处。本地写入时**另**按参考页「提交（仅本地写入）」节处理：先 `git check-ignore` 判定可达提交面，未被忽略则展示路径与当前分支、问一次是否提交（这一问同样不是对载体那一问的追问）。
 
 **边界**：不写 `.flow-comet/flow-comet-state.json`；不修改归档的 `KNOWN-ISSUES.md`；不自动提交、不关闭 issue；本段全程不做任何分支操作。
+
+**口径：交接段只读**——遗留清单已在搬目录之前定稿（第 5 步编、第 7 步过预检、第 8 步展示确认），搬完由出口用同一道门复核，所以本段只读它：不补条目、不改来源行、不重写类别。**「改归档清单并重跑 `exit`」只适用于出口还没通过时的失败恢复**（见上文「出口复核的是同一道 KI 门」）；本段只在 `NEXT: done` 之后开始，那时出口已经通过、清单已冻结——不回头改它，也不重跑出口。成功之后要做的新工作另走：另开一个 change，或按上文「归档后发现缺陷」的人工处置 / hotfix 规则处理——不在交接段里做，也不通过改归档清单承接。
 
 **归档完成后要执行交接时**读 `../flow-comet/reference/post-archive-handoff.md`（触发与顺序、探测命令序列、四选项询问、载体决策表、公开草稿骨架、降级路径与操作矩阵）。
 

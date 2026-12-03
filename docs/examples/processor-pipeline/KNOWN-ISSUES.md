@@ -1,10 +1,18 @@
-# KNOWN-ISSUES(processor-pipeline 归档遗留)
+# KNOWN-ISSUES
 
 ## 遗留清单
 
-- **percentile 实现与测试分离**:processor/stats.py 的 percentile 由既有 stats-aggregation change 实现,本次 T04 仅补测试——能力归属跨 change。跟进:后续 percentile 语义变更时以 stats.py 实现为准(REVIEW m-1 转待办)
-- **chunk 的 max_size 仅适用于序列元素**:非序列元素(如 int)调用会抛 TypeError——文档已注明,但调用方误用时错误信息可读性一般。跟进:可在后续 change 补充类型检查与友好错误(REVIEW m-2 转待办)
+- **percentile 的实现与测试分属两个 change**
+  - 来源：REVIEW m-1 · [转待办]（用户裁决：接受延期 — 下一次统计相关改动时首修）
+  - 延期理由：实现已由另一个 change 交付，本次只补测试，能力归属跨界
+  - 再现：percentile 语义变更时，stats.py 的实现与本次补的测试可能对不上
+  - 跟进：涉及统计聚合的下一个 change 把「语义与测试同源」列为验收项
+- **chunk 的 max_size 只适用于序列元素**
+  - 来源：已知限制 · 设计取舍（用户裁决：接受为已知限制 — 文档已注明该约束）
+  - 延期理由：补类型检查会改变 chunk 的公共签名，超出本次范围
+  - 再现：对非序列元素（如 int）调用 chunk 时抛 TypeError，错误信息可读性一般
+  - 跟进：下次改动 chunk 时补类型检查与友好错误
 
 ## 使用说明
 
-- 跟进:下一 change 或维护批次按清单逐项处置,处置后移除条目并注明处置结果
+- 逐项处置：修掉即删除该条；继续延期则在对应 change 的审查里保留 [转待办]

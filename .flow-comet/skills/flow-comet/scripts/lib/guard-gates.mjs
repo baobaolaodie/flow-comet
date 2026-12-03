@@ -150,7 +150,59 @@ async function reviewFindingScope() {
       : subsections
         .filter((entry) => entry !== primary && entry.parentNorm === primary.parentNorm)
         .map((entry) => entry.pattern),
+    // 模板文件（登记表声明值；模板缺席时也可读）——作用域不可读的报文要点名恢复哪一份模板。
+    templateFile: skeleton.file,
   };
+}
+
+// 作用域不可读（模板缺席 / 登记表缺结构子段）时，模板位置「### 2.2 …详细发现」下的发现形态行数。
+// 只服务「不可读 → BLOCK」方向：识别不到该段时返回 0（退回既有 legacy 解析，不臆造作用域）；
+// 识别到就说明解析器确实看不见这些条目——覆盖校验不能把「读不到」当作「没有」。
+// 段名片段是登记表 structureSubsections 的「2.2 6 维诊断 · 详细发现（…）」；段名清单的派生权威在
+// 骨架模块，本处只在模板缺席（骨架不可派生）时做识别，不参与任何段形校验。
+const REVIEW_TEMPLATE_FINDINGS_HEADING_RE = /详细发现/u;
+// 兄弟结构子段按**编号形态**识别：`### 2.0` / `### 2.1` / `### 2.3` …（`<数字>.<数字>` 且其后不再是
+// 点或数字——`### 2.2.1` 是更深编号，按分区继续）。只有编号且不等于当前 findings 段号的 H3 才结束
+// 作用域；`### Security` / `### Major` 等任意非编号 H3 与 findings 解析器同口径按分区继续——正常
+// 解析器只把登记表里的兄弟子段当结束，不可读时没有登记表可依，这里用编号形态作为代理（不新增第二份
+// 段名表）。严重度 token 的 H3 仍是模板范例形态的发现条目（单独计数）。
+const REVIEW_SIBLING_SUBSECTION_RE = /^(\d+\.\d+)(?![.\d])/u;
+function reviewSiblingSubsectionNumber(text) {
+  const matched = REVIEW_SIBLING_SUBSECTION_RE.exec(String(text).trim());
+  return matched === null ? null : matched[1];
+}
+function reviewUnreadableTemplateFindings(text) {
+  const { lines, headings } = scanHeadings(text);
+  const findingsHeading = headings.find((heading) => heading.level === 3
+    && REVIEW_TEMPLATE_FINDINGS_HEADING_RE.test(heading.text));
+  if (findingsHeading === undefined) return 0;
+  const findingsNumber = reviewSiblingSubsectionNumber(findingsHeading.text);
+  const bodyHeadings = [];
+  let end = lines.length;
+  for (const candidate of headings) {
+    if (candidate.index <= findingsHeading.index) continue;
+    if (candidate.level === 2) { end = candidate.index; break; }
+    if (candidate.level === 3) {
+      // 严重度 token = 发现条目（模板范例形态），单独计数；其余 H3：编号且非本段号 = 兄弟结构子段
+      //（结束作用域），任意非编号 H3（### Security / ### Major / ### Critical …）= 分区，继续计数。
+      if (REVIEW_SEVERITY_TOKEN_RE.test(candidate.text)) {
+        bodyHeadings.push(candidate);
+        continue;
+      }
+      const candidateNumber = reviewSiblingSubsectionNumber(candidate.text);
+      if (candidateNumber === null || candidateNumber === findingsNumber) continue;
+      end = candidate.index;
+      break;
+    }
+  }
+  let count = bodyHeadings.length;
+  for (let index = findingsHeading.index + 1; index < end; index += 1) {
+    const trimmed = lines[index].trim();
+    if (trimmed === '' || /^#{1,6}\s/u.test(trimmed)) continue;
+    if (REVIEW_FINDINGS_PLACEHOLDER_RE.test(trimmed)) continue;
+    if (REVIEW_FINDING_ITEM_RE.test(lines[index]) || REVIEW_DISPOSITION_RE.test(trimmed)) count += 1;
+  }
+  return count;
 }
 
 // H3 条目形态的严重度从标题前缀的严重度 token 派生（模板范例的 🔴/🟡/🟢；另接受文字标签形态的
@@ -269,17 +321,24 @@ function reviewLegacyFindingsHasContent(text) {
   return false;
 }
 
+// 四要素字段的**字段标签**（Symptom / Source / Consequence / Remedy，允许尾冒号）：一条发现的字段行
+// 不是与它并列的另一条发现。精确匹配完整标签（允许尾冒号）——"Source maps expose paths" 这类以
+// Source 开头的真实发现标题不得被前缀匹配误豁免。
+const REVIEW_FIELD_TITLE_RE = /^(?:Symptom|Source|Consequence|Remedy)\s*:?\s*$/i;
+function reviewIsFieldTitle(title) {
+  return REVIEW_FIELD_TITLE_RE.test(String(title).trim());
+}
+
 // 发现条目本身（排除不是发现的条目）：
 // · "无" 条目（"- 无" / "无（...）"）表示该级别无发现；
 // · 四要素字段行：REVIEW 发现条目的 Symptom/Source/Consequence/Remedy 是 brooks 审查输出的字段行
-//   （带 ** 加粗），不是与条目并列的发现——不排除会把字段行当成"缺处置的发现"。精确匹配完整
-//   标签（允许尾冒号）——"Source maps expose paths" 这类以 Source 开头的真实发现标题不得被前缀
-//   匹配误豁免。
-// 处置标记 / 延期裁决 / Minor 判定理由三处门禁共用这一口径：同一豁免清单三处各写一份必然分叉。
+//   （带 ** 加粗），不是与条目并列的发现——不排除会把字段行当成"缺处置的发现"。
+// 处置标记 / 延期裁决 / Minor 判定理由 / 裁决段落归属四处门禁共用这一口径：同一豁免清单各写一份
+// 必然分叉。
 function reviewRealFindings(items) {
   return items
     .filter((item) => !/^无/.test(item.title))
-    .filter((item) => !/^(?:Symptom|Source|Consequence|Remedy)\s*:?\s*$/i.test(item.title));
+    .filter((item) => !reviewIsFieldTitle(item.title));
 }
 
 // 发现区条目处置标记存在性：返回缺处置状态标记（[已修]/[升级]/[转待办]）的条目标题列表——结构级
@@ -291,12 +350,68 @@ function reviewFindingsMissingDisposition(text, scope = { primary: null, sibling
     .map((item) => item.title);
 }
 
-// 裁决记录是否指向某条发现：条目标题全文 / 标题内标识 token（如 F1、m-2）/ 条目序号（发现 N、
-// 第 N 项、#N）/ 标题核心前缀任一命中即视为指认。结构级判定，不做语义判断。
+// 记录里的**完整** id token：字母 1..8 + 可选 -/– + 数字 1..4，前后不得再是字母 / 数字 / 下划线 /
+// 连字符 / 短破折号。F10 不会命中 F1，F1-2 也不是 F1；归一后比较（F-1 与 F1 是同一个发现——
+// 归档来源门用的正是 normalizeKnownIssueId，两处同一口径）。
+const REVIEW_ADJUDICATION_ID_TOKEN_RE = /(?<![\p{L}\p{N}_–-])([A-Za-z]{1,8}[-–]?\d{1,4})(?![\p{L}\p{N}_–-])/gu;
+function reviewRecordMentionsFindingId(record, id) {
+  const wanted = normalizeKnownIssueId(id);
+  for (const matched of String(record).matchAll(REVIEW_ADJUDICATION_ID_TOKEN_RE)) {
+    if (normalizeKnownIssueId(matched[1]) === wanted) return true;
+  }
+  return false;
+}
+
+// 标题在记录中的出现也是**完整 token**：标题以 ASCII 词字符（字母 / 数字 / 下划线 / 连字符）开头或
+// 结尾时，紧邻处不得继续是同类字符——标题「F1」不得命中「F10」的左前缀（中文紧邻不算词延续，
+// 与归档来源的 id 归一无关）。逐处扫描而非一次 includes，命中的第一处不成立时继续找下一处。
+const REVIEW_TITLE_BOUNDARY_RE = /[A-Za-z0-9_–-]/;
+function reviewRecordMentionsTitle(record, title) {
+  const needle = String(title).trim();
+  if (needle === '') return false;
+  const text = String(record);
+  let from = 0;
+  while (from <= text.length) {
+    const index = text.indexOf(needle, from);
+    if (index < 0) return false;
+    const before = index === 0 ? '' : text[index - 1];
+    const after = index + needle.length >= text.length ? '' : text[index + needle.length];
+    const beforeOk = before === '' || !REVIEW_TITLE_BOUNDARY_RE.test(before);
+    const afterOk = after === '' || !REVIEW_TITLE_BOUNDARY_RE.test(after);
+    if (beforeOk && afterOk) return true;
+    from = index + 1;
+  }
+  return false;
+}
+
+// 独立裁决段落必须真的独立：段落里若起了一条**别的**发现条目（加粗列表项 / 严重度 H3），这段文字
+// 属于那条发现的块（或与它相邻），不是本条目的独立裁决——否则「段落里出现本条的标题」会让邻条的
+// 行内裁决被当成本条的独立裁决。
+// 四要素字段行（Symptom / Source / Consequence / Remedy）例外：它们与条目行同样命中条目正则，但
+// 表示的是**所属发现**的块内字段（与 reviewRealFindings 同一豁免口径），不构成邻条——brooks 输出
+// 形态里字段行与同段裁决相连时，段落仍属该条目；真正的邻条加粗条目仍返回 false。
+function reviewParagraphIsIndependent(paragraph, item) {
+  const ownLines = new Set(item.lines);
+  for (const line of String(paragraph).split('\n')) {
+    if (ownLines.has(line)) continue;
+    const bullet = line.match(REVIEW_FINDING_ITEM_RE);
+    if (bullet !== null) {
+      if (reviewIsFieldTitle(bullet[1])) continue;
+      return false;
+    }
+    const heading = line.trim().match(/^#{3,6}\s+(.+)$/u);
+    if (heading !== null && REVIEW_SEVERITY_TOKEN_RE.test(heading[1])) return false;
+  }
+  return true;
+}
+
+// 裁决记录是否指向某条发现：条目标题（完整 token，标题「F1」不命中「F10」）/ 完整标识 token
+//（F1 / F-1 / m-2，F10 不等于 F1）/ 条目序号（发现 N、第 N 项、#N）/ 标题核心前缀任一命中即视为
+// 指认。结构级判定，不做语义判断。
 function reviewAdjudicationPointsTo(record, item) {
-  if (record.includes(item.title)) return true;
-  const idTokens = item.title.match(/[A-Za-z]{1,8}[-–]?\d{1,4}/g) || [];
-  if (idTokens.some((token) => record.includes(token))) return true;
+  if (reviewRecordMentionsTitle(record, item.title)) return true;
+  const id = reviewFindingId(item.title);
+  if (id !== null && reviewRecordMentionsFindingId(record, id)) return true;
   if (new RegExp('(?:发现|条目|第|#)\\s*' + item.ordinal + '(?!\\d)').test(record)) return true;
   const core = item.title.replace(/[\[\]【】]/g, '').replace(/^[A-Za-z]+\s*/, '').trim().slice(0, 12);
   return core.length >= 6 && record.includes(core);
@@ -332,6 +447,7 @@ function reviewDeferredFindingProblems(text, scope = { primary: null, siblings: 
     const matched = paragraphs.some((paragraph) => {
       if (!REVIEW_ADJUDICATION_RE.test(paragraph)) return false;
       if (paragraph === blockTrimmed) return false; // 跳过条目自身段落
+      if (!reviewParagraphIsIndependent(paragraph, item)) return false; // 该段属于别的发现的块
       return (escalatedInBlock || /\[升级\]/.test(paragraph)) && reviewAdjudicationPointsTo(paragraph, item);
     });
     if (!matched) problems.push({ title: item.title, severity: reviewItemSeverityLabel(item) });
@@ -350,6 +466,164 @@ function reviewMinorJustificationProblems(text, scope = { primary: null, sibling
     .filter((item) => item.isMinor)
     .filter((item) => !item.lines.some((line) => REVIEW_MINOR_JUSTIFICATION_RE.test(line)))
     .map((item) => ({ title: item.title, severity: reviewItemSeverityLabel(item) }));
+}
+
+// 条目自身的处置（[转待办] / [升级] / [已修]）：只认条目自身行——续行引用他条的处置不改变本条
+// （与处置标记门禁、延期门禁同一口径）。id 门与 [升级] 三结果门的报文点名用它（当前处置）。
+function reviewOwnDisposition(item) {
+  const ownLine = item.lines[0];
+  if (/\[转待办\]/u.test(ownLine)) return '转待办';
+  if (/\[升级\]/u.test(ownLine)) return '升级';
+  if (/\[已修\]/u.test(ownLine)) return '已修';
+  return null;
+}
+
+// 首行处置唯一：同一行不允许把 [已修] 与 [升级] / [转待办] 并列——reviewOwnDisposition 按固定顺序
+// 取值（转待办 → 升级 → 已修），并列时取到后者，[已修] 的「已修条目不得作为遗留来源」拒绝面永远
+// 不执行；既有合法组合只有 [升级] [转待办]（升级后接受延期），不受本判据影响。
+function reviewDispositionConflict(item) {
+  const ownLine = item.lines[0];
+  return /\[已修\]/u.test(ownLine) && /\[(?:升级|转待办)\]/u.test(ownLine);
+}
+
+function reviewDispositionConflictProblems(text, scope = { primary: null, siblings: [] }) {
+  return reviewRealFindings(reviewFindingsItems(text, scope))
+    .filter((item) => reviewDispositionConflict(item))
+    .map((item) => item.title);
+}
+
+// 前导 id 门：处置为 [转待办] / [升级] 的发现须带**前导 id**——KNOWN-ISSUES 的来源行只能写
+// 「REVIEW <id> · [转待办|升级]」，无 id 的发现没有可引用的标识，来源门必然对不上。id = 标题的
+// 第一个 token（F1 / F-1 / m-1 / R1），映射与归一由 reviewFindingId 单一实现（与 KNOWN-ISSUES
+// 来源门同一口径，不写第二份）；严重度标签写在前面（「[Major] F1 · …」）不算前导 id（id 就是标题首 token），也不做序号回退（序号依赖发现顺序，下一次重排就换人）。[已修] 条目不需要
+// id：它不进入遗留项来源面。
+// 与既有 [转待办] 延期门是**不同**的问题：缺裁决由延期门报，缺 id 由本门报——两门各自点名自己的
+// 缺口，不互相代答（同一形态不重复报）。
+function reviewFindingIdProblems(text, scope = { primary: null, siblings: [] }) {
+  return reviewRealFindings(reviewFindingsItems(text, scope))
+    .filter((item) => /\[(?:转待办|升级)\]/u.test(item.lines[0]))
+    .filter((item) => reviewFindingId(item.title) === null)
+    .map((item) => ({ title: item.title, disposition: reviewOwnDisposition(item) }));
+}
+
+// 归一 id 唯一：归档按 reviewFindingId 建索引、normalizeKnownIssueId 归一后比较（F1 与 F-1 视为
+// 同一个发现）。两个**不同**发现用这两种拼写时，归档既拒引用（重复）又要求两者各以来源行出现，
+// 执行者无法靠改 KNOWN-ISSUES 修复——必须在 review 出口先拦。发现集与归档同一口径
+// （reviewRealFindings(reviewFindingsItems(...))，含带 id 的 [已修] 发现）。
+function reviewFindingIdDuplicateProblems(text, scope = { primary: null, siblings: [] }) {
+  const groups = new Map();
+  for (const item of reviewRealFindings(reviewFindingsItems(text, scope))) {
+    const id = reviewFindingId(item.title);
+    if (id === null) continue;
+    const key = normalizeKnownIssueId(id);
+    const group = groups.get(key) ?? [];
+    group.push(item.title);
+    groups.set(key, group);
+  }
+  return [...groups.entries()]
+    .filter(([, titles]) => titles.length > 1)
+    .map(([key, titles]) => ({ key, titles }));
+}
+
+// [升级] 三结果门：[升级] 不是终局——它必须对应一条用户裁决，且结果与处置一致：
+//   要求修复 → 条目改 [已修]（review 出口时仍 [升级] = 还没修完，不能带着走进归档）；
+//   接受延期 → 条目改 [转待办]（随后由既有延期门要求 [升级] 承接 + 接受延期记录）；
+//   接受不修 → 条目保留 [升级]。
+// 裁决形态：`用户裁决：<结果> — <非空理由>`；结果与理由之间的分隔符与 KNOWN-ISSUES 的已知限制
+// 裁决同口径（— / – / - / ，/ ：）。理由只做非空判断（结构级，判不了理由质量——机制只保证裁决
+// 留下可追溯的记录，不声称证明它合理）。
+// 位置：条目块内（与条目标题之间不留空行），或与条目以空行分隔的独立段落并指认该条目（指认复用
+// reviewAdjudicationPointsTo，与延期门同一口径，不写第二份）。
+//
+// 范围：**要求有裁决**只落在「自身行含 [升级] 且不含 [转待办]」的条目上——[升级] [转待办] 是既有
+// 延期形态，由延期门处理，本门不要求它再写一遍裁决（同一形态不重复报）。**一致性**判据则对任何带
+// 裁决记录的条目生效：否则「处置与用户裁决互相矛盾」的形态（接受不修 + [已修]、接受延期 + [已修]）
+// 既不属于延期门（不是 [转待办]），也不在升级门的要求面上，会整类漏过。非升级条目上的**理由**缺失
+// 不报——理由要求随 [升级] 门而来，对既有 [转待办] 形态保持延期门的原语义（只认结果在场）。
+const REVIEW_RULING_MARKER_RE = /用户裁决\s*[:：]/u;
+// 裁决必须写在**同一行**：结果、分隔符与理由之间的空白只允许空格 / 制表符（[^\S\n]）——用 \s 会
+// 跨行把下一行的缩进字段吃成理由（「用户裁决：接受不修 —」+ 下一行「影响：仅测试环境」因此可过）。
+// 理由捕获到行尾、不带换行；缺理由时分组为空串，由理由门报「缺非空理由」。
+const REVIEW_ESCALATION_RULING_RE = /用户裁决[^\S\n]*[:：][^\S\n]*(要求修复|接受延期|接受不修)(?:[^\S\n]*[—–，：-][^\S\n]*(\S[^\n]*))?/u;
+const REVIEW_RULING_EXPECTED_DISPOSITION = { 要求修复: '已修', 接受延期: '转待办', 接受不修: '升级' };
+
+// 裁决记录逐条解析（一行一条：结果与理由写在同一行，不跨行）：同一段落里可以有多条记录——不同
+// 发现各占一行是本机制允许的写法，段落级判定只回答「这段里有没有指向本条的裁决」，不回答「是哪一条」。
+// 取哪条由 reviewEscalationRuling 决定（指向本条的优先），本函数只负责把每行的结果 / 理由读出来；
+// 结果不是三选一的记录保留 result: null（形态不成立，由调用方按既有三类报）。
+function reviewRulingRecords(source) {
+  const records = [];
+  for (const line of String(source).split('\n')) {
+    if (!REVIEW_RULING_MARKER_RE.test(line)) continue;
+    const matched = line.match(REVIEW_ESCALATION_RULING_RE);
+    records.push(matched === null
+      ? { line, result: null, reason: '' }
+      : { line, result: matched[1], reason: (matched[2] ?? '').trim() });
+  }
+  return records;
+}
+
+// 读出指向该条目的裁决记录（块内优先，其次独立段落）：
+//   { hasRecord: false } —— 没有任何「用户裁决：」记录指向它；
+//   { hasRecord: true, result: null } —— 记录在场但结果不是三选一（形态不成立）；
+//   { hasRecord: true, result, reason } —— 结果合法；reason 为空串表示缺非空理由。
+// 同一段落多条记录时取**指向本条**的那条：只取第一条会把先写的邻条结果绑到本条（F1 的「要求修复」
+// 被 F10 的「接受不修」覆盖 → 处置与裁决矛盾）。块内没有指向本条的记录时退回第一条——块内记录的
+// 归属由位置表达（它与条目标题之间不留空行），与既有语义一致。
+function reviewEscalationRuling(text, item) {
+  const block = item.lines.join('\n');
+  const blockTrimmed = block.trim();
+  const read = (source) => {
+    const records = reviewRulingRecords(source);
+    if (records.length === 0) {
+      return { hasRecord: REVIEW_RULING_MARKER_RE.test(source), result: null, reason: '' };
+    }
+    const picked = records.find((record) => reviewAdjudicationPointsTo(record.line, item)) ?? records[0];
+    return { hasRecord: true, result: picked.result, reason: picked.reason };
+  };
+  if (REVIEW_RULING_MARKER_RE.test(block)) return read(block);
+  const paragraphs = String(text).split(/\n\s*\n/u).map((paragraph) => paragraph.trim()).filter(Boolean);
+  for (const paragraph of paragraphs) {
+    if (paragraph === blockTrimmed) continue;
+    if (!reviewParagraphIsIndependent(paragraph, item)) continue; // 该段属于别的发现的块
+    if (!REVIEW_RULING_MARKER_RE.test(paragraph)) continue;
+    if (!reviewAdjudicationPointsTo(paragraph, item)) continue;
+    return read(paragraph);
+  }
+  return { hasRecord: false, result: null, reason: '' };
+}
+
+function reviewEscalationProblems(text, scope = { primary: null, siblings: [] }) {
+  const problems = [];
+  for (const item of reviewRealFindings(reviewFindingsItems(text, scope))) {
+    const ownLine = item.lines[0];
+    const escalated = /\[升级\]/u.test(ownLine) && !/\[转待办\]/u.test(ownLine);
+    const current = reviewOwnDisposition(item);
+    const ruling = reviewEscalationRuling(text, item);
+    if (escalated) {
+      if (!ruling.hasRecord) {
+        problems.push({ title: item.title, current, detail: '缺用户裁决记录', expected: '用户裁决：<要求修复|接受延期|接受不修> — <非空理由>' });
+        continue;
+      }
+      if (ruling.result === null) {
+        problems.push({ title: item.title, current, detail: '裁决结果非法（结果须三选一）', expected: '用户裁决：要求修复 / 接受延期 / 接受不修 — <非空理由>' });
+        continue;
+      }
+      if (ruling.reason === '') {
+        problems.push({ title: item.title, current, detail: '缺非空理由', expected: '用户裁决：' + ruling.result + ' — <非空理由>' });
+        continue;
+      }
+    } else if (!ruling.hasRecord || ruling.result === null) {
+      continue; // 没有要求面（也不是可判的一致性问题）：不替既有形态补新要求
+    }
+    const expectedDisposition = REVIEW_RULING_EXPECTED_DISPOSITION[ruling.result];
+    if (expectedDisposition === current) continue;
+    const asked = ruling.result === '接受不修'
+      ? '要求条目保留 [升级]'
+      : '要求条目处置为 [' + expectedDisposition + ']';
+    problems.push({ title: item.title, current, detail: '裁决「' + ruling.result + '」' + asked + '，当前处置是 [' + current + ']', expected: '' });
+  }
+  return problems;
 }
 
 // 节点 entry 链：受控归位 → 归档分支校验 → 委托前并行写冲突 → 委托前工件 commit 提示 →
@@ -1255,7 +1529,8 @@ export async function runPlanExitGate({ node, state }) {
   }
 }
 
-// review exit 校验 REVIEW 含实质内容 + 发现区条目处置状态结构级校验
+// review exit 校验 REVIEW 含实质内容 + 发现区条目处置状态结构级校验（处置标记 / 发现位置 / 处置唯一 /
+// 延期裁决 / Minor 判据 / 归一 id 唯一 / 前导 id / [升级] 三结果：顺序即上面的门序，既有门先 exit，新门在其后）
 export async function runReviewExitGate({ node, state }) {
   if (node.id !== 'review' || !state.activeChange) return;
   const reviewFile = path.join(runRoot, '.specs', state.activeChange, 'REVIEW.md');
@@ -1290,6 +1565,16 @@ export async function runReviewExitGate({ node, state }) {
       console.error('恢复: 为发现区条目补处置标记后重试;未处置的发现(含 Minor)不应无声消失');
       process.exit(1);
     }
+    // 首行处置唯一：与 [已修] 同行的 [升级] / [转待办] 不得被当成后者放行（归档会据此把「已修」条目
+    // 当遗留来源接受）。既有 [升级] [转待办] 延期形态不受影响。
+    const conflictingDisposition = reviewDispositionConflictProblems(reviewText, scope);
+    if (conflictingDisposition.length > 0) {
+      console.error('BLOCKED: REVIEW.md 发现区 ' + conflictingDisposition.length + ' 项条目的首行处置互相矛盾'
+        + '（[已修] 不得与 [升级] / [转待办] 同行——每条发现只能有一个处置）: ' + conflictingDisposition.join('、'));
+      console.error('恢复: 每条发现首行只保留一个处置标记（[已修] / [升级] / [转待办]；既有的「[升级] [转待办]」延期形态除外）；'
+        + '已修的发现不进入 KNOWN-ISSUES 来源面，不要用 [升级] / [转待办] 把它推回遗留清单');
+      process.exit(1);
+    }
     // 延期裁决门禁：延期是用户决策点——reviewer 不得自行把任何严重度的发现标 [转待办]。结构校验：
     // 条目标 [转待办] 时须同时存在用户裁决记录（同段或其它段落含「用户裁决：接受延期」且指向该条目，
     // 并由 [升级] 承接）；缺失 → BLOCKED。只以 [已修]/[升级] 处置的
@@ -1318,6 +1603,38 @@ export async function runReviewExitGate({ node, state }) {
         + '——判为 Minor 须在判定当时自证判据，与处置标记（[已修]/[升级]/[转待办]）无关: ' + named + guide);
     }
     if (deferredFindings.length > 0 || minorUnjustified.length > 0) process.exit(1);
+    // 归一 id 唯一 / 前导 id / [升级] 三结果：三道新门排在既有处置 / 位置 / 延期 / Minor 门之后——
+    // 既有门命中时按现状先 exit（同一形态不重复报），新门只在既有缺口都补齐后才发声。三门之间也
+    // 各自只报自己的缺口（重复由唯一门报、缺 id 由 id 门报、缺裁决由三结果门报），一次出口把三类问题一起列出。
+    const duplicateIdProblems = reviewFindingIdDuplicateProblems(reviewText, scope);
+    const idProblems = reviewFindingIdProblems(reviewText, scope);
+    const escalationProblems = reviewEscalationProblems(reviewText, scope);
+    if (duplicateIdProblems.length > 0) {
+      const named = duplicateIdProblems.map((p) => p.key + '（' + p.titles.join(' / ') + '）').join('、');
+      console.error('BLOCKED: REVIEW.md 发现区 ' + duplicateIdProblems.length + ' 组前导 id 归一后重复'
+        + '（F1 与 F-1 视为同一 id；带 id 的 [已修] 发现同样计入）——归档无法唯一对应 KNOWN-ISSUES 的来源: ' + named);
+      console.error('恢复: 为这些发现改用互不相同的 id（形态 F1 / F-1 / m-1 / R1）；'
+        + '同一发现用两种拼写引用不受影响——重复的是**不同发现**的 id');
+    }
+    if (idProblems.length > 0) {
+      const named = idProblems.map((p) => p.title + '（[' + p.disposition + ']）').join('、');
+      console.error('BLOCKED: REVIEW.md 发现区 ' + idProblems.length + ' 项条目处置为 [转待办] / [升级] 但缺前导 id'
+        + '——KNOWN-ISSUES 的来源行只能写 REVIEW <id> · [转待办|升级]，无 id 的发现无法对回: ' + named);
+      console.error('恢复: 把发现标题写成「<id> · <标题>」——id 是标题的第一个 token（形态 F1 / F-1 / m-1 / R1），'
+        + '严重度标签写在 id 之后（「[Major] F1 · 标题」不算前导 id）；示例: 「- **F1 · 标题**：[升级]」');
+    }
+    if (escalationProblems.length > 0) {
+      const bullets = escalationProblems.map((p) => '  - 「' + p.title + '」（当前处置 [' + p.current + ']）：'
+        + p.detail + (p.expected === '' ? '' : '；期望结果: ' + p.expected));
+      console.error('BLOCKED: REVIEW.md 发现区 ' + escalationProblems.length + ' 项发现的用户裁决不合格'
+        + '——[升级] 不是终局，须由用户裁决三选一结果（要求修复 / 接受延期 / 接受不修）且结果与处置一致:\n'
+        + bullets.join('\n'));
+      console.error('恢复: 在条目块内（与条目标题之间不留空行）或与条目以空行分隔的段落写「用户裁决：<要求修复|接受延期|接受不修> — <非空理由>」'
+        + '（结果与理由之间的分隔符可用 — / – / - / ，/ ：）；结果须与处置一致——要求修复 → 条目改 [已修]；'
+        + '接受延期 → 条目改 [转待办]（另需 [升级] 承接）；接受不修 → 条目保留 [升级]；'
+        + '示例: 「- **F1 · 标题**：[升级]」+ 空行 +「- 用户裁决：接受不修 — 该问题属外部平台限制，接受现状」');
+    }
+    if (duplicateIdProblems.length > 0 || idProblems.length > 0 || escalationProblems.length > 0) process.exit(1);
     // AC 覆盖汇总（只提示、不阻断）：TEST.md 在场且其 1.1 测试矩阵漏了 AC → 一条汇总 WARN，退出码不变。
     // 同一判定的强制面在 verify 出口（BLOCKED），两处共用证据/产物门禁族的同一实现——
     // 本出口今天不要求 TEST.md，故只在判得了且真缺时报，不让「判不了」变成噪音。
@@ -1417,13 +1734,425 @@ export async function runSkillLoadMarkerGate({ node, state }) {
   process.exit(1);
 }
 
+// ---------- KNOWN-ISSUES 形状 / 来源门（唯一实现：搬目录前预检与归档出口复核共用） ----------
+//
+// KNOWN-ISSUES 是归档产物里唯一同时承担「遗留项清单」与「归档封存」两种角色的文件。宽松的形态会让它
+// 退化成过程记录（历史归档里几乎没有一条具备四字段），所以判据只认两种**显式**形态，并且每条遗留项
+// 的来源必须能对回 REVIEW.md 的发现、处置与用户裁决——引擎只判结构（段 / 字段 / 来源形态 / 裁决串
+// 在场），判不了「该不该延期」「是不是真正的已知限制」，那部分由用户裁决 + review 把关。
+//
+// 判据分三层，全部无 I/O（纯函数；读文件与报文在 runKnownIssuesGate）：
+//   ① 形状：非空 / 可选唯一 H1（首个非空行）/ 只允许「## 遗留清单」与其后可选的「## 使用说明」/
+//      无遗留只有两种显式写法 / 条目 = 顶层列表项 + 四字段缩进子行（各恰一次、非空、条目内无其它
+//      非空行）；记录段、文件头元信息、散文、多余字段一律拒绝。
+//   ② 来源：REVIEW <id> · [转待办]（REVIEW 侧处置正确 + [升级] 承接 + 接受延期裁决）/
+//      已知限制 · <类别>（来源行含「用户裁决：接受为已知限制 — 理由」）/ REVIEW <id> · [升级]
+//      （REVIEW 侧含「用户裁决：接受不修 — 理由」）。REVIEW 的发现解析与延期裁决复用
+//      reviewFindingsItems / reviewDeferredFindingProblems，不写第二份。
+//   ③ 覆盖：REVIEW 的每个 [转待办] 发现都必须以 REVIEW <id> · [转待办] 出现在 KI 里。
+//
+// 落点：判据留在既有 guard-gates（逻辑层的唯一落点）——预检与出口复核两处消费，第二份解析在
+// 「模板缺席按 legacy 解析」这类细节上第一次演进就会分歧。
+// 无遗留只有两种**逐字**形态（工件只认这两个串）：不带句号、不做大小写折叠——多加一个「。」或写成小写
+// 英文都是另一种说法，判据不替作者猜（变体写进判据就是给下一种变体开门）。
+const KI_NO_LEFTOVER_RE = /^(?:无遗留问题|No known leftover issues)$/u;
+const KI_SECTION_NAMES = ['遗留清单', '使用说明'];
+const KI_ENTRY_FIELDS = ['来源', '延期理由', '再现', '跟进'];
+const KI_ENTRY_LINE_RE = /^(?:[-*]|\d+[.)])\s+(\S.*)$/u;
+const KI_FIELD_LINE_RE = /^\s+(?:[-*+]\s+)?(来源|延期理由|再现|跟进)\s*[:：]\s*(.*)$/u;
+const KI_KNOWN_LIMIT_CATEGORIES = ['范围外', '平台限制', '设计取舍', '环境未覆盖', '其他'];
+// 来源行的**形态头**：REVIEW <id> · [转待办|升级] / 已知限制 · <类别>。头之后允许跟人类注解
+// （如「（用户裁决：接受延期 — …）」），但头本身必须逐字成立——处置标记写错（[已修]）就没有头。
+// 分隔符只认「·」（U+00B7）——工件的来源形态逐字这么写；子弹点「•」等变体是另一种说法，不进判据。
+const KI_REVIEW_SOURCE_RE = /^REVIEW\s+([^\s·]+)\s*·\s*\[(转待办|升级)\](?=$|[\s（(，,；;])/u;
+const KI_KNOWN_LIMIT_SOURCE_RE = /^已知限制\s*·\s*([^\s（(，,；;]+)/u;
+// 裁决串 = 结果 + 理由：结果部分逐字（接受为已知限制），结果与理由之间的破折号 / 中文逗号 / 冒号同义
+// （写作者的标点习惯不同，但结构不变：结果在场 + 理由非空）；理由本身不做语义判断。
+// 分隔符字符类里的连字符必须**字面**（放在末尾）：写成 [—–-，：] 会构成从 – 到 ， 的范围，
+// 「接受为已知限制无需跟进」的第一个汉字会被当成分隔符吃掉（无分隔符的形态因此可过）。
+const KI_KNOWN_LIMIT_ADJUDICATION_RE = /用户裁决\s*[:：]\s*接受为已知限制\s*[—–，：-]\s*(\S.*)$/u;
+
+// 发现的前导 id（映射口径）：标题的首个 token（F1 / F-1 / m-1 / R1），归一时去掉连字符与
+// 大小写——KI 写「REVIEW F-1 · [转待办]」与 REVIEW 里的 F1 是同一个发现。无前导 token → null：
+// 无 id 的发现不能作为来源（报文要求补 id），不做序号回退（序号依赖发现顺序，下一次排序就换人）。
+// 前导 id 必须是一个**完整 token**：id 之后不得紧跟字母 / 数字 / 下划线 / 连字符 / 短破折号。
+// `F1-2 · …` 的前导 token 是 `F1-2`（不是合法 id），不得被截成 F1——否则归档可把 F1 指向它，
+// 而 KI 的来源行写 REVIEW F1 · … 时对不回真身。
+function reviewFindingId(title) {
+  const matched = String(title).match(/^([A-Za-z]{1,8}[-–]?\d{1,4})(?![\p{L}\p{N}_–-])/u);
+  return matched === null ? null : matched[1];
+}
+function normalizeKnownIssueId(id) {
+  return String(id).toLowerCase().replace(/[-–]/gu, '');
+}
+
+// 形状判据（纯函数）：返回 { problems, entries }。条目只认「顶层列表项 + 四字段缩进子行」——表格 /
+// H3 条目 / 记录段都落不进这个形状，一条形状门同时是那几类写法的拒绝（不为它们各写一条判据）。
+export function parseKnownIssues(text) {
+  const { lines, headings } = scanHeadings(String(text ?? ''));
+  const problems = [];
+  const entries = [];
+  const firstNonEmpty = lines.findIndex((line) => line.trim() !== '');
+  if (firstNonEmpty < 0) {
+    return { problems: ['文件为空——非空是形状门的第一条（无遗留时写「无遗留问题」/「No known leftover issues」）'], entries };
+  }
+  const h1s = headings.filter((heading) => heading.level === 1);
+  const h2s = headings.filter((heading) => heading.level === 2);
+  const deeper = headings.filter((heading) => heading.level >= 3);
+  // ① 文件头：可选唯一 H1，且必须是首个非空行（元信息没有位置）
+  if (h1s.length > 1) problems.push('文件头只允许一个 H1（实际 ' + h1s.length + ' 个）');
+  if (h1s.length === 1 && h1s[0].index !== firstNonEmpty) {
+    problems.push('H1 必须是文件的首个非空行（标题之前不得有正文或元信息）');
+  }
+  if (deeper.length > 0) {
+    problems.push('不允许三级及以下标题「' + deeper[0].line.trim() + '」——条目只有标题行与四字段缩进子行');
+  }
+  // ② 二级段白名单：只有 遗留清单 / 使用说明，各至多一次，使用说明必须在遗留清单之后
+  const sectionProblemsBefore = problems.length;
+  const kept = [];
+  for (const heading of h2s) {
+    if (!KI_SECTION_NAMES.includes(heading.text)) {
+      problems.push((/记录|过程|归档|历史/u.test(heading.text) ? '记录段' : '不允许的二级段')
+        + '「## ' + heading.text + '」——只允许「## 遗留清单」（其后可选「## 使用说明」）');
+      continue;
+    }
+    if (kept.includes(heading.text)) {
+      problems.push('二级段「## ' + heading.text + '」重复出现（至多一次）');
+      continue;
+    }
+    kept.push(heading.text);
+  }
+  if (kept.includes('使用说明') && !kept.includes('遗留清单')) {
+    problems.push('「## 使用说明」不得单独存在——它只能跟在「## 遗留清单」之后（两种合法形态二选一）');
+  }
+  if (kept.includes('使用说明') && kept.includes('遗留清单')) {
+    const useIndex = h2s.find((heading) => heading.text === '使用说明').index;
+    const listIndex = h2s.find((heading) => heading.text === '遗留清单').index;
+    if (useIndex < listIndex) problems.push('「## 使用说明」必须写在「## 遗留清单」之后');
+  }
+  // ③ 文件头正文：只能是空，或唯一一行显式「无遗留问题」/「No known leftover issues」
+  const firstSectionIndex = h2s.length > 0 ? h2s[0].index : lines.length;
+  const headerStart = h1s.length === 1 ? Math.min(h1s[0].index + 1, firstSectionIndex) : 0;
+  const headerBody = lines
+    .slice(headerStart, firstSectionIndex)
+    .map((line) => line.trim())
+    .filter((line) => line !== '');
+  const declaresNoLeftover = headerBody.length === 1 && KI_NO_LEFTOVER_RE.test(headerBody[0]);
+  if (headerBody.length > 0 && !declaresNoLeftover) {
+    const offenders = headerBody.filter((line) => !KI_NO_LEFTOVER_RE.test(line)).slice(0, 3);
+    problems.push('文件头只允许 H1 与显式「无遗留问题」/「No known leftover issues」，发现多余正文或元信息'
+      + (offenders.length > 0 ? '：' + offenders.map((line) => '「' + line + '」').join('、') : '')
+      + '——Change ID / 归档日期 / 裁决行等元信息不写入 KNOWN-ISSUES');
+  }
+  if (declaresNoLeftover && h2s.length > 0) {
+    problems.push('「无遗留问题」与二级段并存——合法形态二选一（无遗留 → 只写该短语；有遗留 → 只写「## 遗留清单」与可选「## 使用说明」）');
+  }
+  // ③' 合法形态收口（fail-open 的唯一判据）：既没有「## 遗留清单」段，也没有文件头无遗留短语——此时
+  // 文件的全部内容只是一个 H1（或什么都没有），此前没有任何判据命中，预检会放行一份空清单。「没写」
+  // 不等于「没有遗留」：无遗留要显式说，有遗留要列全。段级缺陷（记录段 / 重复段 / 使用说明顺序）已
+  // 各自报过，这里不叠同义报文。
+  if (!kept.includes('遗留清单') && !declaresNoLeftover && problems.length === sectionProblemsBefore) {
+    problems.push('缺合法形态：既没有「## 遗留清单」段，也没有显式「无遗留问题」/「No known leftover issues」短语'
+      + '——无遗留 → 只写该短语；有遗留 → 只写「## 遗留清单」（其后可选「## 使用说明」）');
+  }
+  // ④ 遗留清单段体
+  const leftoverHeading = h2s.find((heading) => heading.text === '遗留清单' && kept.includes('遗留清单')) ?? null;
+  if (leftoverHeading !== null) {
+    const nextHeading = headings.find((heading) => heading.index > leftoverHeading.index);
+    const bodyEnd = nextHeading === undefined ? lines.length : nextHeading.index;
+    const body = lines.slice(leftoverHeading.index + 1, bodyEnd);
+    const bodyTexts = body.map((line) => line.trim()).filter((line) => line !== '');
+    // 「## 遗留清单」段存在时没有免条目校验的写法：无遗留短语只属于文件头（没有该段的形态）。
+    // 段内出现该短语由下方逐行判据点名，不在这里提前跳过整段——否则「清单段 + 一句无遗留」比
+    // 「清单段为空」更宽松（后者还报段为空）。
+    {
+      const blocks = [];
+      let current = null;
+      let reportedNoLeftoverInSection = false;
+      for (const line of body) {
+        if (line.trim() === '') { current = null; continue; }
+        const entryMatch = line.match(KI_ENTRY_LINE_RE);
+        if (entryMatch !== null) {
+          current = { title: entryMatch[1].trim(), fieldLines: [], stray: [] };
+          blocks.push(current);
+          continue;
+        }
+        const fieldMatch = line.match(KI_FIELD_LINE_RE);
+        if (fieldMatch !== null && current !== null) {
+          current.fieldLines.push(fieldMatch);
+          continue;
+        }
+        if (current === null) {
+          if (KI_NO_LEFTOVER_RE.test(line.trim())) {
+            if (!reportedNoLeftoverInSection) {
+              problems.push('「## 遗留清单」段存在时必须逐条列四字段条目——「无遗留问题」/「No known leftover issues」只写在文件头（没有该段时）');
+              reportedNoLeftoverInSection = true;
+            }
+            continue;
+          }
+          problems.push('「## 遗留清单」段内出现不属于任何条目的内容「' + line.trim()
+            + '」——条目 = 顶层列表项（列 0 的 - / * / 1.），字段 = 其缩进子行');
+        } else {
+          current.stray.push(line);
+        }
+      }
+      for (const block of blocks) {
+        const fields = {};
+        for (const matched of block.fieldLines) {
+          if (fields[matched[1]] !== undefined) {
+            problems.push('条目「' + block.title + '」的字段「' + matched[1] + '」重复（每条各字段恰一次）');
+            continue;
+          }
+          fields[matched[1]] = matched[2].trim();
+        }
+        for (const name of KI_ENTRY_FIELDS) {
+          if (fields[name] === undefined) {
+            problems.push('条目「' + block.title + '」缺字段「' + name + '」（四字段：来源 / 延期理由 / 再现 / 跟进，各一行缩进子行）');
+          } else if (fields[name] === '') {
+            problems.push('条目「' + block.title + '」的字段「' + name + '」为空');
+          }
+        }
+        if (block.stray.length > 0) {
+          problems.push('条目「' + block.title + '」含四字段以外的非空行「' + block.stray[0].trim()
+            + '」——条目内除标题与四字段外不得有其它非空行');
+        }
+        entries.push({ title: block.title, fields });
+      }
+      if (blocks.length === 0 && bodyTexts.length === 0) {
+        problems.push('「## 遗留清单」段为空——无遗留时写「无遗留问题」，有遗留时每条 = 顶层列表项 + 四字段缩进子行');
+      }
+    }
+  }
+  return { problems, entries };
+}
+
+// 「接受不修」的裁决记录：复用 review 出口的**结构化裁决读取**——结果匹配、理由非空、指认复用
+// reviewAdjudicationPointsTo（块内 / 独立段落两处位置由该读取器统一处理）。归档与 review 出口因此
+// 对同一记录给出同一结论；此前这里只查前缀，「用户裁决：接受不修 —」（无理由）在 review 出口被拒、
+// 在归档却被接受。
+function reviewNoFixAdjudicated(text, finding) {
+  const ruling = reviewEscalationRuling(text, finding);
+  return ruling.hasRecord && ruling.result === '接受不修' && ruling.reason !== '';
+}
+
+// 来源判据（纯函数）：REVIEW 侧的发现解析与延期裁决复用既有实现，本函数只加「对回哪个发现、处置
+// 是否一致、覆盖是否完整」这三条新判据。
+export function knownIssuesSourceProblems(entries, reviewText, reviewScope) {
+  const text = String(reviewText ?? '');
+  const findings = reviewRealFindings(reviewFindingsItems(text, reviewScope));
+  const deferredProblemTitles = new Set(
+    reviewDeferredFindingProblems(text, reviewScope).map((problem) => problem.title));
+  const byId = new Map();
+  const duplicated = new Set();
+  for (const finding of findings) {
+    const id = reviewFindingId(finding.title);
+    if (id === null) continue;
+    const key = normalizeKnownIssueId(id);
+    if (byId.has(key)) duplicated.add(key);
+    else byId.set(key, finding);
+  }
+  const problems = [];
+  // 首行处置矛盾在归档侧同样点名（与 review 出口同一判据函数）：否则「[已修] [升级]」会被按
+  // 升级/延期放行，[已修] 拒绝面永远不执行。逐条点名，不按其中一种处置猜测。
+  for (const finding of findings) {
+    if (reviewDispositionConflict(finding)) {
+      problems.push('REVIEW 发现「' + finding.title + '」的首行处置互相矛盾（[已修] 不得与 [升级] / [转待办] 同行）——先修正 REVIEW.md 的处置标记');
+    }
+  }
+  const covered = new Set();
+  for (const entry of entries) {
+    const source = typeof entry.fields['来源'] === 'string' ? entry.fields['来源'].trim() : '';
+    if (source === '') continue; // 缺字段 / 空值由形状门报（同一形态不给两种说法）
+    const reviewMatch = source.match(KI_REVIEW_SOURCE_RE);
+    if (reviewMatch !== null) {
+      const rawId = reviewMatch[1];
+      const declared = reviewMatch[2];
+      const label = 'REVIEW ' + rawId + ' · [' + declared + ']';
+      const key = normalizeKnownIssueId(rawId);
+      if (duplicated.has(key)) {
+        problems.push('条目「' + entry.title + '」的来源 ' + label + '：REVIEW.md 里前导 id 为「' + rawId + '」的发现不止一条，无法唯一对应');
+        continue;
+      }
+      const finding = byId.get(key);
+      if (finding === undefined) {
+        problems.push('条目「' + entry.title + '」的来源 ' + label + '：REVIEW.md 找不到前导 id 为「' + rawId + '」的发现（引用不存在 / 无 id 的来源不可追溯）');
+        continue;
+      }
+      const disposition = reviewOwnDisposition(finding);
+      if (disposition === null) {
+        problems.push('条目「' + entry.title + '」的来源 ' + label + '：REVIEW 发现「' + finding.title + '」没有处置标记（[已修] / [升级] / [转待办]）');
+        continue;
+      }
+      if (disposition === '已修') {
+        problems.push('条目「' + entry.title + '」的来源 ' + label + '：REVIEW 发现「' + finding.title + '」已处置为 [已修]——已修条目不得作为遗留项来源');
+        continue;
+      }
+      if (disposition !== declared) {
+        problems.push('条目「' + entry.title + '」的来源 ' + label + ' 与 REVIEW 的处置不一致：REVIEW.md 里该发现是 [' + disposition + ']');
+        continue;
+      }
+      if (declared === '转待办') {
+        if (deferredProblemTitles.has(finding.title)) {
+          problems.push('条目「' + entry.title + '」的来源 ' + label + '：REVIEW 的 [转待办] 缺 [升级] 承接或「用户裁决：接受延期」记录');
+          continue;
+        }
+        covered.add(key);
+      } else if (!reviewNoFixAdjudicated(text, finding)) {
+        problems.push('条目「' + entry.title + '」的来源 ' + label + '：REVIEW.md 缺「用户裁决：接受不修 — <非空理由>」记录（结果须与条目对得上、理由不得为空；接受不修的 [升级] 才能作为遗留项）');
+        continue;
+      }
+      continue;
+    }
+    const limitMatch = source.match(KI_KNOWN_LIMIT_SOURCE_RE);
+    if (limitMatch !== null) {
+      const category = limitMatch[1].replace(/[。.]+$/u, '');
+      if (!KI_KNOWN_LIMIT_CATEGORIES.includes(category)) {
+        problems.push('条目「' + entry.title + '」的来源「' + source + '」的已知限制类别不合规：「' + category
+          + '」（类别 ∈ 范围外 / 平台限制 / 设计取舍 / 环境未覆盖 / 其他）');
+        continue;
+      }
+      const adjudicated = source.match(KI_KNOWN_LIMIT_ADJUDICATION_RE);
+      if (adjudicated === null || adjudicated[1].trim() === '') {
+        problems.push('条目「' + entry.title + '」的来源行缺「用户裁决：接受为已知限制 — <非空理由>」（类别写在来源行，不新增第五字段）');
+      }
+      continue;
+    }
+    problems.push('条目「' + entry.title + '」的来源「' + source
+      + '」不是合法形态：REVIEW <id> · [转待办] / 已知限制 · <类别> / REVIEW <id> · [升级]');
+  }
+  // 覆盖：REVIEW 的每个 [转待办] 必须出现在 KI——否则「REVIEW 已决议延期」的发现会随归档消失
+  for (const finding of findings) {
+    if (!/\[转待办\]/u.test(finding.lines[0])) continue;
+    const id = reviewFindingId(finding.title);
+    if (id === null) {
+      problems.push('REVIEW 发现「' + finding.title + '」处置为 [转待办] 但没有前导 id——无法作为 KNOWN-ISSUES 来源，请为发现补前导标识（如 F1）');
+      continue;
+    }
+    if (!covered.has(normalizeKnownIssueId(id))) {
+      problems.push('REVIEW 的 [转待办] 发现「' + finding.title + '」没有以「REVIEW ' + id + ' · [转待办]」出现在 KNOWN-ISSUES.md 的遗留清单里');
+    }
+  }
+  return problems;
+}
+
+// 合并判据（纯函数）：形状与来源分开返回——报文按类各自点名，恢复指引也因此能给出两条不同的
+// 下一步（改形状 / 对回 REVIEW），而不是一句含混的「不合规」。
+export function knownIssuesProblems({ text, reviewText, reviewScope }) {
+  const parsed = parseKnownIssues(text);
+  return {
+    shapeProblems: parsed.problems,
+    sourceProblems: knownIssuesSourceProblems(parsed.entries, reviewText, reviewScope),
+    entries: parsed.entries,
+  };
+}
+
+// 读文件的门（唯一一处 I/O）：目录由调用方给定——搬目录前判**活动目录**，归档出口复核判归档目录
+// （出口侧复用同一判据，不另写形状 / 来源判定）。REVIEW.md 缺席 fail-closed：来源判不了时放行，
+// 等于把「未校验」写成「通过」。
+// 恢复终点（recoveryEndpoint）同样由调用方给：预检失败时下一步仍是预检（--preflight）；搬目录后的
+// 出口复核失败时活动目录已不在，--preflight 会被预检拦住，只能改归档 KI 后重跑出口（--apply）。三类
+// BLOCKED 报文（缺 KI / 缺 REVIEW / 形状+来源）共用这一个终点参数——判据与点名内容不随终点变化。
+export async function runKnownIssuesGate({ changeDir, displayDir, nodeId, recoveryEndpoint = 'preflight' }) {
+  const recoveryFlag = recoveryEndpoint === 'exit' ? '--apply' : '--preflight';
+  const knownIssuesLabel = displayDir + '/KNOWN-ISSUES.md';
+  const reviewLabel = displayDir + '/REVIEW.md';
+  let knownIssuesText;
+  try {
+    knownIssuesText = await fs.readFile(path.join(changeDir, 'KNOWN-ISSUES.md'), 'utf8');
+  } catch {
+    console.error('BLOCKED: KNOWN-ISSUES.md 不在场（' + knownIssuesLabel + '）——归档搬目录前必须先编好遗留清单；缺 KI 即 BLOCK');
+    console.error('恢复: 在 ' + displayDir + '/ 创建 KNOWN-ISSUES.md（可选 H1 + 「## 遗留清单」+ 其后可选「## 使用说明」；'
+      + '每条 = 顶层列表项 + 来源 / 延期理由 / 再现 / 跟进 四字段缩进子行；无遗留时只写「无遗留问题」），'
+      + '再重试 exit ' + nodeId + ' ' + recoveryFlag);
+    process.exit(1);
+  }
+  let reviewText;
+  try {
+    reviewText = await fs.readFile(path.join(changeDir, 'REVIEW.md'), 'utf8');
+  } catch {
+    console.error('BLOCKED: REVIEW.md 不在场（' + reviewLabel
+      + '）——KNOWN-ISSUES 的每条来源都要对回 REVIEW.md 的发现、处置与用户裁决，缺 REVIEW 即无法校验（fail-closed）');
+    console.error('恢复: 补齐 ' + reviewLabel + '（重跑 review 出口）后重试 exit ' + nodeId + ' ' + recoveryFlag);
+    process.exit(1);
+  }
+  const scope = await reviewFindingScope();
+  // 作用域不可读 ≠ 作用域可读但没有发现：模板缺席（或登记表缺「详细发现」结构子段）时，写在模板
+  // 位置的发现一条都解析不到，KI 写「无遗留问题」就能让覆盖门空转——不可读时 BLOCK 并给模板恢复指引。
+  // 旧形态「## 发现」不依赖模板（作用域可读），不受本门影响。
+  const unreadableFindings = reviewUnreadableTemplateFindings(reviewText);
+  if (scope.primary === null && unreadableFindings > 0) {
+    const templateLabel = typeof scope.templateFile === 'string' && scope.templateFile !== ''
+      ? scope.templateFile
+      : 'flow-kit/templates/REVIEW.md';
+    console.error('BLOCKED: REVIEW.md 的发现区作用域无法建立（模板位置「### 2.2 …详细发现」下有 '
+      + unreadableFindings + ' 行发现形态内容，解析器读不到它们）——KNOWN-ISSUES 的覆盖校验不能因此当作通过: ' + reviewLabel);
+    console.error('恢复: 恢复上游 REVIEW 模板 ' + templateLabel
+      + '（安装器按锁定快照检出 flow-kit；模板缺失或登记表缺「详细发现」结构子段都会让作用域不可读），'
+      + '改好后重试 exit ' + nodeId + ' ' + recoveryFlag + '；发现写在旧形态「## 发现」段时无需模板即可读，不受本门影响');
+    process.exit(1);
+  }
+  const { shapeProblems, sourceProblems } = knownIssuesProblems({ text: knownIssuesText, reviewText, reviewScope: scope });
+  if (shapeProblems.length === 0 && sourceProblems.length === 0) return;
+  if (shapeProblems.length > 0) {
+    console.error('BLOCKED: KNOWN-ISSUES.md 形状不合规（' + shapeProblems.length + ' 项）——' + knownIssuesLabel);
+    for (const problem of shapeProblems) console.error('  - ' + problem);
+  }
+  if (sourceProblems.length > 0) {
+    console.error('BLOCKED: KNOWN-ISSUES.md 来源不合规（' + sourceProblems.length + ' 项）——' + knownIssuesLabel + ' + ' + reviewLabel);
+    for (const problem of sourceProblems) console.error('  - ' + problem);
+  }
+  const recovery = [];
+  if (shapeProblems.length > 0) {
+    recovery.push('按 reference/KNOWN-ISSUES-template.md 重写形状（可选 H1；只允许「## 遗留清单」+ 其后可选「## 使用说明」；'
+      + '每条 = 顶层列表项 + 来源 / 延期理由 / 再现 / 跟进 四字段缩进子行；无遗留只写「无遗留问题」/「No known leftover issues」；'
+      + 'Change ID / 归档日期 / 裁决行等元信息与记录段不进 KI）');
+  }
+  if (sourceProblems.length > 0) {
+    recovery.push('逐条对回 REVIEW.md 的前导 id 与处置：来源 ∈ REVIEW <id> · [转待办]（REVIEW 侧须有 [升级] 承接 + '
+      + '「用户裁决：接受延期」）/ 已知限制 · <类别>（来源行须含「用户裁决：接受为已知限制 — <理由>」，'
+      + '类别 ∈ 范围外 / 平台限制 / 设计取舍 / 环境未覆盖 / 其他）/ REVIEW <id> · [升级]（REVIEW 侧须有 '
+      + '「用户裁决：接受不修 — <理由>」）；REVIEW 的每个 [转待办] 都必须出现在遗留清单里');
+  }
+  console.error('恢复: ' + recovery.join('；') + '；改好后重试 exit ' + nodeId + ' ' + recoveryFlag);
+  process.exit(1);
+}
+
+// 预检侧入口（只有 archive 节点有这份工件）：判**活动目录**的 KI——搬目录前它是输入；归档目录里的
+// 同名文件是搬目录的产出，不回落（出口复核才读归档目录）。恢复终点保持默认 preflight（搬目录前的
+// 下一步仍是预检）；出口复核在 workflow-guard 里显式传 exit。
+export async function runKnownIssuesPreflightGate({ node, state }) {
+  if (node.id !== 'archive') return;
+  if (!state.activeChange) return; // 无活跃 change 由 runStructuralPreflight 的前置判据报（不在这里给第二种说法）
+  // 预检只判**活动目录**：change 已经归档（活动目录整份搬走）时必须先说清这一点——否则缺件恢复句会让
+  // 执行者在 .specs/<id>/ 重建活动目录，位置解析活动优先，出口复核随之转成「不适用」，归档清单反而
+  // 没人复核。已归档时只给归档清单的修改路径；其它状态（active / missing）保持既有判据与恢复句。
+  const location = await resolveChangeDir({
+    root: runRoot,
+    changeName: state.activeChange,
+    createdAt: state.createdAt,
+  });
+  if (location.status === 'archived') {
+    console.error('BLOCKED: 本 change 已归档——预检只判活动目录: ' + location.display);
+    console.error('恢复: 归档清单已定稿（冻结件），出口会用同一道门复核它；要改就改 '
+      + location.display + '/KNOWN-ISSUES.md 后重跑 exit archive --apply（不要重建 .specs/'
+      + state.activeChange + '/ 活动目录——重建会改变位置解析并跳过归档清单复核）');
+    process.exit(1);
+  }
+  await runKnownIssuesGate({
+    changeDir: path.join(runRoot, '.specs', state.activeChange),
+    displayDir: '.specs/' + state.activeChange,
+    nodeId: node.id,
+  });
+}
+
 // ---------- 结构化预检（exit <node> --preflight）----------
 //
 // **结构性门禁子集**的唯一表达处：入口（workflow-guard）只调用 runStructuralPreflight，不另写「哪些
 // 门跑 / 哪些不跑」；每条判据复用既有门禁函数与既有路径判据，不在此复制实现。
 // 进 = 结构面（写得对不对）：声明工件的存在性（协议 outputSchemas 的 file 类产物——缺件本身就是
 // 结论，**不是**进展判定）、SUMMARY 关键段（段在场 / 6 维实质 / 自检方法 / LESSONS 扫描回应）、
-// 模板保真骨架、TASK 7 字段（仅 plan 节点生效；execute 家族该门是 no-op）。
+// 模板保真骨架、TASK 7 字段（仅 plan 节点生效；execute 家族该门是 no-op）、KNOWN-ISSUES 形状 / 来源 /
+// 覆盖（仅 archive 节点——搬目录前的主判点，判据在 runKnownIssuesGate）。
 // 存在性的时点分界（归档产出）：判据只问「此刻该在场却不在场」的工件。归档动作自己的产出位置
 // （.specs/archive/）在归档前连上级目录都不存在，落在其中的声明产物属「归档执行后才会生成」——
 // 报成缺件并让人照着路径去创建，给的是归档前不可能执行的指令。它们走延后报告面，不阻断预检。
@@ -1645,6 +2374,10 @@ export async function runStructuralPreflight({ protocol, node, state }) {
   await runSummarySectionsGate({ node, state });
   await runPreflightSkeletonChecks({ node, state });
   await runTaskSevenFieldGate({ node, state });
+  // 搬目录前的 KI 门（只有 archive）：形状 / 来源 / 覆盖三项判据的单一实现在上面，这里只按节点
+  // 身份接入。排在声明工件存在性之后——缺件时先报缺件（没有可判的结构），再报 KI；排在 missing
+  // 收口之前——同轮报告，不让先命中的那一类独吞输出顺序。
+  await runKnownIssuesPreflightGate({ node, state });
   if (missingArtifacts) process.exit(1);
 }
 

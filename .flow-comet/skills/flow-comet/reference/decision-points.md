@@ -24,8 +24,11 @@
 | execute | Schema 迁移（R4.5） | 检测到需要迁移 | 暂停等用户确认迁移方案 |
 | execute | 切换 executionMode 到 direct | 用户要求 direct 模式 | 暂停确认，记录 directOverride |
 | review | REVIEW Critical 项 | 审查发现 Critical 严重性项 | 暂停等人工确认处置 |
+| review | 发现处置为 `[升级]` 时的裁决 | 发现条目标 `[升级]`（它不是终局状态） | 三选一（要求修复 / 接受延期 / 接受不修）+ 非空理由；结果须与条目处置一致，否则 review 出口不放行 |
 | verify | UAT 失败超限 | 第 4 次失败（机器计数 verifyFailures） | 暂停问用户「继续修 / 停止」（R2.6，≤3 次自动重试） |
+| archive | 已知限制逐条裁决 | 归档时把某项登记为「已知限制」 | 逐条问类别（范围外 / 平台限制 / 设计取舍 / 环境未覆盖；第五类「其他」须逐条例外），并取得「接受为已知限制 — 理由」写入来源行 |
 | archive | 归档操作 | 移动文件到 .specs/archive/（不可逆） | 用户确认后才执行 |
+| archive | 搬目录前的逐条展示与确认 | `exit archive --preflight` 通过之后、搬目录之前 | 逐条列出全部遗留条目（标题 + 来源 + 跟进）与门结果，用户确认后才搬；预检后改过清单须重跑预检并重新确认；用户可显式说「不用列，直接归档」免去展示，不豁免门 |
 | archive | 合并 change 分支到默认分支（默认分支先探测，不假设 main） | 归档收尾执行本地合并前 | 本地合并前仍等用户确认；走 PR 的项目由下一行的 PR approve 承接，本表不另设确认点 |
 | archive | PR approve | enablePrReview 开启时（archive 前置） | 等用户/GitHub approve |
 
@@ -52,7 +55,7 @@
 
 ## 与节点 skill 的一致性
 
-本清单作者化自节点 skill 内嵌确认点（open 调性预选——仅前端触发，记于节点技能 flow-comet-change，主 SKILL 清单不含 / design 技术栈 / execute 破坏性变更与 Schema 迁移与 direct 模式 / review Critical / verify 第 4 次失败 / archive 不可逆操作），与主 SKILL.md 决策点清单对应（主 SKILL 为汇总视角，前端专属确认点记于节点技能）；新增/调整节点 skill 确认点时同步本文件与主 SKILL。
+本清单作者化自节点 skill 内嵌确认点（open 调性预选——仅前端触发，记于节点技能 flow-comet-change，主 SKILL 清单不含 / design 技术栈 / execute 破坏性变更与 Schema 迁移与 direct 模式 / review Critical 与 `[升级]` 三选一 / verify 第 4 次失败 / archive 不可逆操作与已知限制逐条裁决与搬目录前确认），与主 SKILL.md 决策点清单对应（主 SKILL 为汇总视角，前端专属确认点记于节点技能）；新增/调整节点 skill 确认点时同步本文件与主 SKILL。
 
 ### 机制性决策点（严格模式相关,非用户交互确认——机制自动判定,执行者须知）
 
