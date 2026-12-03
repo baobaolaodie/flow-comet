@@ -2266,6 +2266,42 @@ export const ENTRIES = [
       assertOut(resInlineLocality, 'F1 · 邻条裁决的甲项');
       assertOut(resInlineLocality, '缺用户裁决记录');
       assertNotOut(resInlineLocality, 'F2 · 邻条裁决的乙项');
+      // 四要素字段行（Symptom / Source / Consequence / Remedy）是所属发现的**块内字段**，不是与
+      // 条目并列的发现：字段行与同段裁决写在同一段落里时，这段仍属该条目——把字段行读成邻条会让
+      // 一条此前能过的延期裁决被拒（REVIEW_FINDING_ITEM_RE 对「- **Symptom**: …」同样命中，段落
+      // 因此被判成「属于别的发现的块」，本条拿不到裁决）。反向对照见上方邻条用例。
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n'
+        + '- **F1 · 四要素字段的延期**：某处问题 [升级] [转待办]\n'
+        + '  - **Symptom**: 具体现象\n'
+        + '  - **Source**: 某书某节\n'
+        + '  - **Consequence**: 若不修会怎样\n'
+        + '  - **Remedy**: 怎么改\n'
+        + '  用户裁决：接受延期 — 发现 F1：下一 change 首修\n\n## 结论\n\n通过\n');
+      const resFieldRuling = runGuard(['exit', 'review'], dir);
+      assertExit(resFieldRuling, 0);
+      assertOut(resFieldRuling, 'ALL CHECKS PASSED');
+      // 同一独立段落里的多条裁决各自绑定自己的条目：段落级指认只证明「这段里有指向本条的裁决」，
+      // 结果必须取**指向本条的那一行**——只取第一行会把先写的邻条结果绑到本条（F1 的「要求修复」
+      // 被 F10 的「接受不修」覆盖 → 处置与裁决矛盾误拦）。
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n'
+        + '- **F1 · 同段两裁决的甲项**：某处问题 [已修]\n'
+        + '- **F10 · 同段两裁决的乙项**：另一处问题 [升级]\n\n'
+        + '- 用户裁决：接受不修 —— 发现 F10：该问题属外部平台限制，接受现状\n'
+        + '- 用户裁决：要求修复 —— 发现 F1：本轮已修掉\n\n## 结论\n\n通过\n');
+      const resMultiRuling = runGuard(['exit', 'review'], dir);
+      assertExit(resMultiRuling, 0);
+      assertOut(resMultiRuling, 'ALL CHECKS PASSED');
+      // 反向对照（单变量 = 撤掉 F1 那一条裁决）：同一段落只剩 F10 的裁决 → F1 仍拒（逐条解析不得
+      // 放宽段落级指认；F1 记 [升级] 才走到「缺裁决记录」面）。
+      writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n### Major\n\n'
+        + '- **F1 · 同段两裁决的甲项**：某处问题 [升级]\n'
+        + '- **F10 · 同段两裁决的乙项**：另一处问题 [升级]\n\n'
+        + '- 用户裁决：接受不修 —— 发现 F10：该问题属外部平台限制，接受现状\n\n## 结论\n\n通过\n');
+      const resMultiRulingNeighborOnly = runGuard(['exit', 'review'], dir);
+      assertExit(resMultiRulingNeighborOnly, 1);
+      assertOut(resMultiRulingNeighborOnly, 'F1 · 同段两裁决的甲项');
+      assertOut(resMultiRulingNeighborOnly, '缺用户裁决记录');
+      assertNotOut(resMultiRulingNeighborOnly, 'F10 · 同段两裁决的乙项');
       // ⑭c 标题只含 id 时也必须按完整 token 绑定：只点名 F10 的裁决不得清掉 F1（"F1" 是 "F10" 的
       // 子串；标题包含正文时的裸 includes 同样会误吞前缀命中的另一个发现）。
       const bareIdReview = (extra) => '# REVIEW\n\n## 发现\n\n### Major\n\n'

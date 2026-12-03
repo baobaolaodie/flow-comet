@@ -1265,6 +1265,24 @@ export const ENTRIES = [
       assertOut(copyIntoForeignArchive, '父目录');
       // 本 change 自己的归档目录（已存在）→ 放行（同一判据的恢复面）
       assertExit(runCommand('cp /tmp/KNOWN-ISSUES.md .specs/archive/2026-01-02-' + CHANGE_ID + '/'), 0);
+      // ⑤e 目录型**移动**的有效文件目标同口径：mv / Move-Item 把文件移进一个已存在的目录时，真正
+      // 落笔的同样是 <目录>/<源文件名>——只展开拷贝会让「换个命令词」绕开 KI 门（review 相位把 KI
+      // 移进活动目录、archive 相位移进他人归档）。白名单仍只判原目标：非 KI 移动行为不变。
+      kiState('review');
+      const moveIntoChangeDir = runCommand('mv /tmp/KNOWN-ISSUES.md .specs/' + CHANGE_ID + '/');
+      assertExit(moveIntoChangeDir, 2);
+      assertOut(moveIntoChangeDir, 'archive 相位');
+      const moveItemIntoChangeDir = runCommand('Move-Item /tmp/KNOWN-ISSUES.md -Destination .specs/' + CHANGE_ID + '/');
+      assertExit(moveItemIntoChangeDir, 2);
+      assertOut(moveItemIntoChangeDir, 'archive 相位');
+      // 非 KI 移动同一目录、同一形态 → 白名单行为不变（放行）
+      assertExit(runCommand('mv /tmp/notes.txt .specs/' + CHANGE_ID + '/'), 0);
+      kiState('archive');
+      const moveIntoForeignArchive = runCommand('mv /tmp/KNOWN-ISSUES.md .specs/archive/2026-01-02-other-change/');
+      assertExit(moveIntoForeignArchive, 2);
+      assertOut(moveIntoForeignArchive, '父目录');
+      // 本 change 自己的归档目录（已存在）→ 放行（同一判据的恢复面）
+      assertExit(runCommand('mv /tmp/KNOWN-ISSUES.md .specs/archive/2026-01-02-' + CHANGE_ID + '/'), 0);
       // ⑥ 隔离区：archive 相位按父目录规则放行本 change 的 KI；execute 相位同一目标仍拒
       const worktreeKi = '.claude/worktrees/agent-x/.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md';
       assertExit(writeKi(worktreeKi), 0);

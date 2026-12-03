@@ -2265,6 +2265,27 @@ export const ENTRIES = [
       writeFile(dir, archivedKnownIssuesRel, goodArchivedKnownIssues);
       const archivedRestored = runGuard(['exit', 'archive'], dir);
       assertExit(archivedRestored, 0);
+      // 归档侧共用 review 出口的同一份发现 / 裁决读取器：四要素字段行（Symptom / Source /
+      // Consequence / Remedy）是所属发现的块内字段，同段裁决仍属于该条目——字段行不得被当成邻条
+      // 发现，否则「REVIEW 的 [转待办] 缺 [升级] 承接或接受延期记录」会把一条合规来源判坏。
+      writeFile(dir, archivedDirRel + '/REVIEW.md',
+        '# REVIEW\n\n## 发现\n\n### Major\n\n'
+        + '- **F1 · 四要素字段的延期**：某处问题 [升级] [转待办]\n'
+        + '  - **Symptom**: 具体现象\n'
+        + '  - **Source**: 某书某节\n'
+        + '  - **Consequence**: 若不修会怎样\n'
+        + '  - **Remedy**: 怎么改\n'
+        + '  用户裁决：接受延期 — 发现 F1：下一 change 首修\n');
+      writeFile(dir, archivedKnownIssuesRel, '# KNOWN-ISSUES\n\n## 遗留清单\n\n- **夹具遗留项**\n'
+        + '  - 来源：REVIEW F1 · [转待办]\n'
+        + '  - 延期理由：夹具延期理由\n'
+        + '  - 再现：夹具再现步骤\n'
+        + '  - 跟进：夹具跟进动作\n');
+      const archivedFieldRuling = runGuard(['exit', 'archive'], dir);
+      assertExit(archivedFieldRuling, 0);
+      // 还原两份夹具（本场景余下段落按原形态跑——负例②起逐条改坏单一变量）
+      writeFile(dir, archivedDirRel + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n- 无\n');
+      writeFile(dir, archivedKnownIssuesRel, goodArchivedKnownIssues);
       // 负例②：归档 KI 来源坏（引用 REVIEW 里不存在的 id）→ 出口侧同一门边界同样拦
       writeFile(dir, archivedKnownIssuesRel, '# KNOWN-ISSUES\n\n## 遗留清单\n\n- **夹具遗留项**\n'
         + '  - 来源：REVIEW F9 · [转待办]\n'

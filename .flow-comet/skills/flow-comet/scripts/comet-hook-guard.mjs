@@ -325,7 +325,7 @@ function applyPatchHeredocs(command) {
 
 // 目的地型命令（cp / mv / Copy-Item / Move-Item / Remove-Item）的**段解析**（单一实现）：命令位置
 // 锚定、引号感知的段边界与「开关取值不是位置参数」三件事只在这里表达一次——写目标提取
-//（codexWriteTargetsFromCommand）与目录目标的 KI 展开（copyEffectiveFileTargets）共用同一份分词，
+//（codexWriteTargetsFromCommand）与目录目标的 KI 展开（effectiveFileTargetsFromCommand）共用同一份分词，
 // 不各扫一遍命令。返回每项 { name, namedTarget, namedSources, targetDirectory, positionals }：
 //   namedTarget     = -Destination / -Dest 的取值（目的地语义）；
 //   namedSources    = Copy-Item 的 -Path / -LiteralPath 取值（**源**语义；这些开关在位置参数里会被
@@ -484,7 +484,7 @@ function codexWriteTargetsFromCommand(command) {
   // 非命令位置的内嵌形态(如 powershell -Command "…")不提取,属命令级检测的既有边界。
   // 命令结构与引号/注释/heredoc 掩码取自**本函数开头那一次**扫描（同一口径只算一次，此处不重复扫描）。
   // 命令段解析（命令位置锚定 / 段边界 / 开关取值）在 destinationCommandEntries 单点实现——本处只按
-  // 目的地语义取值，与目录目标的 KI 展开（copyEffectiveFileTargets）共用同一份分词。
+  // 目的地语义取值，与目录目标的 KI 展开（effectiveFileTargetsFromCommand）共用同一份分词。
   for (const entry of destinationCommandEntries(command, masked, starts)) {
     if (entry.namedTarget !== null) {
       addTarget(entry.namedTarget);
@@ -525,19 +525,25 @@ function codexWriteTargetsFromCommand(command) {
   return targets;
 }
 
-// 目录型拷贝的**有效文件目标**（KI 门专用）：cp / Copy-Item 把文件拷进一个**已存在的目录**时，真正
-// 落笔的是 `<目录>/<源文件名>`——目录串里没有文件名，KI 文件名判据（以及「父目录是否本 change」）
-// 都看不见它，而 .specs/ 白名单会放行目录目标（如 review 相位 `cp /tmp/KNOWN-ISSUES.md .specs/<change>/`）。
-// 边界：只展开拷贝类命令与目录型目的地（-Destination / -t / 位置形态的最后一个位置参数）；目录不存在 /
-// 不可读 / 非目录 ⇒ 不展开（拷贝本身会失败，不做猜测）。返回调用方拼写的路径串，归一 / 根外 / 物理落点
-// 仍走 resolveWriteTarget（不新增第二份路径解析）；结果**只进 KI 门**——白名单判定仍只用
-// codexWriteTargetsFromCommand 的返回值，非 KI 拷贝行为零变化。
-async function copyEffectiveFileTargets(command) {
+// 目录型目的地会展开出「<目录>/<源文件名>」这类**有效文件目标**的命令（KI 门专用）：移动与拷贝同
+// 语义——源 / 目的取值都在 destinationCommandEntries 里单点表达，本集合只声明哪些命令词参与展开。
+const DIRECTORY_DESTINATION_COMMANDS = new Set(['cp', 'copy-item', 'mv', 'move-item']);
+
+// 目录型**拷贝 / 移动**的**有效文件目标**（KI 门专用）：cp / mv / Copy-Item / Move-Item 把文件放进
+// 一个**已存在的目录**时，真正落笔的是 `<目录>/<源文件名>`——目录串里没有文件名，KI 文件名判据
+//（以及「父目录是否本 change」）都看不见它，而 .specs/ 白名单会放行目录目标（如 review 相位
+// `cp /tmp/KNOWN-ISSUES.md .specs/<change>/` 或 `mv /tmp/KNOWN-ISSUES.md .specs/<change>/`）。
+// 移动与拷贝的源 / 目的语义相同（源 = 命名源 + 位置参数，目的 = -Destination / -t / 最后一个位置参数）：
+// 只展开拷贝类会让「换个命令词」绕开 KI 门。
+// 边界：目录不存在 / 不可读 / 非目录 ⇒ 不展开（操作本身会失败，不做猜测）。返回调用方拼写的路径串，
+// 归一 / 根外 / 物理落点仍走 resolveWriteTarget（不新增第二份路径解析）；结果**只进 KI 门**——
+// 白名单判定仍只用 codexWriteTargetsFromCommand 的返回值，非 KI 的拷贝 / 移动行为零变化。
+async function effectiveFileTargetsFromCommand(command) {
   if (typeof command !== 'string' || command.trim() === '') return [];
   const { masked, starts } = scanCommandStructure(command);
   const targets = [];
   for (const entry of destinationCommandEntries(command, masked, starts)) {
-    if (entry.name !== 'cp' && entry.name !== 'copy-item') continue;
+    if (!DIRECTORY_DESTINATION_COMMANDS.has(entry.name)) continue;
     const destinationRaw = entry.namedTarget ?? entry.targetDirectory
       ?? (entry.positionals.length > 0 ? entry.positionals[entry.positionals.length - 1] : '');
     const destination = stripTargetQuotes(destinationRaw);
@@ -1373,9 +1379,10 @@ async function main() {
     // **状态文件**恒拦——否则删掉 state 文件就能重建 executionMode=direct 的状态造成持久降级。
     // 协议文件、链接/硬链拒绝、隔离区放行与白名单仍只在活跃流程生效（用户裁决 2026-11-09）。
     if (writeTargets.length > 0) {
-      // 目录型拷贝的有效文件目标（KI 门专用）：目录串里没有文件名，KI 判据此前看不见
-      // `cp <src> <已存在目录>/` 真正落笔的文件；白名单仍只判下方 writeTargets（非 KI 拷贝行为不变）。
-      for (const effectiveTarget of await copyEffectiveFileTargets(command)) {
+      // 目录型拷贝 / 移动的有效文件目标（KI 门专用）：目录串里没有文件名，KI 判据此前看不见
+      // `cp <src> <已存在目录>/` / `mv <src> <已存在目录>/` 真正落笔的文件；白名单仍只判下方
+      // writeTargets（非 KI 的拷贝 / 移动行为不变）。
+      for (const effectiveTarget of await effectiveFileTargetsFromCommand(command)) {
         await enforceKnownIssuesPhaseGate(await resolveWriteTarget(effectiveTarget), knownIssuesPhase);
       }
       for (const t of writeTargets) {

@@ -321,17 +321,24 @@ function reviewLegacyFindingsHasContent(text) {
   return false;
 }
 
+// 四要素字段的**字段标签**（Symptom / Source / Consequence / Remedy，允许尾冒号）：一条发现的字段行
+// 不是与它并列的另一条发现。精确匹配完整标签（允许尾冒号）——"Source maps expose paths" 这类以
+// Source 开头的真实发现标题不得被前缀匹配误豁免。
+const REVIEW_FIELD_TITLE_RE = /^(?:Symptom|Source|Consequence|Remedy)\s*:?\s*$/i;
+function reviewIsFieldTitle(title) {
+  return REVIEW_FIELD_TITLE_RE.test(String(title).trim());
+}
+
 // 发现条目本身（排除不是发现的条目）：
 // · "无" 条目（"- 无" / "无（...）"）表示该级别无发现；
 // · 四要素字段行：REVIEW 发现条目的 Symptom/Source/Consequence/Remedy 是 brooks 审查输出的字段行
-//   （带 ** 加粗），不是与条目并列的发现——不排除会把字段行当成"缺处置的发现"。精确匹配完整
-//   标签（允许尾冒号）——"Source maps expose paths" 这类以 Source 开头的真实发现标题不得被前缀
-//   匹配误豁免。
-// 处置标记 / 延期裁决 / Minor 判定理由三处门禁共用这一口径：同一豁免清单三处各写一份必然分叉。
+//   （带 ** 加粗），不是与条目并列的发现——不排除会把字段行当成"缺处置的发现"。
+// 处置标记 / 延期裁决 / Minor 判定理由 / 裁决段落归属四处门禁共用这一口径：同一豁免清单各写一份
+// 必然分叉。
 function reviewRealFindings(items) {
   return items
     .filter((item) => !/^无/.test(item.title))
-    .filter((item) => !/^(?:Symptom|Source|Consequence|Remedy)\s*:?\s*$/i.test(item.title));
+    .filter((item) => !reviewIsFieldTitle(item.title));
 }
 
 // 发现区条目处置标记存在性：返回缺处置状态标记（[已修]/[升级]/[转待办]）的条目标题列表——结构级
@@ -380,11 +387,18 @@ function reviewRecordMentionsTitle(record, title) {
 // 独立裁决段落必须真的独立：段落里若起了一条**别的**发现条目（加粗列表项 / 严重度 H3），这段文字
 // 属于那条发现的块（或与它相邻），不是本条目的独立裁决——否则「段落里出现本条的标题」会让邻条的
 // 行内裁决被当成本条的独立裁决。
+// 四要素字段行（Symptom / Source / Consequence / Remedy）例外：它们与条目行同样命中条目正则，但
+// 表示的是**所属发现**的块内字段（与 reviewRealFindings 同一豁免口径），不构成邻条——brooks 输出
+// 形态里字段行与同段裁决相连时，段落仍属该条目；真正的邻条加粗条目仍返回 false。
 function reviewParagraphIsIndependent(paragraph, item) {
   const ownLines = new Set(item.lines);
   for (const line of String(paragraph).split('\n')) {
     if (ownLines.has(line)) continue;
-    if (REVIEW_FINDING_ITEM_RE.test(line)) return false;
+    const bullet = line.match(REVIEW_FINDING_ITEM_RE);
+    if (bullet !== null) {
+      if (reviewIsFieldTitle(bullet[1])) continue;
+      return false;
+    }
     const heading = line.trim().match(/^#{3,6}\s+(.+)$/u);
     if (heading !== null && REVIEW_SEVERITY_TOKEN_RE.test(heading[1])) return false;
   }
@@ -533,17 +547,39 @@ const REVIEW_RULING_MARKER_RE = /用户裁决\s*[:：]/u;
 const REVIEW_ESCALATION_RULING_RE = /用户裁决[^\S\n]*[:：][^\S\n]*(要求修复|接受延期|接受不修)(?:[^\S\n]*[—–，：-][^\S\n]*(\S[^\n]*))?/u;
 const REVIEW_RULING_EXPECTED_DISPOSITION = { 要求修复: '已修', 接受延期: '转待办', 接受不修: '升级' };
 
+// 裁决记录逐条解析（一行一条：结果与理由写在同一行，不跨行）：同一段落里可以有多条记录——不同
+// 发现各占一行是本机制允许的写法，段落级判定只回答「这段里有没有指向本条的裁决」，不回答「是哪一条」。
+// 取哪条由 reviewEscalationRuling 决定（指向本条的优先），本函数只负责把每行的结果 / 理由读出来；
+// 结果不是三选一的记录保留 result: null（形态不成立，由调用方按既有三类报）。
+function reviewRulingRecords(source) {
+  const records = [];
+  for (const line of String(source).split('\n')) {
+    if (!REVIEW_RULING_MARKER_RE.test(line)) continue;
+    const matched = line.match(REVIEW_ESCALATION_RULING_RE);
+    records.push(matched === null
+      ? { line, result: null, reason: '' }
+      : { line, result: matched[1], reason: (matched[2] ?? '').trim() });
+  }
+  return records;
+}
+
 // 读出指向该条目的裁决记录（块内优先，其次独立段落）：
 //   { hasRecord: false } —— 没有任何「用户裁决：」记录指向它；
 //   { hasRecord: true, result: null } —— 记录在场但结果不是三选一（形态不成立）；
 //   { hasRecord: true, result, reason } —— 结果合法；reason 为空串表示缺非空理由。
+// 同一段落多条记录时取**指向本条**的那条：只取第一条会把先写的邻条结果绑到本条（F1 的「要求修复」
+// 被 F10 的「接受不修」覆盖 → 处置与裁决矛盾）。块内没有指向本条的记录时退回第一条——块内记录的
+// 归属由位置表达（它与条目标题之间不留空行），与既有语义一致。
 function reviewEscalationRuling(text, item) {
   const block = item.lines.join('\n');
   const blockTrimmed = block.trim();
   const read = (source) => {
-    const matched = source.match(REVIEW_ESCALATION_RULING_RE);
-    if (matched !== null) return { hasRecord: true, result: matched[1], reason: (matched[2] ?? '').trim() };
-    return { hasRecord: REVIEW_RULING_MARKER_RE.test(source), result: null, reason: '' };
+    const records = reviewRulingRecords(source);
+    if (records.length === 0) {
+      return { hasRecord: REVIEW_RULING_MARKER_RE.test(source), result: null, reason: '' };
+    }
+    const picked = records.find((record) => reviewAdjudicationPointsTo(record.line, item)) ?? records[0];
+    return { hasRecord: true, result: picked.result, reason: picked.reason };
   };
   if (REVIEW_RULING_MARKER_RE.test(block)) return read(block);
   const paragraphs = String(text).split(/\n\s*\n/u).map((paragraph) => paragraph.trim()).filter(Boolean);
