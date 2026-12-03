@@ -214,7 +214,7 @@ node .claude/skills/flow-comet/scripts/workflow-guard.mjs exit archive --apply
 
 If the script prints `NEXT: done`, run the 「归档完成后的交接」 section below first, then summarize the workflow evidence and stop. The change is complete.
 
-**出口复核的是同一道 KI 门**：`--apply` 在搬目录之后，用与预检完全相同的形状 / 来源 / 覆盖三项判据复核 `.specs/archive/<YYYY-MM-DD>-<change-id>/KNOWN-ISSUES.md`。复核不过即 BLOCK，交接不开始。恢复路径只有一条——**只改本 change 自己的归档遗留清单**（别的 change 的归档 KI 仍被拒绝），改完重跑同一个 `exit`。
+**出口复核的是同一道 KI 门**：`--apply` 在搬目录之后，用与预检完全相同的形状 / 来源 / 覆盖三项判据复核 `.specs/archive/<YYYY-MM-DD>-<change-id>/KNOWN-ISSUES.md`。复核不过即 BLOCK，交接不开始。恢复路径只有一条——**只改本 change 自己的归档遗留清单**（别的 change 的归档 KI 仍被拒绝），改完重跑同一个 `exit`。**例外**：若失败原因是归档 `REVIEW.md` 缺失或不可读，改 KI 修不了——按报文补齐 `REVIEW.md`（重跑 review 出口）或走归档缺陷的人工处置；KI-only 只适用于清单本身的问题。
 
 成功后出口打印 `POST-ARCHIVE` 提示块：归档路径 + 交接八步要点 + 三条硬边界（不做分支操作 / 不修改归档的遗留清单 / 不写 state）。提示不改退出码、不写 state、不是门禁——它只负责把下一步召回到眼前。
 
