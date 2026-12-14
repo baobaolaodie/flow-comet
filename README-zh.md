@@ -62,6 +62,8 @@ cat .claude/skills/flow-comet/INSTALLED_VERSION    # 写进本项目的版本标
 
 想知道它走到哪儿了，直接问它就行——也可以在项目里用命令行 `status` / `next` 查看（各平台路径见[安装](docs/INSTALLATION-zh.md)）。
 
+两条线可以并行：一个 change 还在跑时，用工作树开下一个——入口那句话写 `/flow-comet 使用worktree：…`，或直接用自然语言说同样的意思——工作流会建一棵带独立引擎副本与协议的树，在那里把 change 跑完，最后把归档与项目级记录交回项目。
+
 工件放在 `.specs/<change-id>/`；归档时整体迁到 `.specs/archive/<日期>-<change-id>/`，并在 `.specs/CHANGELOG.md` 顶部追加一行。逐节点的走查——包括工作流在底层实际执行什么、以及需要手动驱动节点时怎么做——见[使用](docs/USAGE-zh.md)。
 
 ## 选择平台

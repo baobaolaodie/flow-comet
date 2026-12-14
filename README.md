@@ -62,6 +62,8 @@ The first call confirms scope, then creates the branch for the change, initializ
 
 To see where it is, just ask it — or inspect it from the command line with `status` and `next` in the project (the per-platform paths are in [Installation](docs/INSTALLATION.md)).
 
+Two changes can run at once: while one is in flight, ask for the next one in a worktree — `/flow-comet 使用worktree：…`（中文）, or the same request in words — and the workflow builds an isolated tree with its own engine copy and protocol, runs the change there, then hands the archived change and the project records back to the project.
+
 Artifacts live in `.specs/<change-id>/`; on archive they move to `.specs/archive/<date>-<change-id>/` and a row is appended at the top of `.specs/CHANGELOG.md`. The node-by-node walkthrough — including what the workflow runs underneath, and how to drive a node by hand when you need to — is in [Usage](docs/USAGE.md).
 
 ## Pick a platform
