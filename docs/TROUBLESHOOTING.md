@@ -84,13 +84,13 @@ Find your symptom, run the command. Everything here assumes you are inside the p
 
 ### Worktrees and handover
 
-**A write is refused because the target lies outside the change's root** — the command resolved a root that differs from the one this session may write to. `status` prints the target change, the resolved root and the directory the command ran in; work with absolute paths, or re-declare the target change at the entry (`claim <change> --root <root>`) so the session records the root you mean. The refusal concerns the root, not the node: a tree that is not this session's target belongs to another change, and its files are not yours to write.
+**A write is refused because the target lies outside the change's root** — the command resolved a root that differs from the one this session may write to. `status` prints the target change, the resolved root and the directory the command ran in; work with absolute paths, or re-declare the target change at the entry (`claim <change> --root <root>`, written into the entry reply rather than run as a shell command) so the session records the root you mean. The refusal concerns the root, not the node: a tree that is not this session's target belongs to another change, and its files are not yours to write.
 
 **The tree cannot be built because the path or the branch already exists** — a tree was already built for that change. Recover with the existing tree and branch (`change-tree.mjs create <change-id> --root <project> --resume`) instead of deleting anything by hand; a leftover directory or branch is never overwritten. A change that already started in the project is not moved into a tree — start a new change for that.
 
 **The handover stops on a conflict** — both sides changed the same unit (one context decision, terminology line, lesson entry, changelog line or document section). The message names the file and the unit; settle that one unit, then run the handover again — it continues from the step it recorded, keeps the earlier backups and does not delete the tree. A project that changed elsewhere does not stop it.
 
-**The status view warns about backups** — the backup directories under `.specs/backups/` outgrew their limits (five backups or 200 MB by default, overridable through `FLOW_COMET_BACKUP_MAX_COUNT` and `FLOW_COMET_BACKUP_MAX_BYTES`). `backup-prune` lists the candidates oldest first and deletes nothing by itself; deleting needs your explicit confirmation, and a handover never removes a backup on its own.
+**The status view warns about backups** — the backup directories under `.specs/backups/` outgrew their limits (five backups or 200 MB by default, overridable through `FLOW_COMET_BACKUP_MAX_COUNT` and `FLOW_COMET_BACKUP_MAX_BYTES`). `workflow-state.mjs backup-prune` lists the candidates oldest first and deletes nothing by itself; deleting needs your explicit confirmation, and a handover never removes a backup on its own.
 
 ### Platform
 
