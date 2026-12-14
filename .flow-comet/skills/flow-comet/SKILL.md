@@ -39,23 +39,25 @@ node .claude/skills/flow-comet/scripts/change-tree.mjs create <change-id> [--bra
 
 一次做完：`git worktree add -b <前缀><change-id>`（平台路径 CC `.claude/worktrees/<change-id>` · dsh `.dsh/worktrees/<change-id>` · Codex `.agents/worktrees/<change-id>`，从项目默认分支起；前缀与 `init --branch-prefix` **取自同一算法**）· 铺平台安装面（技能树 + hook + 协议 + 模板 + rules / AGENTS.md；缺一即停，不静默降级成裸树）· 首扫被忽略的面生成两列种子清单 `.flow-comet/change-seed-list.json`（只带进 / 带进并带回）并按清单复制 · 留种子快照 `.specs/<change-id>/.seed/`。**新建时路径或分支已存在 → 停**（不覆盖残留）；恢复既有 change 用既有树 / 分支、不重建；**已在主仓开始的 change 不迁移**（要树请新开 change）。
 
-**阶段 1（cwd = 树，跑 open…archive）**——建树输出已给出可照抄的三行（树根、树内脚本、树内协议、同源前缀与入口声明）：
+**阶段 1（cwd = 树，跑 open…archive）**——建树输出已给出可照抄的三行（树根、树内脚本与同源前缀、入口声明）：
 
 ```text
 cd "<树>"
 node "<树>/.claude/skills/flow-comet/scripts/workflow-state.mjs" init <change-id> --branch-prefix <前缀>
-claim <change-id> --root "<树>"
+# claim <change-id> --root "<树>"
 ```
+
+第三行是**注释行**，要随那条 Bash 调用一起执行（写在同一段命令里），不是让你把这一行粘贴进回复。
 
 - **引擎命令一律在树根执行，用树内副本 + 树内协议**。「主仓引擎 + 主仓协议 + 树的 runRoot」会因协议不在根内 fail-closed——协议必须在判定根内。
 - **`init --branch-prefix` 与建树前缀同源**：建树脚本直接把它写进输出，所以 `init` 不会另建第二条分支，归档分支门与 PR 前缀也不会跟着漂。
-- **入口 claim marker**：`claim <change> --root <绝对根>` 是「本会话的目标 change + 当前允许写根」的声明（建树输出打印的就是这一行；**它是声明 marker，不是可执行脚本**——照抄进入口回复即可，别当 shell 命令跑）；会话的 claim 落在**会话根**的 `.flow-comet/claims/<session-id>.json`，键是载荷里的 session id。claim 不是锁，也不进 state——**引擎不读 claim**，它只服务守卫的跨根判据（写入目标根 ≠ claim.root → 根外）。`--root` 必须是绝对路径：阶段 1 = 树、阶段 2 = 主仓；缺失 / 过期 / 形态不对时守卫停下并给恢复指引。
+- **入口 claim marker**：`claim <change> --root <绝对根>` 是「本会话的目标 change + 当前允许写根」的声明（建树输出打印的就是这一行）。**它必须随一次真实工具调用携带**——写成 Bash 命令里的注释行（例：`# claim <change> --root "<树>"`，与命令一起执行）；**写进回复文本不算**：hook 只看工具载荷，读不到回复，粘贴进对话的那行既不会落盘也不会被判定。守卫从命令文本读到声明就写**会话根**的 `.flow-comet/claims/<session-id>.json`（键是载荷里的 session id；载荷没有 session id 时守卫停下，不猜一个），并在**同一次调用**里用刚写的事实判后面的写入——声明与写入写在同一行命令里时，声明立即生效。claim 不是锁，也不进 state——**引擎不读 claim**，它只服务守卫的跨根判据（写入目标根 ≠ claim.root → 根外）。`--root` 必须是绝对路径：阶段 1 = 树、阶段 2 = 主仓；缺 session id / 相对根 / 与本会话已有 claim 的 change 冲突时守卫停下并给可照抄的恢复行。
 - **树里第一次 `init` 会打印 `WARN: change <id> 已存在`——属预期**：那条 WARN 是「同 id 重跑会重置进度」的防护，而树的种子快照 `.specs/<change-id>/.seed/` 让该目录本来就存在。它是 WARN、不阻断，照输出继续即可——不要为了消掉它去删种子快照。
 
-**阶段 2（cwd = 主仓，做交接）**——树里归档通过 KI 门后回主仓交接：`handover`（**锁与 claim 的相位**）把会话 claim 改为 `phase=handover` / `root=主仓`，并把**交接锁落在交接目标根（主仓）**；把归档与项目级记录真正搬回主仓的是归档册的 `change-handback.mjs`——两件事，别混：
+**阶段 2（cwd = 主仓，做交接）**——树里归档通过 KI 门后回主仓交接：两个 marker 与入口 marker 同一纪律（**随真实工具调用携带**，推荐写成 Bash 命令里的注释行；写进回复文本不算）：`handover begin --root <交接目标根>`（阶段 2 = 主仓）把会话 claim 改为 `phase=handover` / `root=交接目标根`，并把**交接锁落在交接目标根**；`handover end --root <同一根>` 清锁清 claim。交接的 change **取自本会话已有 claim**（命令行不再写一次 change）：没有 claim 时守卫停下，要求先声明入口 marker。把归档与项目级记录真正搬回主仓的是归档册的 `change-handback.mjs`——两件事，别混：
 
 - 锁是互斥资源：交接期只放行**共享文件集**（可读版：`CONTEXT` / `LESSONS` / 双语 `CHANGELOG` / `docs/` / `.specs/archive/` / `.specs/adr/` / `.specs/backups/` / `STATE` / `ROADMAP`，加种子清单「带进并带回」列与树里新建的长期文件；项目根与 `.specs/` 两种既有布局都算；精确清单以实现 `SHARED_FILE_FACE` 与引擎打印的 `HANDOVER:` 行为准）；主仓上并行的另一个会话写同一批共享文件会被拦，它写自己的 change 目录 / state / 源码照常放行。
-- 锁 30 分钟过期、持有进程已死可接管；`handover end` 清锁清 claim。拿不到锁就停，等对方 `end` 或过期——不并发交接。
+- 锁 30 分钟**无活动**过期后可接管（持有者每次命中锁续期，所以同一会话随时可继续 / 收尾，长交接不会自己过期；`pid` 只作诊断，不判活——写锁的是每次调用新起的临时 hook 进程）；`handover end` 清锁清 claim。拿不到锁就停，等对方 `end`，或它 30 分钟无活动后由本会话 `handover begin` 接管——不并发交接。
 - **节点白名单不因交接加宽**：共享集只服务守卫的交接模式，各节点的写入白名单照旧按节点判定。
 
 **本节边界（每条都是判据，不是省略）**：不做 shell `cd` 解析器（CC / Codex 主仓 Bash 里 `cd` 后跟相对路径写入是已受理的边界）；不做任务级工作树；不做换 change 机制（换 change 只能开新会话）；不检查、不强制、不代改 `.gitignore`；不把 claim 扩成通用绑定层、不写新 state 字段；跨根写别的根的 state / 协议 / claim / 锁不在守卫的最小保护集（只保护当前判定根）——由 `write_files` 声明 + handoff 提交子集 + review / verify 后校验覆盖，**不加第二层物理防线**。

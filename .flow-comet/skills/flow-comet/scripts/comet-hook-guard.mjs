@@ -28,11 +28,20 @@ import {
 } from './lib/change-root.mjs';
 import {
   CLAIM_MARKER_USAGE,
+  beginHandover,
+  claimFilePath,
+  endHandover,
+  formatClaimMarker,
+  formatHandoverMarker,
   isSharedProjectPath,
   normalizeSessionId,
+  parseClaimMarker,
+  parseHandoverMarker,
   readClaim,
   readHandoverLock,
   readSeedList,
+  touchHandoverLock,
+  writeClaim,
 } from './lib/change-claim.mjs';
 // 运行时路径常量（单一来源：state-schema.mjs）——本脚本每次工具调用都会执行，故此处只 import
 // 同包内的本地 ESM 模块（与已存在的 protocol-utils.mjs import 同型，实测无可感知开销）；
@@ -983,6 +992,8 @@ async function establishGuardRoot(hookInput) {
   const context = { ...resolved, phaseRead };
   // 交接锁 / 种子清单：每条相关写入都要读一次，按调用缓存（一次工具调用只读一份事实）。
   context.handoverLockRead = lazyOnce(() => readHandoverLock(context.root));
+  // 持有者的滑动 TTL：只有交接持有者写共享集时才续期（一次调用一次，lazy 缓存）。
+  context.handoverLockTouch = lazyOnce(() => touchHandoverLock(context.root, { sessionId: resolved.sessionId }));
   context.seedListRead = lazyOnce(() => readSeedList(context.root));
   return context;
 }
@@ -993,6 +1004,153 @@ function lazyOnce(factory) {
     if (cached === null) cached = factory();
     return cached;
   };
+}
+
+// ── 入口 marker 的写出口（claim / 交接锁）──────────────────────────────────────────────────
+// 为什么写在这里：claim 以平台 session id 为键，而会话 id 只有本守卫拿得到（引擎不读 claim，桥接只透传
+// 会话 id）。设计把写者钉在「拿得到会话 id 的那一侧」，于是 writeClaim / beginHandover / endHandover 的
+// 生产调用只可能落在本文件——换个地方写就得自己再解析一次会话 id，等于造出第二个归属来源。
+// 为什么在既有判定链**之前**写：同一行里「先声明 claim、再写目标」的调用必须按刚写下的事实判——
+// 否则声明的那一次自己仍按旧事实判，跨根判据要等下一次调用才生效。
+// 扫描面刻意只有**命令承载字段**（Bash 类工具的 tool_input.command；dsh 桥接把各平台的命令工具都归一
+// 成 Bash）：Write / Edit 的内容里出现 marker 只是文档引用，扫它等于让一份说明书给会话开写面。
+// 身份通道（子代理）在此之前就已短路返回：子代理与父会话共用载荷里的 session id，让它改写 claim /
+// 抢交接锁等于把父会话的归属交给被委派方——既有语义里子代理没有这条写面。
+function commandTextFromHookInput(input) {
+  if (!input || typeof input !== 'object' || input.tool_name !== 'Bash') return null;
+  const toolInput = input.tool_input && typeof input.tool_input === 'object' ? input.tool_input : null;
+  return toolInput !== null && typeof toolInput.command === 'string' ? toolInput.command : null;
+}
+
+// 每次写入一条事实行，让「marker 已落盘」在 hook 输出里看得见（文件落在会话根 / 交接目标根，输出是
+// 唯一能当场确认写没写的地方）。Codex 的 stdout 是严格 schema（allow 只认 {}），故 Codex 走 stderr。
+function noteEntryWrite(line) {
+  if (isCodex) console.error(line);
+  else console.log(line);
+}
+
+async function applyEntryMarkers(hookInput) {
+  // ① 载荷：只有命令承载字段可能带 marker（非命令工具在这里就返回，内容载荷永不参与扫描）
+  const command = commandTextFromHookInput(hookInput);
+  if (command === null) return;
+  // ② 会话 id 与会话根：claim 的文件名、锁的持有者、claim 的落点都以它们为键
+  const sessionId = sessionIdFromHook(hookInput);
+  const sessionRoot = resolveSessionRoot(hookInput).root;
+  // ③ marker 扫描（纯词法；词法与绝对根判据的单源在 lib/change-claim.mjs，本文件不写第二份 token 化）
+  const claimMarker = parseClaimMarker(command);
+  const handoverMarker = parseHandoverMarker(command);
+  // 没有 marker：零写入、零输出，下方判定链与既有行为逐字节一致
+  if (!claimMarker.found && !handoverMarker.found) return;
+  // ④ 写：先声明、后交接（交接的 change 取自刚声明 / 已有的 claim）
+  if (claimMarker.found) await writeEntryClaim(claimMarker, sessionRoot, sessionId);
+  if (handoverMarker.found) await writeEntryHandover(handoverMarker, sessionRoot, sessionId);
+}
+
+// 入口 claim marker → <会话根>/.flow-comet/claims/<session-id>.json。
+// 三种写不出来的形态一律停，报文点出事实并给可照抄的一行：拿不到会话 id（claim 以它作文件名）、
+// 根不是绝对路径（根的判据不靠猜）、本会话已绑定别的 change（一个会话只做一个 change）。
+// 过期 claim 按续期覆盖——它的恢复动作本来就是「重新执行入口 marker」；相位不在这里传值，取 createClaim
+// 的默认 tree（handover 只由 beginHandover 写），交接中不许被入口 marker 退回 tree。
+async function writeEntryClaim(marker, sessionRoot, sessionId) {
+  if (marker.problems.length > 0) {
+    hookBlock(
+      'BLOCKED: 入口 claim marker 不可用——' + marker.problems.map((item) => item.message).join('；'),
+      '恢复: 入口 marker 的 --root 写绝对路径（阶段 1 = 树、阶段 2 = 主仓）；照抄: '
+        + CLAIM_MARKER_USAGE.replace('<change>', String(marker.change)),
+    );
+  }
+  const markerLine = formatClaimMarker({ change: marker.change, root: marker.root });
+  if (sessionId === null) {
+    hookBlock(
+      'BLOCKED: 本会话拿不到平台会话 id，claim 写不出来（claim 以会话 id 作文件名）——声明的目标 change '
+        + marker.change + ' / 根 ' + marker.root + ' 未落盘',
+      '恢复: 换到会提供会话 id 的会话（Claude Code / Codex 的 hook 载荷 session_id，dsh 经桥接透传）后重新声明: '
+        + markerLine + '；没有 claim 时跨根写没有依据，守卫按会话根 state 判',
+    );
+  }
+  const read = await readClaim(sessionRoot, sessionId);
+  if (read.state === 'invalid' || read.state === 'unreadable') {
+    hookBlock(
+      'BLOCKED: 会话 claim 不可用，无法确认目标 change——' + read.problems.map((item) => item.message).join('；'),
+      '恢复: 修好或删掉 ' + read.file + ' 后重新声明: ' + markerLine,
+    );
+  }
+  const existing = read.state === 'valid' ? read.claim : null;
+  if (existing !== null && existing.change !== marker.change) {
+    hookBlock(
+      'BLOCKED: 本会话的 claim 已绑定 change ' + existing.change + '，与声明的 ' + marker.change + ' 不一致——一个会话只做一个 change',
+      '恢复: 继续用 ' + existing.change + '（照抄: ' + formatClaimMarker({ change: existing.change, root: existing.root })
+        + '），或换新会话声明 ' + marker.change,
+    );
+  }
+  if (existing !== null && existing.phase === 'handover') {
+    hookBlock(
+      'BLOCKED: 本会话的 claim 已在交接相位（phase=handover，根 ' + existing.root + '）——入口 marker 不能把相位退回 tree',
+      '恢复: 先结束交接（照抄: ' + formatHandoverMarker({ action: 'end', root: existing.root }) + '），再在入口重新声明',
+    );
+  }
+  const claim = await writeClaim(sessionRoot, sessionId, {
+    change: marker.change,
+    root: marker.root,
+    platform,
+    createdAt: existing === null ? undefined : existing.createdAt,
+  });
+  noteEntryWrite('CLAIM: 已写会话 claim —— change=' + claim.change + '，root=' + claim.root + '，phase=' + claim.phase
+    + '，文件 ' + claimFilePath(sessionRoot, sessionId));
+}
+
+// 交接 marker → beginHandover / endHandover（锁落交接目标根、claim 相位切换、抢锁失败报持有者与 TTL
+// 恢复全部由 lib 判定，本文件不复制任何一条）。change 取自本会话已有 claim：交接的归属是「本会话声明的
+// 那个 change」，命令行再写一次只会多出一个可能与 claim 不一致的来源。没有 claim → 停并要求先声明入口
+// marker（交接的每一步都要按 claim 判归属，没有它连「谁在交接」都无从谈起）。
+async function writeEntryHandover(marker, sessionRoot, sessionId) {
+  if (marker.problems.length > 0) {
+    hookBlock(
+      'BLOCKED: 交接 marker 不可用——' + marker.problems.map((item) => item.message).join('；'),
+      '恢复: 交接 marker 的 --root 写交接目标根（阶段 2 = 主仓）的绝对路径后重试',
+    );
+  }
+  const markerLine = formatHandoverMarker({ action: marker.action, root: marker.root });
+  if (sessionId === null) {
+    hookBlock(
+      'BLOCKED: 本会话拿不到平台会话 id，交接锁写不出来（锁的持有者就是会话 id）——交接 ' + marker.action
+        + '（根 ' + marker.root + '）未落盘',
+      '恢复: 换到会提供会话 id 的会话后重试；交接的归属与抢占都按会话 id 判',
+    );
+  }
+  const read = await readClaim(sessionRoot, sessionId);
+  if (read.state !== 'valid') {
+    const reason = read.problems.length > 0 ? read.problems.map((item) => item.message).join('；') : '本会话没有 claim';
+    hookBlock(
+      'BLOCKED: 交接需要本会话的目标 change，但 claim 不可用——' + reason,
+      '恢复: 先在入口声明目标 change（照抄: ' + CLAIM_MARKER_USAGE + '），再执行 ' + markerLine,
+    );
+  }
+  const change = read.claim.change;
+  let result;
+  try {
+    result = marker.action === 'begin'
+      ? await beginHandover({ sessionRoot, sessionId, change, targetRoot: marker.root, platform })
+      : await endHandover({ sessionRoot, sessionId, targetRoot: marker.root });
+  } catch (error) {
+    hookBlock(
+      'BLOCKED: 交接 ' + marker.action + ' 失败（' + (error && error.message ? error.message : String(error)) + '）',
+      '恢复: 修好上面的问题后重试: ' + markerLine,
+    );
+  }
+  if (!result.ok) {
+    hookBlock(
+      'BLOCKED: 交接 ' + marker.action + ' 被拒——' + result.problems.map((item) => item.message).join('；'),
+      '恢复: 按上面的停因处理（锁 30 分钟过期 / 持有进程已死可接管）后重试: ' + markerLine,
+    );
+  }
+  if (marker.action === 'begin') {
+    noteEntryWrite('HANDOVER: 已开始交接 —— change=' + result.claim.change + '，root=' + result.claim.root
+      + '，phase=handover，锁 ' + result.lockFile);
+    return;
+  }
+  noteEntryWrite('HANDOVER: 已结束交接 —— 释放锁=' + (result.releasedLock ? '是' : '否（本来没有）')
+    + '，清除 claim=' + (result.claimRemoved ? '是' : '否（本来没有）') + '，根 ' + marker.root);
 }
 
 // 身份通道的根上下文（ADR-014 顺序锚：身份在场时**不因根解析失败而拦截**）：能解析就用解析结果，
@@ -1384,6 +1542,9 @@ async function agentWorktreeChangeState(root, targetRel) {
 // 判据只看**锁**（不看自己有没有 claim）：交接目标根上的锁是并行会话唯一共享的归属事实——没有 claim
 // 的会话（主仓里正跑另一个 change 的 A）也必须看见它，否则 A 的共享写会直接改坏 B 的交接。claim 只
 // 负责说明「我是谁、目标根在哪」；交接结束但锁残留时，判据仍按锁的形态给停因，而不是按 claim 猜。
+// **归属只看会话 id**，不看 pid：写锁的是平台每次调用新起的临时 hook 进程，pid 判活会把持有者的下一次
+// 调用判成死锁（自己写共享集被拦 / 别人以「可恢复」形态接管）。TTL 是活动窗口——持有者每次命中锁由
+// touchHandoverLock 续期，过期态下持有者仍可继续并顺手把窗口续回来。
 // 返回 null = 不适用（非共享文件 / 无锁）→ 调用方继续走既有判据；{ allow: true } = 持有者写共享集；
 // 其余 = 拦截报文（别人在交接中 / 锁不可判定）。
 async function handoverWriteVerdict(context, targetRel) {
@@ -1399,19 +1560,38 @@ async function handoverWriteVerdict(context, targetRel) {
   if (!shared) return null;
   const lockRead = await context.handoverLockRead();
   if (lockRead.state === 'absent') return null; // 交接未开始 / 已结束：共享写回到节点白名单
-  if (lockRead.state !== 'valid') {
+  if (lockRead.state === 'invalid' || lockRead.state === 'unreadable') {
     return {
       headline: 'BLOCKED: 交接锁不可判定（' + lockRead.state + '）——共享文件 "' + targetRel + '" 的归属无从确认'
         + (lockRead.problems.length > 0 ? '（' + lockRead.problems.map((item) => item.message).join('；') + '）' : ''),
-      detail: '恢复: 交接锁在 ' + context.root + '；重新执行 handover begin 接管（过期/死 pid 可恢复）后再写共享文件',
+      detail: '恢复: 交接锁在 ' + context.root + '；确认没有交接在跑后手工删除该文件，再重新 handover begin',
     };
   }
   const holder = normalizeSessionId(lockRead.lock && lockRead.lock.sessionId);
-  if (holder !== null && context.sessionId !== null && holder === context.sessionId) return { allow: true };
+  if (holder !== null && context.sessionId !== null && holder === context.sessionId) {
+    // 持有者（valid 或 expired 都算）：共享集放行，并把 TTL 续到 now + 30 分钟。续期失败不改变放行
+    // （归属已确认），但要在输出里留一条事实——TTL 是恢复窗口，静默失败会把它悄悄缩短。
+    const touched = await context.handoverLockTouch();
+    if (!touched.ok) {
+      console.error('HANDOVER: 交接锁续期失败（' + touched.problems.map((item) => item.message).join('；')
+        + '）——本次写入按持有者放行');
+    }
+    return { allow: true };
+  }
+  // 别人的锁：有效与过期都停（过期也只是「可接管」，不是没有锁——接管只能经 handover begin）。
+  if (lockRead.state === 'expired') {
+    return {
+      headline: 'BLOCKED: 交接锁在场且已过期（expired，持有者会话 ' + String(holder) + '，change ' + String(lockRead.lock.change)
+        + '，expiresAt ' + String(lockRead.lock.expiresAt) + '）——共享文件 "' + targetRel + '" 仍由交接方独占，不能当成没有锁',
+      detail: '恢复: 等交接方 handover end，或由本会话 handover begin 接管这把过期锁后再写共享文件；不要并发写共享项目级文件'
+        + (seedProblem === null ? '' : '；另：' + seedProblem),
+    };
+  }
   return {
     headline: 'BLOCKED: 交接进行中（持有者会话 ' + String(holder) + '，change ' + String(lockRead.lock.change)
-      + '）——共享文件 "' + targetRel + '" 暂由交接方独占',
-    detail: '恢复: 等交接方 handover end（或锁过期）后重试；不要并发写共享项目级文件'
+      + '，state ' + lockRead.state + '，expiresAt ' + String(lockRead.lock.expiresAt) + '）——共享文件 "'
+      + targetRel + '" 暂由交接方独占',
+    detail: '恢复: 等交接方 handover end，或它 30 分钟无活动过期后由本会话 handover begin 接管；不要并发写共享项目级文件'
       + (seedProblem === null ? '' : '；另：' + seedProblem),
   };
 }
@@ -1697,6 +1877,11 @@ async function main() {
     hookOk('(subagent identity)');
     return;
   }
+
+  // ── 入口 marker 的写出口（claim / 交接锁）→ 紧接着用刚写下的事实判这次调用 ──────────────────
+  // 顺序锚：身份（ADR-014，子代理不写）→ 载荷 → 会话 id / 会话根 → marker 扫描 → 写 → 既有判定链。
+  // 没有 marker 时这里零写入、零输出；有 marker 才落盘，落盘后下方根解析读到的是刚写的 claim / 锁。
+  await applyEntryMarkers(hookInput);
 
   // ── ② 根解析（本次调用的 change 根）→ 根内协议 → 根内相位状态 ───────────────────────────
   // 失败即停（有无写入语义由兜底判据决定拦还是降级）：协议 / 状态 / claim 任一不可得，就没有可判的

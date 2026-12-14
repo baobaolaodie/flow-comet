@@ -28,9 +28,13 @@ export const SEED_LIST_FILE = RUNTIME_DIR + '/change-seed-list.json';
 export const CLAIM_PHASES = ['tree', 'handover'];
 // marker 的用法片段单独成常量：两条「停下来」的报文都要引用它，写法散落会各自漂移。
 export const CLAIM_MARKER_USAGE = 'claim <change> --root <绝对根>';
+// 交接 marker 的用法片段同理：解析失败与「先声明 claim」两类报文都要引用它。动作只有 begin|end，
+// 根写**交接目标根**（阶段 2 = 主仓）——与 claim.root 是两种根，别混。
+export const HANDOVER_MARKER_USAGE = 'handover begin|end --root <交接目标根>';
 
 // 两个 TTL 刻意不同值（不是随手取数）：
-//   · 交接锁是互斥资源，崩溃的持有者应当被快速接管，按设计取 30 分钟；
+//   · 交接锁是互斥资源，崩溃的持有者应当被快速接管，按设计取 30 分钟——它是**活动窗口**：
+//     持有者每次命中锁由 touchHandoverLock 续期，所以长交接不会自己过期；
 //   · claim 不是锁，过期只让跨根判据失去依据（守卫据此停下）；若与锁同值，一场跑几小时的会话
 //     会在中途莫名失绑。故取会话量级（12 小时），被杀会话留下的文件最迟一天内被覆盖或清掉。
 export const CLAIM_TTL_MS = 12 * 60 * 60 * 1000;
@@ -249,6 +253,10 @@ export async function clearClaim(sessionRoot, sessionId) {
 }
 
 // ---------- 交接锁（字段集固定：sessionId / change / startedAt / pid / host / expiresAt） ----------
+// 归属的判据是 **sessionId**，不是 pid。写锁的是平台每次工具调用新起的临时 hook 进程：它写完即退出，
+// 用 pid 判活会把持有者的**下一次调用**判成死锁（实测：自己写共享集被拦、别的会话以「可恢复」形态
+// 接管），这场交接的归属当场失效。故 pid / host 降为诊断字段（可缺、不参与判活与接管），TTL 改成
+// **活动窗口**：持有者每次命中锁续期（见 touchHandoverLock），崩溃的会话 30 分钟无活动后才可被接管。
 export function createHandoverLock(input = {}) {
   const sessionId = requireSessionId(input.sessionId);
   const change = requireChangeId(input.change);
@@ -276,26 +284,20 @@ function lockShapeProblems(lock) {
   if (normalizeSessionId(lock.sessionId) === null) problems.push(problem('invalid-lock', '交接锁 sessionId 缺失或形态非法'));
   if (!isChangeId(lock.change)) problems.push(problem('invalid-lock', '交接锁 change 缺失或形态非法'));
   if (!isValidTimestamp(lock.startedAt)) problems.push(problem('invalid-lock', '交接锁 startedAt 不是合法时间戳'));
-  if (!Number.isInteger(lock.pid) || lock.pid <= 0) problems.push(problem('invalid-lock', '交接锁 pid 不是正整数'));
-  if (typeof lock.host !== 'string' || lock.host.trim() === '') problems.push(problem('invalid-lock', '交接锁 host 缺失'));
+  // pid / host 是诊断字段：可缺，写了就得是合法形态（形态非法仍算「归属不可判定」，不猜）。
+  if (lock.pid !== undefined && lock.pid !== null && (!Number.isInteger(lock.pid) || lock.pid <= 0)) {
+    problems.push(problem('invalid-lock', '交接锁 pid 不是正整数'));
+  }
+  if (lock.host !== undefined && lock.host !== null && (typeof lock.host !== 'string' || lock.host.trim() === '')) {
+    problems.push(problem('invalid-lock', '交接锁 host 形态非法'));
+  }
   if (!isValidTimestamp(lock.expiresAt)) problems.push(problem('invalid-lock', '交接锁 expiresAt 不是合法时间戳'));
   return problems;
 }
 
-// 进程存活判定：EPERM = 进程在但没信号权限（算活着）；ESRCH 等其余错误 = 不在。
-export function isProcessAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return Boolean(error && error.code === 'EPERM');
-  }
-}
-
-// 锁状态：state = invalid | expired | dead-pid | valid。
-// expired / dead-pid 是**可恢复**形态（交接主可被接管），但仍是「文件在场且不可用」——
-// 守卫据此停下并给指引，不能当成「没有锁」静默放行（否则另一个会话会在别人交接中途写共享文件）。
+// 锁状态：state = invalid | expired | valid。
+// expired 是**可恢复**形态（持有者无活动了，任何会话可经 handover begin 接管），但仍是「文件在场且
+// 不可用」——守卫据此停下并给指引，不能当成「没有锁」静默放行（否则并发交接会互相覆盖）。
 export function handoverLockState(lock, options = {}) {
   const shape = lockShapeProblems(lock);
   if (shape.length > 0) return { state: 'invalid', problems: shape };
@@ -306,19 +308,10 @@ export function handoverLockState(lock, options = {}) {
       problems: [problem('expired', '交接锁已过期（expiresAt=' + lock.expiresAt + '）——重新 handover begin 可接管')],
     };
   }
-  const host = options.host === undefined ? os.hostname() : options.host;
-  const isAlive = options.isAlive === undefined ? isProcessAlive : options.isAlive;
-  // pid 只在同一台机器上可判活：跨主机的 pid 没有意义，那种情况只能等 TTL。
-  if (lock.host === host && !isAlive(lock.pid)) {
-    return {
-      state: 'dead-pid',
-      problems: [problem('dead-pid', '交接锁的持有进程已不在（pid=' + lock.pid + '）——重新 handover begin 可接管')],
-    };
-  }
   return { state: 'valid', problems: [] };
 }
 
-// 读锁：state = absent | unreadable | invalid | expired | dead-pid | valid。
+// 读锁：state = absent | unreadable | invalid | expired | valid。
 export async function readHandoverLock(targetRoot, options = {}) {
   const file = handoverLockFilePath(targetRoot);
   let text;
@@ -362,10 +355,11 @@ async function createLockExclusive(file, lock) {
 
 // 取锁：{ ok, lock, file, state, recovered, problems }。
 //   · 无锁 → 排他创建；
-//   · 同会话 → 续期（重写，change 必须一致）；
-//   · 别的会话有效持有 → 冲突（fail-closed，报文含持有者与到期时刻）；
-//   · 过期 / 持有进程已不在 → 可恢复：清掉后重抢（抢输说明别的会话先接管，重读再判）；
+//   · 同会话有效持有 → 续期（重写，change 必须一致；同一会话重跑 begin 因此是幂等的）；
+//   · 别的会话有效持有 → 冲突（fail-closed，报文含持有者会话 id 与到期时刻）；
+//   · 过期（不论持有者是谁）→ 接管：清掉后重抢，recovered='expired'（抢输说明别的会话先接管，重读再判）；
 //   · 锁文件不可判定 → 冲突（停，给手工清理指引），不猜它是谁的。
+// 判活从不参与：持有者是会话，不是进程（见上方锁段的 pid 说明）。
 export async function acquireHandoverLock(input = {}) {
   const sessionId = requireSessionId(input.sessionId);
   const change = requireChangeId(input.change);
@@ -395,7 +389,7 @@ export async function acquireHandoverLock(input = {}) {
           file,
           state: current.state,
           recovered: null,
-          problems: [problem('held', '交接锁已被会话 ' + current.lock.sessionId + ' 持有（change ' + current.lock.change + '，expiresAt ' + current.lock.expiresAt + '）——等它 handover end 或过期后重试，不要并发交接')],
+          problems: [problem('held', '交接锁已被会话 ' + current.lock.sessionId + ' 持有（change ' + current.lock.change + '，expiresAt ' + current.lock.expiresAt + '）——等它 handover end，或它 30 分钟无活动过期后重试；不要并发交接')],
         };
       }
       if (current.state === 'valid' && sameSession) {
@@ -413,6 +407,7 @@ export async function acquireHandoverLock(input = {}) {
         await writeJsonAtomic(file, lock);
         return { ok: true, lock, file, state: 'valid', recovered: null, problems: [] };
       }
+      // 走到这里只剩 expired：过期是可恢复形态，清掉后重抢（recovered 记下接管前的形态）。
       const recovered = current.state;
       await fs.rm(file, { force: true });
       const lock = createHandoverLock({ ...input, sessionId, change, now: nowMs });
@@ -437,7 +432,8 @@ export async function acquireHandoverLock(input = {}) {
 }
 
 // 放锁：{ ok, released, lock, file, state, problems }。
-// 只有持有者能清有效锁；过期 / 死 pid 的残留锁谁都能清（它是垃圾，不是归属）；不可判定的锁拒绝清。
+// 有效锁只有持有者能清；过期锁（持有者无活动了）谁都能清——它是垃圾，不是归属；不可判定的锁拒绝清。
+// 「持有者」只按 sessionId 判：过期态下同会话也照清（自己的交接收尾不该被自己的 TTL 挡）。
 export async function releaseHandoverLock(targetRoot, options = {}) {
   const sessionId = requireSessionId(options.sessionId);
   const root = requireRoot(targetRoot, '交接锁 targetRoot');
@@ -462,6 +458,38 @@ export async function releaseHandoverLock(targetRoot, options = {}) {
   }
   await fs.rm(file, { force: true });
   return { ok: true, released: true, lock: current.lock, file, state: current.state, problems: [] };
+}
+
+// 滑动 TTL：持有者在交接相位里每次命中锁就续期（now + ttl）。这把 TTL 从「从 begin 起算的倒计时」变成
+// 「活动窗口」——长交接不会自己过期，崩溃的会话才在 30 分钟无活动后被接管。只给持有者续期：
+// 非持有者要拿锁只能走 handover begin（接管语义在 acquire 一处表达）。
+// 续期保留原有字段（change / startedAt / pid / host 是交接开始时的诊断事实），只推 expiresAt；
+// 原子写与 claim 同一条通道（writeJsonAtomic）。
+export async function touchHandoverLock(targetRoot, options = {}) {
+  const sessionId = requireSessionId(options.sessionId);
+  const root = requireRoot(targetRoot, '交接锁 targetRoot');
+  const file = handoverLockFilePath(root);
+  const nowMs = toEpochMs(options.now, '交接锁 now');
+  const current = await readHandoverLock(root, { now: nowMs });
+  if (current.state === 'invalid' || current.state === 'unreadable') {
+    return { ok: false, refreshed: false, lock: current.lock, file, state: current.state, problems: current.problems };
+  }
+  if (current.lock === null) return { ok: true, refreshed: false, lock: null, file, state: 'absent', problems: [] };
+  const holder = normalizeSessionId(current.lock.sessionId);
+  if (holder !== sessionId) {
+    return {
+      ok: false,
+      refreshed: false,
+      lock: current.lock,
+      file,
+      state: current.state,
+      problems: [problem('not-holder', '交接锁由会话 ' + String(holder) + ' 持有（本会话 ' + sessionId + '）——只有持有者能续期')],
+    };
+  }
+  const ttlMs = requireTtl(options.ttlMs === undefined ? HANDOVER_LOCK_TTL_MS : options.ttlMs, '交接锁 ttlMs');
+  const lock = { ...current.lock, expiresAt: formatLocalTimestamp(nowMs + ttlMs) };
+  await writeJsonAtomic(file, lock);
+  return { ok: true, refreshed: true, lock, file, state: 'valid', problems: [] };
 }
 
 // ---------- 交接生命周期（begin / end） ----------
@@ -778,11 +806,61 @@ export function parseClaimMarker(text) {
   return { found: false, change: null, root: null, problems: [] };
 }
 
-// 反向：把声明渲染成可照抄的一行（带空格的根自动加引号，抄进去还能被 parseClaimMarker 读回）。
+// 根参数的渲染（两个 marker 的 formatter 共用）：含空白或单引号的根加双引号——不引号化会让根在
+// 词法上裂成多个 token，抄回去的 marker 自己读不回来。含双引号的根直接拒（两种引号规则下无歧义解）。
+function renderMarkerRoot(root) {
+  if (root.includes('"')) throw new Error('根路径不能包含双引号：' + root);
+  return /[\s']/.test(root) ? '"' + root + '"' : root;
+}
+
+// 反向：把声明渲染成可照抄的一行（抄进去还能被 parseClaimMarker 读回）。
 export function formatClaimMarker(input = {}) {
   const change = requireChangeId(input.change);
-  const root = requireRoot(input.root, 'marker root');
-  if (root.includes('"')) throw new Error('根路径不能包含双引号：' + root);
-  const rendered = /[\s']/.test(root) ? '"' + root + '"' : root;
-  return 'claim ' + change + ' --root ' + rendered;
+  return 'claim ' + change + ' --root ' + renderMarkerRoot(requireRoot(input.root, 'marker root'));
+}
+
+// ---------- 交接 marker（handover begin|end --root <交接目标根>） ----------
+// 两个动作都靠同一行声明：动作 + 交接目标根。解析**复用** claim marker 的词法（tokenizeMarkerLine）
+// 与绝对根判据（isAbsoluteRoot）——第二份 token 化必然在引号 / 换行上与第一份分叉，两个 marker 的
+// 写法就会各自漂移。与 claim marker 一样只解析、不写任何文件（写者仍是守卫：只有它拿得到会话 id）。
+// 返回 { found, action: 'begin' | 'end' | null, root, problems }：found=false 表示没有声明（不是错误），
+// 相对根 → found=true + problems 非空（声明在，但根不可用，调用方按 fail-closed 处理）。
+export function parseHandoverMarker(text) {
+  const tokens = tokenizeMarkerLine(text);
+  for (let index = 0; index < tokens.length; index += 1) {
+    if (tokens[index] !== 'handover') continue;
+    const action = tokens[index + 1];
+    if (action !== 'begin' && action !== 'end') continue;
+    let root = null;
+    for (let cursor = index + 2; cursor < tokens.length; cursor += 1) {
+      if (tokens[cursor] === '--root') {
+        root = tokens[cursor + 1] === undefined ? null : tokens[cursor + 1];
+        break;
+      }
+      if (tokens[cursor].startsWith('--root=')) {
+        root = tokens[cursor].slice('--root='.length);
+        break;
+      }
+    }
+    if (root === null || root.trim() === '') continue;
+    if (!isAbsoluteRoot(root)) {
+      return {
+        found: true,
+        action,
+        root: null,
+        problems: [problem('marker-root', '交接 marker 的 --root 必须是绝对路径（收到 ' + root + '）——改用 ' + HANDOVER_MARKER_USAGE)],
+      };
+    }
+    return { found: true, action, root: path.resolve(root), problems: [] };
+  }
+  return { found: false, action: null, root: null, problems: [] };
+}
+
+// 反向：渲染成可照抄的一行（与 formatClaimMarker 共用引号规则，抄回去能被 parseHandoverMarker 读回）。
+export function formatHandoverMarker(input = {}) {
+  const action = input.action;
+  if (action !== 'begin' && action !== 'end') {
+    throw new Error('交接 marker 的动作必须是 begin 或 end（收到 ' + String(action) + '）');
+  }
+  return 'handover ' + action + ' --root ' + renderMarkerRoot(requireRoot(input.root, '交接 marker root'));
 }
