@@ -1555,4 +1555,37 @@ export const ENTRIES = [
       assertTrue(!fs.existsSync(path.join(dir, '.flow-comet', 'claims', 'sess-z.json')), '交接 marker 不得替会话创建 claim');
     },
   },
+  // ---------- marker 只认命令行文本：写文档的 heredoc 正文不是声明 ----------
+
+  {
+    name: '374 marker 只认命令行文本：heredoc 文档正文里的 marker 不算声明 · 命令行注释里的 marker 仍算',
+    run: (dir) => {
+      const tree = makeWorld(dir);
+      const claimsDir = path.join(dir, '.flow-comet', 'claims');
+      const lockFile = path.join(dir, '.flow-comet', 'handover.lock');
+      const bash = (command, sessionId) => runHook(['before_tool'], dir, { session_id: sessionId, tool_name: 'Bash', tool_input: { command } });
+
+      // ① 反例：heredoc 正文里出现未加引号的 marker 行（写交接文档的常见形态）。
+      //    正文是**被写入的文本**，不是这次调用的声明——按它写 claim / 建锁等于让一份说明书改会话归属。
+      const heredoc = [
+        "cat > docs/handoff.md <<'EOF'",
+        '# claim doc-ch --root "' + tree + '"',
+        'handover begin --root "' + dir + '"',
+        'EOF',
+      ].join('\n');
+      const innocent = bash(heredoc, 'sess-doc');
+      assertTrue(!fs.existsSync(path.join(claimsDir, 'sess-doc.json')), 'heredoc 正文里的 marker 不得写 claim');
+      assertTrue(!fs.existsSync(lockFile), 'heredoc 正文里的 marker 不得建交接锁');
+      assertNotOut(innocent, 'CLAIM:');
+      assertNotOut(innocent, '已开始交接');
+
+      // ② 正例：命令行注释里的 marker 仍算声明（入口回复里照抄进来的形态）。
+      const commented = bash('echo ok # claim tree-ch --root "' + tree + '"', 'sess-note');
+      assertExit(commented, 0);
+      assertOut(commented, 'CLAIM:');
+      const noteClaim = JSON.parse(fs.readFileSync(path.join(claimsDir, 'sess-note.json'), 'utf8'));
+      assertTrue(noteClaim.change === 'tree-ch', '注释行里的 marker 应声明正确的 change');
+      assertTrue(sameRootPath(noteClaim.root, tree), '注释行里的 marker 应声明正确的根');
+    },
+  },
 ];
