@@ -1,0 +1,575 @@
+// items/o.mjs — O 组条目（变更级工作树 / 会话 claim / 交接锁 / 收尾交接 / 提示面 / 桥接工具根）
+//
+// 数据层约定：本文件只承载条目数据（`export const ENTRIES = [...]`，计数派生按此聚合，见
+// lib/count-derivation.mjs）；夹具一律从 lib/system-fixtures.mjs 取，组文件之间零 import。
+//
+// 组界：O 组接在 N 组之后（序列继续分区）。这一组是**系统级**条目：每条都跑真实命令序列
+// （change-tree / change-handback / workflow-state / workflow-guard / comet-hook-guard），
+// 夹具只铺前提（git 仓库与工作树、树内 state 与协议副本、claim / 交接锁文件、备份目录）。
+//
+// 未覆盖（如实标注，不冒充通过）：claim 文件与交接锁的**写入口**（入口 marker 落盘、handover
+// begin/end 的相位切换与 TTL / 死 pid 接管）不在本组条目的覆盖面内——本组只验证消费侧
+// （夹具造 claim / 锁 → 真跑守卫、状态命令、备份清理）。写出面的覆盖由承接任务补。
+
+import fs from 'fs';
+import path from 'path';
+import { pathToFileURL } from 'url';
+import { assertExit, assertNotOut, assertOut, assertTrue, writeFile, writeState } from '../lib/test-helpers.mjs';
+import {
+  CHANGE_ID,
+  CHANGE_TREE_SCRIPT,
+  HANDBACK_SCRIPT,
+  REPO_ROOT,
+  STATE_SCRIPT,
+  applyDistributionSurface,
+  claimPathFor,
+  claimRecord,
+  commitAll,
+  createChangeTree,
+  fakeInstallerEnv,
+  gitRun,
+  handoverLockPath,
+  handoverLockRecord,
+  initRepo,
+  readStateFile,
+  runCli,
+  runHookGuard,
+  treePathFor,
+  treeScriptPath,
+  writeBackupDirs,
+  writeChangeArtifactDir,
+  writeClaimRecord,
+  writeGuardProtocol,
+  writeHandoverLock,
+  writeHandbackScenario,
+  writePlatformProtocol,
+  writeTreeProject,
+  writeTreeState,
+} from '../lib/system-fixtures.mjs';
+
+// 树内命令的环境：运行根由进程 cwd 决定（不继承运行根变量），协议由树内副本决定（不继承外部值）。
+const TREE_ENV = { FLOW_COMET_RUN_ROOT: '', FLOW_COMET_PROTOCOL: '' };
+
+// 状态输出的 JSON 块解析（命令行尾巴的提示行不进 JSON：提示行刻意不含花括号）。
+function parseStateOutput(res) {
+  const start = res.output.indexOf('{');
+  const end = res.output.lastIndexOf('}');
+  if (start < 0 || end <= start) throw new Error('状态命令输出缺少 JSON 块：\n' + res.output);
+  return JSON.parse(res.output.slice(start, end + 1));
+}
+
+function readText(file) {
+  return fs.readFileSync(file, 'utf8');
+}
+
+function runStateIn(root, args, env = {}) {
+  return runCli(treeScriptPath(root, 'workflow-state.mjs'), args, root, { ...TREE_ENV, ...env });
+}
+
+const RAW_ENTRIES = [
+  // ---------- O. 变更级工作树 / 收尾交接 / 提示面 ----------
+
+  {
+    name: 'O1 树生命周期：建树 → 树内 init/status/next → 删树三态（未跑完 / 未确认 / 确认）',
+    run: (dir) => {
+      const project = path.join(dir, 'project');
+      writeTreeProject(project);
+      const created = createChangeTree(project);
+      assertExit(created.res, 0);
+      assertOut(created.res, 'CREATE: ' + CHANGE_ID + '（created）');
+      assertOut(created.res, 'BRANCH: change/' + CHANGE_ID);
+      assertOut(created.res, 'INSTALL: ok');
+      assertOut(created.res, 'SEED: 1 带进并带回');
+      assertOut(created.res, 'INIT: cwd=' + created.treePath);
+      assertTrue(created.res.output.includes('--branch-prefix change/'), '建树输出的 init 命令缺同源分支前缀：\n' + created.res.output);
+      assertTrue(created.res.output.includes('CLAIM: claim ' + CHANGE_ID + ' --root'), '建树输出缺可照抄的 claim 声明：\n' + created.res.output);
+      assertTrue(fs.existsSync(created.treePath), '树目录未创建');
+      assertTrue(!fs.existsSync(path.join(project, '.flow-comet', 'flow-comet-state.json')), '建树不应改主仓 state');
+
+      // 树内命令：树内副本 + 树内协议 + cwd=树（与建树打印的命令形态同源）。
+      const init = runStateIn(created.treePath, ['init', CHANGE_ID, '--branch-prefix', 'change/']);
+      assertExit(init, 0);
+      assertOut(init, 'Initialized: ' + CHANGE_ID);
+      assertOut(init, 'BRANCH: change/' + CHANGE_ID);
+      assertOut(init, 'NODE: open');
+      assertOut(init, '只有种子快照');
+      const treeState = readStateFile(created.treePath);
+      if (treeState.activeChange !== CHANGE_ID) throw new Error('树内 state 的 activeChange 应为 ' + CHANGE_ID + '：' + JSON.stringify(treeState));
+      assertTrue(!fs.existsSync(path.join(project, '.flow-comet', 'flow-comet-state.json')), '树内 init 不应写主仓 state');
+
+      const status = runStateIn(created.treePath, ['status']);
+      assertExit(status, 0);
+      const parsed = parseStateOutput(status);
+      if (parsed.change !== CHANGE_ID) throw new Error('树内 status 的 change 不符：' + JSON.stringify(parsed));
+      assertOut(status, 'TARGET: ' + CHANGE_ID);
+      assertOut(status, 'TREE: ' + created.treePath + '（claude-code 树 · 主仓根 ' + project + '）');
+      assertOut(status, 'SURFACE: claude-code 齐');
+      assertOut(status, 'HANDOVER: 无交接锁');
+      assertOut(status, '同根');
+
+      // next：节点未 exit 时按既有语义停下，但根提示先于门禁打印。
+      const next = runStateIn(created.treePath, ['next']);
+      assertExit(next, 1);
+      assertOut(next, 'TARGET: ' + CHANGE_ID);
+      assertOut(next, 'BLOCKED: 疑似未 exit 节点 open');
+
+      // 删树三态：change 未跑完 → 未确认 → 确认后删（分支保留）。
+      const running = runCli(CHANGE_TREE_SCRIPT, ['remove', CHANGE_ID, '--root', project], project);
+      assertExit(running, 2);
+      assertOut(running, 'STOP: tree-change-running');
+      assertTrue(fs.existsSync(created.treePath), '未跑完的 change 被删树');
+      const completed = readStateFile(created.treePath);
+      completed.status = 'completed';
+      completed.currentNode = 'archive';
+      writeTreeState(created.treePath, completed);
+      const unconfirmed = runCli(CHANGE_TREE_SCRIPT, ['remove', CHANGE_ID, '--root', project], project);
+      assertExit(unconfirmed, 2);
+      assertOut(unconfirmed, 'STOP: confirmation-required');
+      assertTrue(fs.existsSync(created.treePath), '未确认时删了树');
+      const removed = runCli(CHANGE_TREE_SCRIPT, ['remove', CHANGE_ID, '--root', project, '--yes'], project);
+      assertExit(removed, 0);
+      assertOut(removed, 'REMOVED: ' + CHANGE_ID);
+      assertOut(removed, 'BRANCH: change/' + CHANGE_ID + '（保留：true）');
+      assertTrue(!fs.existsSync(created.treePath), '确认后树目录仍在');
+      assertTrue(gitRun(project, ['branch', '--list', 'change/' + CHANGE_ID]).includes('change/' + CHANGE_ID), '删树后分支未保留');
+    },
+  },
+
+  {
+    name: 'O2 会话 claim：树内放行 / 主仓根外拦截 / 别的会话越界 / 过期与形态恢复',
+    run: (dir) => {
+      const project = path.join(dir, 'claim');
+      initRepo(project, 'dev');
+      writeFile(project, 'README.md', '# fixture\n');
+      commitAll(project);
+      writeGuardProtocol(project);
+      // 主仓里跑着另一个 change（另一个会话 A）；B 的目标 change 只活在树里。
+      writeState(project, {
+        activeChange: 'other', currentNode: 'subagent-execute', status: 'running',
+        completedNodes: [], enteredNodes: ['subagent-execute'], executionMode: 'subagent',
+      });
+      const tree = treePathFor(project, CHANGE_ID);
+      writeTreeState(tree, {
+        activeChange: CHANGE_ID, currentNode: 'execute', executionMode: 'direct', status: 'running',
+        completedNodes: [], enteredNodes: ['execute'],
+      });
+      writePlatformProtocol(tree);
+      const declare = (sessionId, record) => writeClaimRecord(project, sessionId, record);
+      const treeWrite = path.join(tree, 'src', 'x.mjs');
+      declare('session-b', claimRecord({ root: tree, phase: 'tree' }));
+
+      const insideTree = runHookGuard(project, { tool_name: 'Write', tool_input: { file_path: treeWrite }, session_id: 'session-b' });
+      assertExit(insideTree, 0);
+      assertOut(insideTree, 'workflow-hook-guard-ok');
+      assertOut(insideTree, 'NODE: execute');
+
+      const outsideClaimRoot = runHookGuard(project, { tool_name: 'Write', tool_input: { file_path: path.join(project, 'src', 'x.mjs') }, session_id: 'session-b' });
+      assertExit(outsideClaimRoot, 2);
+      assertOut(outsideClaimRoot, '写入目标不在允许写根内');
+      assertOut(outsideClaimRoot, '允许写根 ' + tree);
+      assertOut(outsideClaimRoot, '重新声明 claim');
+
+      const foreignTree = runHookGuard(project, { tool_name: 'Write', tool_input: { file_path: path.join(tree, 'src', 'y.mjs') }, session_id: 'session-a' });
+      assertExit(foreignTree, 2);
+      assertOut(foreignTree, '允许写根 ' + project);
+      assertOut(foreignTree, '跨根写先在入口声明目标 change 的 claim');
+
+      declare('session-b', claimRecord({ root: tree, phase: 'tree', expiresAt: new Date(Date.now() - 60000).toISOString() }));
+      const expired = runHookGuard(project, { tool_name: 'Write', tool_input: { file_path: treeWrite }, session_id: 'session-b' });
+      assertExit(expired, 2);
+      assertOut(expired, 'claim 不可用');
+      assertOut(expired, 'claim 已过期');
+      assertOut(expired, '重新声明目标 change（claim <change> --root <绝对根>）');
+
+      declare('session-b', claimRecord({ root: tree, phase: 'weird' }));
+      const malformed = runHookGuard(project, { tool_name: 'Write', tool_input: { file_path: treeWrite }, session_id: 'session-b' });
+      assertExit(malformed, 2);
+      assertOut(malformed, 'claim.phase 必须是 tree 或 handover');
+
+      // 恢复：重新声明后同一个写入回到放行（过期 / 形态问题不会污染后续调用）。
+      declare('session-b', claimRecord({ root: tree, phase: 'tree' }));
+      const recovered = runHookGuard(project, { tool_name: 'Write', tool_input: { file_path: treeWrite }, session_id: 'session-b' });
+      assertExit(recovered, 0);
+      assertOut(recovered, 'workflow-hook-guard-ok');
+      assertTrue(fs.existsSync(claimPathFor(project, 'session-b')), 'claim 声明文件不在会话根');
+    },
+  },
+
+  {
+    name: 'O3 交接锁：共享集放行与拦截 / 锁过期的停因与恢复 / 锁在场拒删备份',
+    run: (dir) => {
+      const project = path.join(dir, 'lock');
+      initRepo(project, 'dev');
+      writeFile(project, 'README.md', '# fixture\n');
+      commitAll(project);
+      writeGuardProtocol(project);
+      writeChangeArtifactDir(project);
+      writeState(project, {
+        activeChange: CHANGE_ID, currentNode: 'subagent-execute', status: 'running',
+        completedNodes: ['open', 'design', 'plan', 'execute'], enteredNodes: ['open', 'design', 'plan', 'execute', 'subagent-execute'],
+        executionMode: 'subagent',
+      });
+      // 树的 change 已跑完（阶段 2 的交接目标根是主仓；树只是记录面）。
+      const tree = treePathFor(project, CHANGE_ID);
+      writeTreeState(tree, { activeChange: CHANGE_ID, status: 'completed', completedNodes: ['open', 'design', 'plan', 'execute', 'review', 'verify', 'archive'] });
+      writeClaimRecord(project, 'session-b', claimRecord({ root: project, phase: 'handover' }));
+      const shared = path.join(project, 'CHANGELOG.md');
+      const writeShared = (sessionId) => runHookGuard(project, { tool_name: 'Write', tool_input: { file_path: shared }, session_id: sessionId });
+      const statusEnv = { FLOW_COMET_RUN_ROOT: project, FLOW_COMET_PROTOCOL: path.join(project, 'reference', 'workflow-protocol.json') };
+      const status = () => runCli(STATE_SCRIPT, ['status'], project, statusEnv);
+
+      writeHandoverLock(project, handoverLockRecord({ sessionId: 'session-b' }));
+      const holder = writeShared('session-b');
+      assertExit(holder, 0);
+      assertOut(holder, 'workflow-hook-guard-ok');
+      const other = writeShared('session-a');
+      assertExit(other, 2);
+      assertOut(other, '交接进行中（持有者会话 session-b，change ' + CHANGE_ID);
+      assertOut(other, '共享文件 "CHANGELOG.md" 暂由交接方独占');
+      assertOut(other, 'handover end');
+      const ownArtifact = runHookGuard(project, { tool_name: 'Write', tool_input: { file_path: path.join(project, '.specs', 'other', 'TASK.md') }, session_id: 'session-a' });
+      assertExit(ownArtifact, 0);
+      assertOut(ownArtifact, 'workflow-hook-guard-ok');
+      const ownSource = runHookGuard(project, { tool_name: 'Write', tool_input: { file_path: path.join(project, 'src', 'x.mjs') }, session_id: 'session-a' });
+      assertExit(ownSource, 2);
+      assertOut(ownSource, 'phase "subagent-execute" 不允许写入 "src/x.mjs"');
+      assertOut(ownSource, '允许范围: .specs/');
+
+      const held = status();
+      assertExit(held, 0);
+      assertOut(held, 'HANDOVER: 交接锁在场——' + CHANGE_ID + ' 由会话 session-b 持有');
+
+      writeHandoverLock(project, handoverLockRecord({ sessionId: 'session-b', expiresAt: new Date(Date.now() - 60000).toISOString() }));
+      const expired = writeShared('session-a');
+      assertExit(expired, 2);
+      assertOut(expired, 'expired');
+      assertOut(expired, '共享文件 "CHANGELOG.md"');
+      assertOut(expired, 'handover begin');
+      const expiredStatus = status();
+      assertExit(expiredStatus, 0);
+      assertOut(expiredStatus, 'HANDOVER: 交接锁 expired');
+
+      // 锁的归属只看会话 id（pid / host 只作诊断），故这里不按进程存活构造第二种锁形态：
+      // 「同会话可在任何可判态继续、他人有效持有要停」由上面的持有者 / 他人两例覆盖。
+
+      // 交接期间的备份要留着供重跑复用：锁在场时连 --yes 也不删。
+      writeHandoverLock(project, handoverLockRecord({ sessionId: 'session-b' }));
+      writeBackupDirs(project, { count: 3 });
+      const prune = runCli(STATE_SCRIPT, ['backup-prune', '--yes'], project, { ...statusEnv, FLOW_COMET_BACKUP_MAX_COUNT: '2' });
+      assertExit(prune, 2);
+      assertOut(prune, 'BLOCKED: 交接锁在场');
+      assertOut(prune, '未删任何目录');
+      assertTrue(fs.existsSync(handoverLockPath(project)), '交接锁文件不在交接目标根');
+      const backupRoot = path.join(project, '.specs', 'backups');
+      if (fs.readdirSync(backupRoot).length !== 3) throw new Error('交接锁在场时备份被删：' + fs.readdirSync(backupRoot).join(', '));
+    },
+  },
+
+  {
+    name: 'O4 收尾交接：归档复制排除种子 / 续编改号 / 备份与清单 / 删树确认与分支保留',
+    run: (dir) => {
+      const fixture = writeHandbackScenario(path.join(dir, 'handback'));
+      const run = runCli(HANDBACK_SCRIPT, ['run', fixture.change, '--root', fixture.main], fixture.main);
+      assertExit(run, 0);
+      assertOut(run, 'HANDBACK: ' + fixture.change + '（completed）');
+      assertOut(run, 'BACKUP: ' + path.join(fixture.main, '.specs', 'backups'));
+      assertOut(run, 'BACKUP SHA256:');
+      assertOut(run, 'ARCHIVE FILES: 2 个');
+      assertOut(run, '已排除 .seed 1 处');
+      assertOut(run, 'MERGE: 新建 0 / 修改 3');
+      assertOut(run, 'RENUMBER: L-004->L-005（主仓最大号 4）');
+      assertOut(run, 'CONFLICTS: 无');
+      assertOut(run, 'CHECKLIST:');
+      assertOut(run, 'MAPPING: L-004 -> L-005');
+      assertOut(run, 'ARCHIVE KI: 未改');
+      assertOut(run, 'DELIVERY: change/' + fixture.change + ' -> PR -> dev');
+      assertOut(run, 'BACKUP KEEP: 不自动删除');
+
+      const copiedArchive = path.join(fixture.main, '.specs', 'archive', fixture.archiveName);
+      assertTrue(fs.existsSync(path.join(copiedArchive, 'SUMMARY.md')), '归档目录未复制回主仓');
+      assertTrue(!fs.existsSync(path.join(copiedArchive, '.seed')), '主仓归档不应带种子快照');
+      assertTrue(fs.existsSync(path.join(fixture.tree, '.specs', 'archive', fixture.archiveName, '.seed')), '树里归档应保留种子快照（供重跑合并）');
+      const lessons = readText(path.join(fixture.main, '.specs', 'LESSONS.md'));
+      assertTrue(lessons.includes('### L-005 · [proc] 树条目'), '树里的新条目未续编成主仓最大号 + 1：\n' + lessons);
+      assertTrue(readText(path.join(fixture.tree, '.specs', 'archive', fixture.archiveName, 'KNOWN-ISSUES.md')).includes('L-004'), '归档遗留清单被改号（不应发生）');
+      const backupDirs = fs.readdirSync(path.join(fixture.main, '.specs', 'backups'));
+      if (backupDirs.length !== 1) throw new Error('收尾备份应恰好一份，实际：' + backupDirs.join(', '));
+      const backupDir = path.join(fixture.main, '.specs', 'backups', backupDirs[0]);
+      for (const name of ['CHECKSUMS.txt', 'mapping.json', 'branch.txt', 'meta.json']) {
+        assertTrue(fs.existsSync(path.join(backupDir, name)), '收尾备份缺文件：' + name);
+      }
+      const mergedContext = readText(path.join(fixture.main, '.specs', 'CONTEXT.md'));
+      assertTrue(mergedContext.includes('| treeterm | 树术语 |'), '树的新增术语未并入主仓 CONTEXT');
+      assertTrue(mergedContext.includes('**树决策**: 树内容'), '树的新增决策条目未并入主仓 CONTEXT');
+      const mergedChangelog = readText(path.join(fixture.main, '.specs', 'CHANGELOG.md'));
+      assertTrue(mergedChangelog.includes('| 树行 |'), '树的变更行未并入主仓 CHANGELOG');
+
+      const unconfirmed = runCli(HANDBACK_SCRIPT, ['remove-tree', fixture.change, '--root', fixture.main], fixture.main);
+      assertExit(unconfirmed, 2);
+      assertOut(unconfirmed, 'STOP: confirmation-required');
+      assertTrue(fs.existsSync(fixture.tree), '未确认时删了树');
+      const removed = runCli(HANDBACK_SCRIPT, ['remove-tree', fixture.change, '--root', fixture.main, '--yes'], fixture.main);
+      assertExit(removed, 0);
+      assertOut(removed, 'REMOVED: ' + fixture.change);
+      assertOut(removed, '（保留：true）');
+      assertTrue(!fs.existsSync(fixture.tree), '确认后树目录仍在');
+    },
+  },
+
+  {
+    name: 'O5 收尾交接停止面：同行冲突停手不写坏 / 主仓已有归档 / 未交接不许删树 / 未跑完停',
+    run: (dir) => {
+      const conflict = writeHandbackScenario(path.join(dir, 'conflict'), { conflict: true });
+      const contextFile = path.join(conflict.main, '.specs', 'CONTEXT.md');
+      const before = readText(contextFile);
+      const stopped = runCli(HANDBACK_SCRIPT, ['run', conflict.change, '--root', conflict.main], conflict.main);
+      assertExit(stopped, 2);
+      assertOut(stopped, 'STOP: merge-conflict');
+      assertOut(stopped, 'CONFLICT: .specs/CONTEXT.md（same-unit）keys=row:alpha');
+      assertOut(stopped, 'LAST-COMPLETED: archive-copy');
+      assertOut(stopped, 'NEXT: ');
+      assertTrue(readText(contextFile) === before, '冲突停手时主仓 CONTEXT 被改写');
+      if (fs.readdirSync(path.join(conflict.main, '.specs', 'backups')).length !== 1) {
+        throw new Error('冲突停手前应先写一份可回滚备份');
+      }
+
+      const existing = writeHandbackScenario(path.join(dir, 'existing'), { archiveExists: true });
+      const archiveStopped = runCli(HANDBACK_SCRIPT, ['run', existing.change, '--root', existing.main], existing.main);
+      assertExit(archiveStopped, 2);
+      assertOut(archiveStopped, 'STOP: archive-exists');
+      assertTrue(!fs.existsSync(path.join(existing.main, '.specs', 'backups')), '主仓已有同名归档时不应开始备份');
+
+      const fresh = writeHandbackScenario(path.join(dir, 'fresh'));
+      const premature = runCli(HANDBACK_SCRIPT, ['remove-tree', fresh.change, '--root', fresh.main, '--yes'], fresh.main);
+      assertExit(premature, 2);
+      assertOut(premature, 'STOP: journal-incomplete');
+      assertTrue(fs.existsSync(fresh.tree), '未交接就删了树');
+
+      const running = writeHandbackScenario(path.join(dir, 'running'), { running: true });
+      const runningStopped = runCli(HANDBACK_SCRIPT, ['run', running.change, '--root', running.main], running.main);
+      assertExit(runningStopped, 2);
+      assertOut(runningStopped, 'STOP: change-not-finished');
+    },
+  },
+
+  {
+    name: 'O6 备份阈值与清理：默认不删 / 超阈值列候选 / --yes 只删候选 / 非法阈值回落并告警',
+    run: (dir) => {
+      const project = path.join(dir, 'prune');
+      initRepo(project, 'dev');
+      writeFile(project, 'README.md', '# fixture\n');
+      commitAll(project);
+      writeChangeArtifactDir(project);
+      writeState(project, {
+        activeChange: CHANGE_ID, currentNode: 'subagent-execute', status: 'running',
+        completedNodes: ['open', 'design', 'plan', 'execute'], enteredNodes: ['open', 'design', 'plan', 'execute', 'subagent-execute'],
+        executionMode: 'subagent',
+      });
+      writeGuardProtocol(project);
+      const names = writeBackupDirs(project, { count: 3 });
+      const env = { FLOW_COMET_RUN_ROOT: project, FLOW_COMET_PROTOCOL: path.join(project, 'reference', 'workflow-protocol.json') };
+      const backupRoot = path.join(project, '.specs', 'backups');
+
+      const statusDefault = runCli(STATE_SCRIPT, ['status'], project, env);
+      assertExit(statusDefault, 0);
+      assertOut(statusDefault, 'BACKUPS: 3 份 /');
+      assertOut(statusDefault, '阈值 5 份 / 200MB');
+      assertNotOut(statusDefault, '超过阈值');
+
+      const underThreshold = runCli(STATE_SCRIPT, ['backup-prune'], project, env);
+      assertExit(underThreshold, 0);
+      assertOut(underThreshold, 'CANDIDATES: 无（未超阈值）');
+      assertOut(underThreshold, 'PRUNE: 未删除任何目录');
+
+      const over = runCli(STATE_SCRIPT, ['backup-prune'], project, { ...env, FLOW_COMET_BACKUP_MAX_COUNT: '2' });
+      assertExit(over, 2);
+      assertOut(over, 'CANDIDATE: ' + names[0]);
+      assertOut(over, 'STOP: backup-prune-confirmation-required');
+      assertOut(over, 'RECOVERY: ');
+      assertOut(over, 'NEXT: ');
+      if (fs.readdirSync(backupRoot).length !== 3) throw new Error('未确认时删了备份');
+
+      const confirmed = runCli(STATE_SCRIPT, ['backup-prune', '--yes'], project, { ...env, FLOW_COMET_BACKUP_MAX_COUNT: '2' });
+      assertExit(confirmed, 0);
+      assertOut(confirmed, 'PRUNED: ' + names[0]);
+      assertOut(confirmed, 'PRUNED: 1 份 /');
+      assertOut(confirmed, 'BACKUPS: 剩余 2 份');
+      const remaining = fs.readdirSync(backupRoot).sort();
+      if (remaining.join(',') !== [names[1], names[2]].sort().join(',')) {
+        throw new Error('--yes 应只删列出的候选，实际剩余：' + remaining.join(', '));
+      }
+
+      const invalidEnv = runCli(STATE_SCRIPT, ['status'], project, { ...env, FLOW_COMET_BACKUP_MAX_COUNT: 'x' });
+      assertExit(invalidEnv, 0);
+      assertOut(invalidEnv, 'FLOW_COMET_BACKUP_MAX_COUNT 取值 "x" 不是非负整数——按默认 5 处理');
+      assertOut(invalidEnv, '阈值 5 份 / 200MB');
+    },
+  },
+
+  {
+    name: 'O7 归档分支门：feat/ 分支按项目默认分支报实际分支（未合并 WARN / 已合并静默）',
+    run: (dir) => {
+      const project = path.join(dir, 'branch');
+      initRepo(project, 'dev');
+      writeFile(project, 'README.md', '# fixture\n');
+      writeFile(project, '.gitignore', '.specs/\n.flow-comet/\n');
+      commitAll(project);
+      gitRun(project, ['checkout', '-q', '-b', 'feat/' + CHANGE_ID]);
+      writeFile(project, 'FEAT.txt', '分支上的改动\n');
+      commitAll(project, 'feat work');
+      writeChangeArtifactDir(project);
+      writeFile(project, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', '# KNOWN-ISSUES\n\n- 无\n');
+      writeGuardProtocol(project);
+      writeState(project, {
+        activeChange: CHANGE_ID, currentNode: 'archive', status: 'running', branchMode: true, branchPrefix: 'feat/',
+        completedNodes: ['open', 'design', 'plan', 'execute', 'subagent-execute', 'review', 'verify'],
+        enteredNodes: ['open', 'design', 'plan', 'execute', 'subagent-execute', 'review', 'verify', 'archive'],
+        evidence: { archive: { summary: '归档摘要' } },
+      });
+      const guard = path.join(REPO_ROOT, '.flow-comet', 'skills', 'flow-comet', 'scripts', 'workflow-guard.mjs');
+      const env = { FLOW_COMET_RUN_ROOT: project, FLOW_COMET_PROTOCOL: path.join(project, 'reference', 'workflow-protocol.json') };
+
+      const unmerged = runCli(guard, ['exit', 'archive'], project, env);
+      assertExit(unmerged, 1);
+      assertOut(unmerged, 'WARN: 分支 feat/' + CHANGE_ID + ' 未合并到 dev');
+      assertNotOut(unmerged, 'WARN: 分支 change/' + CHANGE_ID);
+      assertOut(unmerged, 'lessonsNomination');
+
+      gitRun(project, ['checkout', '-q', 'dev']);
+      gitRun(project, ['merge', '-q', '--no-ff', '-m', 'merge feat', 'feat/' + CHANGE_ID]);
+      gitRun(project, ['checkout', '-q', 'feat/' + CHANGE_ID]);
+      const merged = runCli(guard, ['exit', 'archive'], project, env);
+      assertExit(merged, 1);
+      assertNotOut(merged, 'WARN: 分支 feat/' + CHANGE_ID + ' 未合并到 dev');
+      assertOut(merged, 'lessonsNomination');
+    },
+  },
+
+  {
+    name: 'O8 提示面标签契约：目标/根/cwd、安装面、树、交接锁、备份、收尾清单、编号映射与清理命令',
+    run: (dir) => {
+      const project = path.join(dir, 'prompt');
+      writeTreeProject(project);
+      const tree = treePathFor(project);
+      gitRun(project, ['worktree', 'add', '-q', '-b', 'change/' + CHANGE_ID, tree]);
+      const install = runCli(path.join(project, 'scripts', 'prepare-env.mjs'), ['--target', tree, '--platform', 'claude-code'], project, fakeInstallerEnv());
+      assertExit(install, 0);
+      writeChangeArtifactDir(tree);
+      writeFile(tree, '.specs/' + CHANGE_ID + '/.handback/journal.json', JSON.stringify({
+        change: CHANGE_ID,
+        steps: [
+          { id: 'preflight', status: 'completed', at: '2026-12-14T12:00:00+08:00', detail: {} },
+          { id: 'renumber', status: 'completed', at: '2026-12-14T12:01:00+08:00', detail: { mapping: [{ old: 'L-004', new: 'L-005' }] } },
+        ],
+        lastCompleted: 'renumber',
+      }, null, 2) + '\n');
+      writeBackupDirs(tree, { count: 3 });
+      writeTreeState(tree, {
+        activeChange: CHANGE_ID, currentNode: 'archive', status: 'running',
+        completedNodes: ['open', 'design', 'plan', 'execute', 'subagent-execute', 'review', 'verify'],
+        enteredNodes: ['open', 'design', 'plan', 'execute', 'subagent-execute', 'review', 'verify', 'archive'],
+      });
+
+      const status = runStateIn(tree, ['status'], { FLOW_COMET_BACKUP_MAX_COUNT: '2' });
+      assertExit(status, 0);
+      const parsed = parseStateOutput(status);
+      if (parsed.change !== CHANGE_ID) throw new Error('树内 status 的 change 不符：' + JSON.stringify(parsed));
+      assertOut(status, 'TARGET: ' + CHANGE_ID + ' · ROOT: ' + tree);
+      assertOut(status, 'SURFACE: claude-code 齐');
+      assertOut(status, 'TREE: ' + tree + '（claude-code 树 · 主仓根 ' + project + '）');
+      assertOut(status, 'HANDOVER: 无交接锁 · 共享集 13 项');
+      assertOut(status, 'BACKUPS: 3 份 /');
+      assertOut(status, 'BACKUPS: 超过阈值——最旧候选 1 份：');
+      assertNotOut(status, '提示不可用');
+
+      // 节点入口：根提示 + 归档路线的收尾清单与交接日志（提示先于门禁打印，不改门禁结论）。
+      const guard = path.join(path.dirname(treeScriptPath(tree, 'workflow-state.mjs')), 'workflow-guard.mjs');
+      const entry = runCli(guard, ['entry', 'archive'], tree, TREE_ENV);
+      assertOut(entry, 'TARGET: ' + CHANGE_ID);
+      assertOut(entry, 'CLOSE-OUT: 收尾清单（在主仓根执行）');
+      assertOut(entry, 'remove-tree ' + CHANGE_ID + ' --root "' + project + '" --yes');
+      assertOut(entry, 'JOURNAL: 交接进行中——已完成 preflight → renumber');
+      assertOut(entry, 'LESSONS: 编号映射 L-004→L-005');
+
+      // 清理命令：候选与停因同屏（未确认不入删除路径）。
+      const prune = runStateIn(tree, ['backup-prune'], { FLOW_COMET_BACKUP_MAX_COUNT: '2' });
+      assertExit(prune, 2);
+      assertOut(prune, 'CANDIDATE: ');
+      assertOut(prune, 'STOP: backup-prune-confirmation-required');
+    },
+  },
+
+  {
+    name: 'O9 dsh 桥接：工具 workdir/文件目标定位树根并按树内 state 判（绝对路径 / POSIX 盘符形态）',
+    surface: '桥接 loader 位于仓库根 scripts/ 面，安装副本内不随技能树分发',
+    run: async (dir) => {
+      const longTmp = fs.realpathSync.native(dir);
+      const project = path.join(longTmp, 'bridge');
+      initRepo(project, 'dev');
+      writeFile(project, 'README.md', '# fixture\n');
+      writeFile(project, '.gitignore', '.specs/\n.flow-comet/\n.dsh/\n');
+      commitAll(project);
+      const tree = path.join(project, '.dsh', 'worktrees', CHANGE_ID);
+      // 窄监听与守卫都按工具根找安装面：主仓与树各自的 .dsh 面都要在场。
+      const sourceScripts = path.join(REPO_ROOT, '.flow-comet', 'skills', 'flow-comet', 'scripts');
+      const sourceProtocol = path.join(REPO_ROOT, '.flow-comet', 'skills', 'flow-comet', 'reference', 'workflow-protocol.json');
+      const installRoot = (root) => {
+        writeFile(root, '.dsh/skills/flow-comet/SKILL.md', '# entry\n');
+        fs.cpSync(sourceScripts, path.join(root, '.dsh/skills/flow-comet/scripts'), { recursive: true });
+        fs.mkdirSync(path.join(root, '.dsh/skills/flow-comet/reference'), { recursive: true });
+        fs.copyFileSync(sourceProtocol, path.join(root, '.dsh/skills/flow-comet/reference/workflow-protocol.json'));
+      };
+      installRoot(project);
+      installRoot(tree);
+      writeTreeState(tree, {
+        activeChange: CHANGE_ID, currentNode: 'subagent-execute', status: 'running',
+        completedNodes: [], enteredNodes: ['subagent-execute'], executionMode: 'subagent',
+      });
+      // 桥接的 apply 带模块级「已应用」守卫：同一进程里第二次 apply 不会重新注册监听器。
+      // 因此按分发形态取一份 loader 副本再 import（副本只依赖 Node 内置模块，自足）。
+      const loaderCopy = path.join(longTmp, 'dsh-flow-comet-bridge.mjs');
+      fs.copyFileSync(path.join(REPO_ROOT, 'scripts', 'dsh-bridge.mjs'), loaderCopy);
+      const bridge = await import(pathToFileURL(loaderCopy).href);
+      const events = {};
+      bridge.apply({ on: (event, fn) => { events[event] = fn; } });
+      const preExec = events['tools/pre-execute'];
+      if (typeof preExec !== 'function') throw new Error('桥接未注册 tools/pre-execute 监听器');
+      const call = async (toolName, args, depth = 0) => {
+        let usedNext = false;
+        const res = await preExec({
+          name: toolName,
+          arguments: args,
+          agent: { cwd: bridge.realpathExistingPath(project), session: { header: { delegationDepth: depth } } },
+        }, () => { usedNext = true; });
+        return { usedNext, reason: res && typeof res.reason === 'string' ? res.reason : '' };
+      };
+
+      const treeSource = await call('Write', { file_path: path.join(tree, 'src', 'x.mjs') });
+      assertTrue(!treeSource.usedNext, '协调者写树内源码应被树内白名单拦下（工具根未生效时会按主仓判）');
+      assertOut({ status: 0, output: treeSource.reason }, 'phase "subagent-execute" 不允许写入 "src/x.mjs"');
+      const treeArtifact = await call('Write', { file_path: path.join(tree, '.specs', CHANGE_ID, 'CHANGE.md') });
+      assertTrue(treeArtifact.usedNext, '树内 .specs 写入应放行：' + treeArtifact.reason);
+      const asSubagent = await call('Write', { file_path: path.join(tree, 'src', 'x.mjs') }, 1);
+      assertTrue(asSubagent.usedNext, '子代理写树内源码应放行（身份只透传）：' + asSubagent.reason);
+
+      // POSIX 盘符形态的 workdir：按同一条归一规则还原成树根，而不是读成当前盘根下的目录。
+      const posixTree = '/' + tree.replace(/^([A-Za-z]):/, (match, drive) => drive.toLowerCase()).replace(/\\/g, '/');
+      const posixWrite = await call('Bash', { workdir: posixTree, command: 'echo x > "' + path.join(tree, 'src', 'y.mjs').replace(/\\/g, '/') + '"' });
+      assertTrue(!posixWrite.usedNext, 'POSIX 形态 workdir 未归一到树根（写树内源码被放行）');
+      assertOut({ status: 0, output: posixWrite.reason }, '不在当前节点 "subagent-execute" 允许范围');
+      const plainCommand = await call('Bash', { workdir: tree, command: 'git status' });
+      assertTrue(plainCommand.usedNext, '树根上的纯命令应放行：' + plainCommand.reason);
+
+      // 根外写入：主仓有活跃 change 时按包含性 fail-closed（空闲态按既有的 active-change 门放行）。
+      writeState(project, {
+        activeChange: 'other', currentNode: 'subagent-execute', status: 'running',
+        completedNodes: [], enteredNodes: ['subagent-execute'], executionMode: 'subagent',
+      });
+      const outside = await call('Write', { file_path: path.join(longTmp, 'outside-note.md') });
+      assertTrue(!outside.usedNext, '根外写入应被包含性拦下');
+      assertOut({ status: 0, output: outside.reason }, '不在项目根');
+    },
+  },
+];
+
+export const ENTRIES = RAW_ENTRIES.map(applyDistributionSurface);

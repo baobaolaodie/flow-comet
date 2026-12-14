@@ -20,8 +20,12 @@ import path from 'path';
 import os from 'os';
 import { execFileSync, spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
-import { assertExit, assertOut, copyTreePortable, runGuard, runState, writeFile, writeState } from './test-helpers.mjs';
+import { assertExit, assertOut, copyTreePortable, runGuard, runHook, runState, writeFile, writeState } from './test-helpers.mjs';
 import { NODE_ARTIFACT_TEMPLATES } from '../protocol-utils.mjs';
+// 变更级夹具复用的生产规则（树落点 / 平台根 / 备份命名各只有一处实现，夹具不自拼第二份）
+import { PLATFORM_SKILL_ROOTS } from './change-root.mjs';
+import { worktreePath } from '../change-tree.mjs';
+import { backupDirName } from '../change-handback.mjs';
 
 // 路径推导基准：技能包 scripts/ 目录（与套件入口同基准）
 export const SCRIPTS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -1507,3 +1511,261 @@ export function collectManagedHookCommands(configObj) {
 // 段序 做了什么→改动文件→verify 输出→6 维自查→越界检查→自检方法；6 维声明 brooks-review）
 
 // ③ K 组条目表。带 `surface` 声明的条目在导出前统一接入分发面契约（见 applyDistributionSurface）。
+
+// ---------- 变更级工作树 / claim / 交接锁 / 收尾交接夹具（系统级真实命令序列） ----------
+//
+// 这一族夹具服务 items/o.mjs：变更级工作树（建 / 删）、会话 claim、交接锁、收尾交接与提示面。
+// 驱动力一律是**真实 CLI**（change-tree / change-handback / workflow-state / 守卫钩子），夹具只铺
+// 前提：git 仓库与工作树、树内 state 与协议副本、claim 与交接锁文件、备份目录，以及收尾交接的
+// 三份记录面（种子快照 / 主仓 / 树）。
+//
+// 前提构造落在这里而不是条目里：组文件只承载条目数据（见文件头），「树里该装什么、锁长什么样」
+// 若在条目里两处各写一遍，演进时必然分叉。判据（什么算通过）仍留在条目里——本模块只造前提与跑命令。
+
+export const SKILL_PACKAGE_ROOT = path.resolve(SCRIPTS_DIR, '..');
+export const REPO_ROOT = path.resolve(SCRIPTS_DIR, '..', '..', '..', '..');
+export const CHANGE_TREE_SCRIPT = path.join(SCRIPTS_DIR, 'change-tree.mjs');
+export const HANDBACK_SCRIPT = path.join(SCRIPTS_DIR, 'change-handback.mjs');
+export const STATE_SCRIPT = path.join(SCRIPTS_DIR, 'workflow-state.mjs');
+const BUILTIN_PROTOCOL_FILE = path.join(SKILL_PACKAGE_ROOT, 'reference', 'workflow-protocol.json');
+const FLOW_KIT_TEMPLATE_DIR = path.join(REPO_ROOT, 'flow-kit', 'templates');
+const GIT_IDENTITY_ENV = {
+  GIT_AUTHOR_NAME: 'fixture', GIT_AUTHOR_EMAIL: 'fixture@example.com',
+  GIT_COMMITTER_NAME: 'fixture', GIT_COMMITTER_EMAIL: 'fixture@example.com',
+};
+
+// 真实 CLI 运行器（与 runState / runGuard 同形：cwd + 环境覆盖 → { status, output }）。
+export function runCli(script, args, cwd, envOverrides = {}) {
+  const res = spawnSync(process.execPath, [script, ...args], {
+    cwd, encoding: 'utf8', timeout: 120000, env: { ...process.env, ...envOverrides },
+  });
+  return { status: res.status ?? 1, output: String(res.stdout || '') + String(res.stderr || '') };
+}
+
+// git 夹具（身份经 env 注入：不依赖用户的全局配置，也不写用户配置）。
+export function gitRun(cwd, args) {
+  const res = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 60000, env: { ...process.env, ...GIT_IDENTITY_ENV } });
+  if (res.status !== 0) {
+    throw new Error('git ' + args.join(' ') + ' 失败（' + String(res.status) + '）：' + String(res.stderr || '').trim());
+  }
+  return String(res.stdout || '');
+}
+
+export function initRepo(cwd, branch = 'dev') {
+  fs.mkdirSync(cwd, { recursive: true });
+  gitRun(cwd, ['init', '-q', '-b', branch]);
+  return cwd;
+}
+
+export function commitAll(cwd, message = 'fixture') {
+  gitRun(cwd, ['add', '-A']);
+  gitRun(cwd, ['commit', '-q', '-m', message]);
+}
+
+// 夹具安装器：真安装器的**生成物最小形态**——技能树整份 + 模板 + 托管 hook 条目 + rules。
+// 源路径经 env 注入（夹具文件里不写本机绝对路径）；只实现 claude-code：本组条目只在该平台建树，
+// 其它平台直接失败而不是假装装好（未验证 ≠ 通过）。
+export const FAKE_INSTALLER_SOURCE = [
+  '// 夹具安装器：把技能树 / 模板 / 托管 hook 条目 / rules 铺进目标根。',
+  "import fs from 'node:fs';",
+  "import path from 'node:path';",
+  'const args = process.argv.slice(2);',
+  'const value = (name) => { const at = args.indexOf(name); return at < 0 ? null : args[at + 1]; };',
+  "const target = value('--target');",
+  "const platform = value('--platform');",
+  'const source = process.env.FLOW_COMET_FAKE_SKILL_SOURCE;',
+  'const templates = process.env.FLOW_COMET_FAKE_TEMPLATES;',
+  "if (!target || !source || !templates) { console.error('夹具安装器缺少 --target 或源路径 env'); process.exit(1); }",
+  "if (platform !== 'claude-code') { console.error('夹具安装器只支持 claude-code，收到 ' + String(platform)); process.exit(1); }",
+  "const skillDir = path.join(target, '.claude', 'skills', 'flow-comet');",
+  "fs.mkdirSync(path.dirname(skillDir), { recursive: true });",
+  'fs.cpSync(source, skillDir, { recursive: true });',
+  'for (const name of fs.readdirSync(templates)) {',
+  "  const out = path.join(target, 'flow-kit', 'templates', name);",
+  "  fs.mkdirSync(path.dirname(out), { recursive: true });",
+  '  fs.copyFileSync(path.join(templates, name), out);',
+  '}',
+  'const hook = \'node "__HOOK_DIR_NAME__/.claude/skills/flow-comet/scripts/comet-hook-guard.mjs"\';',
+  "fs.writeFileSync(path.join(target, '.claude', 'settings.local.json'), JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: 'command', command: hook }] }] } }, null, 2) + '\\n');",
+  "fs.mkdirSync(path.join(target, '.claude', 'rules'), { recursive: true });",
+  "fs.writeFileSync(path.join(target, '.claude', 'rules', 'flow-comet-orchestration.md'), '# flow-comet orchestration（夹具）\\n');",
+  "console.log('夹具安装器: ' + target + ' · ' + platform);",
+].join('\n').split('__HOOK_DIR_NAME__').join('$' + '{CLAUDE_PROJECT_DIR}');
+
+export function fakeInstallerEnv() {
+  return { FLOW_COMET_FAKE_SKILL_SOURCE: SKILL_PACKAGE_ROOT, FLOW_COMET_FAKE_TEMPLATES: FLOW_KIT_TEMPLATE_DIR };
+}
+
+export function writeFakeInstaller(projectRoot) {
+  writeFile(projectRoot, path.posix.join('scripts', 'prepare-env.mjs'), FAKE_INSTALLER_SOURCE);
+  return path.join(projectRoot, 'scripts', 'prepare-env.mjs');
+}
+
+// 建树前的主仓：git 仓库（dev 分支）+ 一份被忽略的记录面（种子首扫非空）+ 夹具安装器。
+export function writeTreeProject(projectRoot) {
+  writeFile(projectRoot, 'README.md', '# 夹具项目\n');
+  writeFile(projectRoot, '.gitignore', ['.specs/', '.claude/', '.flow-comet/', 'docs/internal/', 'flow-kit/', ''].join('\n'));
+  writeFile(projectRoot, 'docs/internal/note.md', '# 内部记录面\n\n夹具：建树时随种子带进（带进并带回）。\n');
+  writeFakeInstaller(projectRoot);
+  initRepo(projectRoot, 'dev');
+  commitAll(projectRoot);
+}
+
+// 树与树内副本的路径推导取生产实现（树落点、平台根各只有一处规则）。
+export function treePathFor(projectRoot, changeId = CHANGE_ID, platform = 'claude-code') {
+  return worktreePath(projectRoot, platform, changeId);
+}
+
+export function treeScriptPath(treeRoot, script, platform = 'claude-code') {
+  return path.join(treeRoot, ...PLATFORM_SKILL_ROOTS[platform].split('/'), 'scripts', script);
+}
+
+export function treeProtocolPath(treeRoot, platform = 'claude-code') {
+  return path.join(treeRoot, ...PLATFORM_SKILL_ROOTS[platform].split('/'), 'reference', 'workflow-protocol.json');
+}
+
+// 建树（真实命令）：安装面由夹具安装器铺；种子首扫由 --confirm-seed 确认。
+export function createChangeTree(projectRoot, options = {}) {
+  const changeId = options.changeId ?? CHANGE_ID;
+  const platform = options.platform ?? 'claude-code';
+  const args = ['create', changeId, '--root', projectRoot, '--platform', platform, '--confirm-seed', ...(options.extraArgs ?? [])];
+  const res = runCli(CHANGE_TREE_SCRIPT, args, projectRoot, fakeInstallerEnv());
+  return { res, treePath: treePathFor(projectRoot, changeId, platform), changeId };
+}
+
+// 协议副本：守卫要求协议必须落在判定根内，故每个被当根的夹具目录各放一份。
+export function writePlatformProtocol(root, platform = 'claude-code') {
+  const target = treeProtocolPath(root, platform);
+  writeFile(root, path.relative(root, target).split(path.sep).join('/'), fs.readFileSync(BUILTIN_PROTOCOL_FILE, 'utf8'));
+  return target;
+}
+
+export function writeGuardProtocol(root) {
+  writeFile(root, 'reference/workflow-protocol.json', fs.readFileSync(BUILTIN_PROTOCOL_FILE, 'utf8'));
+  return path.join(root, 'reference', 'workflow-protocol.json');
+}
+
+// 会话 claim（运行时文件；写入口不在本组条目的覆盖面内——这里只造「已声明」的前提）。
+export function claimRecord(options = {}) {
+  const now = Date.now();
+  return {
+    change: options.change ?? CHANGE_ID,
+    root: options.root,
+    phase: options.phase ?? 'tree',
+    platform: options.platform ?? 'claude-code',
+    createdAt: new Date(now).toISOString(),
+    expiresAt: options.expiresAt ?? new Date(now + (options.ttlMs ?? 3600e3)).toISOString(),
+  };
+}
+
+export function claimPathFor(sessionRoot, sessionId) {
+  return path.join(sessionRoot, '.flow-comet', 'claims', sessionId + '.json');
+}
+
+export function writeClaimRecord(sessionRoot, sessionId, record) {
+  writeFile(sessionRoot, path.posix.join('.flow-comet', 'claims', sessionId + '.json'), JSON.stringify(record, null, 2) + '\n');
+}
+
+// 交接锁（字段形态与交接目标根落点取生产实现），写入口不在本组条目覆盖面内。
+export function handoverLockRecord(options = {}) {
+  const now = Date.now();
+  return {
+    sessionId: options.sessionId ?? 'session-b',
+    change: options.change ?? CHANGE_ID,
+    startedAt: new Date(now).toISOString(),
+    pid: options.pid ?? process.pid,
+    host: options.host ?? os.hostname(),
+    expiresAt: options.expiresAt ?? new Date(now + (options.ttlMs ?? 30 * 60e3)).toISOString(),
+  };
+}
+
+export function handoverLockPath(handoverRoot) {
+  return path.join(handoverRoot, '.flow-comet', 'handover.lock');
+}
+
+export function writeHandoverLock(handoverRoot, lock) {
+  writeFile(handoverRoot, path.posix.join('.flow-comet', 'handover.lock'), JSON.stringify(lock, null, 2) + '\n');
+  return handoverLockPath(handoverRoot);
+}
+
+// 收尾备份目录（名字形态取生产实现：列举侧只认这一种命名，自拼一份就会「造了却查不到」）。
+export function writeBackupDirs(projectRoot, options = {}) {
+  const change = options.change ?? CHANGE_ID;
+  const count = options.count ?? 3;
+  const names = [];
+  for (let index = 0; index < count; index += 1) {
+    const name = backupDirName(change, new Date(2026, 0, 1 + index, 0, 0, 0));
+    writeFile(projectRoot, path.posix.join('.specs', 'backups', name, 'CHECKSUMS.txt'), 'fixture\n');
+    names.push(name);
+  }
+  return names;
+}
+
+// 在办 change 的最小工件目录（状态命令定位 change 用；与出口门禁的段形校验无关）。
+export function writeChangeArtifactDir(root, changeId = CHANGE_ID) {
+  writeFile(root, path.posix.join('.specs', changeId, 'CHANGE.md'), '# CHANGE\n\n- **Change ID**: ' + changeId + '\n');
+}
+
+// 树内 state：就地写（state 机器字段由生产脚本产生，这里只造「某个节点正在跑」的前提）。
+export function writeTreeState(treeRoot, state) {
+  writeFile(treeRoot, path.posix.join('.flow-comet', 'flow-comet-state.json'), JSON.stringify(state, null, 2) + '\n');
+}
+
+// 守卫钩子（真实子进程；协议副本默认指向夹具根内的那份，与两套件既有注入同形）。
+export function runHookGuard(root, input, envOverrides = {}) {
+  return runHook(['before_tool'], root, input, { FLOW_COMET_SESSION_ROOT: root, ...envOverrides });
+}
+
+// 收尾交接夹具：主仓 + 树（同一条 change 分支）+ 种子快照 + 树的归档目录 + 两边的记录面改动。
+// 三份内容（种子 / 主仓 / 树）都由本函数写出，条目的判据只需比对结果。
+export const HANDBACK_CONTEXT_BASE = [
+  '# CONTEXT', '', '## 域语言（术语表）', '', '| 术语 | 定义 |', '|---|---|',
+  '| alpha | one |', '', '## 已锁决策', '', '- [2026-01-01] **基线决策**: 旧内容', '',
+].join('\n');
+export const HANDBACK_LESSONS_BASE = [
+  '# LESSONS', '', '### L-001 · [proc] 第一条', '第一条正文', '',
+  '### L-002 · [proc] 第二条', '第二条正文', '',
+  '### L-003 · [proc] 第三条', '第三条正文', '',
+].join('\n');
+export const HANDBACK_CHANGELOG_BASE = [
+  '# CHANGELOG', '', '| 日期 | 变更 | 摘要 | PR | L-NNN |', '|---|---|---|---|---|',
+  '| 2026-01-01 | 基线 | 基线行 | — | — |', '',
+].join('\n');
+
+export function writeHandbackScenario(baseDir, options = {}) {
+  const change = options.change ?? CHANGE_ID;
+  const archiveName = options.archiveName ?? '2026-12-14-' + change;
+  const main = path.join(baseDir, 'handback-main');
+  const tree = path.join(baseDir, 'handback-tree');
+  // 冲突形态 = 主仓与树改**同一行**（只有一侧改过不是冲突，按单侧增量合并）。
+  const mainContext = options.conflict ? HANDBACK_CONTEXT_BASE.replace('| alpha | one |', '| alpha | 主仓改 |') : HANDBACK_CONTEXT_BASE;
+  const treeContext = options.conflict ? HANDBACK_CONTEXT_BASE.replace('| alpha | one |', '| alpha | 树改 |') : HANDBACK_CONTEXT_BASE;
+  const write = (root, rel, text) => writeFile(root, rel, text);
+  write(main, '.gitignore', '.specs/\n.flow-comet/\n');
+  write(main, '.specs/CONTEXT.md', mainContext);
+  write(main, '.specs/LESSONS.md', HANDBACK_LESSONS_BASE);
+  write(main, '.specs/CHANGELOG.md', HANDBACK_CHANGELOG_BASE);
+  write(main, '.flow-comet/change-seed-list.json', JSON.stringify({ 'only-in': [], 'in-and-back': [] }, null, 2) + '\n');
+  initRepo(main, 'dev');
+  commitAll(main);
+  gitRun(main, ['worktree', 'add', '-q', '-b', 'change/' + change, tree]);
+  // 树里的 change 已跑完并完成归档搬目录（收尾交接的前置形态）。
+  write(tree, '.flow-comet/flow-comet-state.json', JSON.stringify({ activeChange: change, status: options.running ? 'running' : 'completed' }, null, 2) + '\n');
+  const seedDir = path.join(tree, '.specs', 'archive', archiveName, '.seed');
+  write(seedDir, '.specs/CONTEXT.md', HANDBACK_CONTEXT_BASE);
+  write(seedDir, '.specs/LESSONS.md', HANDBACK_LESSONS_BASE);
+  write(seedDir, '.specs/CHANGELOG.md', HANDBACK_CHANGELOG_BASE);
+  write(seedDir, 'docs/seed-note.md', '种子里的引用 L-004\n');
+  // 树的归档目录（含归档遗留清单与种子快照）与两边的记录面改动。
+  write(tree, '.specs/archive/' + archiveName + '/SUMMARY.md', '# SUMMARY\n\n树内新增条目 L-004\n');
+  write(tree, '.specs/archive/' + archiveName + '/KNOWN-ISSUES.md', '# KNOWN-ISSUES\n\n引用 L-004\n');
+  write(tree, '.specs/CONTEXT.md', treeContext + '| treeterm | 树术语 |\n- [2026-12-14] **树决策**: 树内容\n');
+  write(tree, '.specs/LESSONS.md', HANDBACK_LESSONS_BASE + '### L-004 · [proc] 树条目\n树正文\n\n');
+  write(tree, '.specs/CHANGELOG.md', HANDBACK_CHANGELOG_BASE.replace('|---|---|---|---|---|\n',
+    '|---|---|---|---|---|\n| 2026-12-14 | ' + change + ' | 树行 | — | L-004 |\n'));
+  write(main, '.specs/LESSONS.md', HANDBACK_LESSONS_BASE + '### L-004 · [proc] 主仓条目\n主仓正文\n\n');
+  if (options.seedMissing) fs.rmSync(seedDir, { recursive: true, force: true });
+  if (options.archiveExists) write(main, '.specs/archive/' + archiveName + '/OLD.md', '主仓已有同名归档\n');
+  return { main, tree, change, archiveName, seedDir };
+}
+
