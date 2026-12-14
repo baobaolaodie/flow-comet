@@ -38,6 +38,15 @@ guard 校验见 workflow-guard.mjs 的 execute 出口门禁（必填段 + 6 维�
 
 执行模式由 `node .claude/skills/flow-comet/scripts/workflow-state.mjs status` 输出（`executionMode` / `directOverride`）决定，切换用 `node .claude/skills/flow-comet/scripts/workflow-state.mjs execution-mode <subagent|direct>`。direct 是逃生口，必须用户显式调用才生效。
 
+### 多根与工作树（命令 cwd、树根、共享集）
+
+change 的 state、工件与代码可能在**主仓**，也可能在一棵 **change 树**里。执行者不靠 cwd 猜根：
+
+- **绝对路径 + 目标根**：命令与写入一律用绝对路径（目标根 / 树根）；`--root`、委派 `workdir`、命令内绝对路径是根证据，会话根只作兜底。树里跑就用**树内引擎副本 + 树内协议**，命令 cwd = 树根；「主仓引擎 + 主仓协议 + 树的 runRoot」会因协议不在根内 fail-closed。委派时 prompt 写明 `workdir` = 目标根（树根），并要求子代理用绝对路径读写——原生子代理不自动建树。
+- **`write_files` 互斥是并行趟的硬前置**：同一趟里任意两个 pending 任务的 `write_files` 不得重叠（含 gitignored 面与测试文件）；重叠就改分趟或转串行。「反正不同子代理」不是放行理由。
+- **共享文件集只服务交接**：交接期守卫只对**共享文件集**放行（清单与边界以入口册「入口三分支与工作树」为单一来源，本文不复述）。它是**守卫的交接模式**，不扩节点白名单：执行期写项目级文件仍按本节点白名单判定。`STATE` / `ROADMAP` 的写入分工见归档册的交接段（由 agent 写，交接脚本不合并这两份）。
+- **不加第二层物理防线**：子代理写「别的根」的 state / 协议 / claim / 锁不在守卫的最小保护集（只保护当前判定根）。这条边界由 `write_files` 声明 + handoff 提交子集 + 零提交资格（`noCommit`）+ review / verify 后校验覆盖——**不要**为此再加一层拦截。
+
 ### 节点视图三字段（currentNode / stateCurrentNode / routeNode）
 
 `status` 与 `next` 读的是同一份节点视图，但三个字段各说一件事，不能互相替代：

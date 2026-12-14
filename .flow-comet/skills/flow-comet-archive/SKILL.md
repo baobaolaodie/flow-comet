@@ -121,6 +121,17 @@ This node finalizes a completed change by extracting reusable lessons from the d
 The full archive protocol and templates are in:
 - `flow-kit/prompts/7-integration.md` (INTEGRATION phase, archive + LESSONS sections)
 
+### 在 change 树里归档与交接回主仓（handback）
+
+change 在**树**里跑完时，归档仍在本节点完成，但**位置在树里**；收尾交接回主仓由脚本机械执行：
+
+- **树里的 archive 走同一道 KI 门**：`exit archive --preflight` → 逐条展示并确认 → 搬目录（树内 `.specs/<change-id>/` → 树内 `.specs/archive/<日期>-<change-id>/`）→ `exit archive --apply` 用同一形状 / 来源 / 覆盖三项判据复核**树里的**归档 `KNOWN-ISSUES.md`。在树里不放宽、也不改判据；出口不过就停在树里改本 change 自己的清单，再重跑同一个 `exit`。
+- **种子快照随树归档**：`.specs/<change-id>/.seed/` 跟着目录一起搬进树的归档目录（三方合并要用它），删树即随之消失；`change-handback.mjs run <change-id>` 把归档复制回主仓时**排除 `.seed/`**——主仓归档不含它（输出行 `ARCHIVE FILES: …（已排除 .seed N 处）`）。
+- **handback 不改归档的遗留清单**：复制与改号都跳过 `.specs/archive/**/KNOWN-ISSUES.md`，改号范围 = 树 `.specs/**` 与 `CHANGELOG`（同样跳过 `.seed/`）；清单里如实写「归档 KI 未改」。归档清单在搬目录之前定稿，交接段只读。
+- **机械与语义的分工**：`run` 按 `preflight → 备份 → 改号 → 归档复制 → 三方合并 → 清单` 六步执行；失败即停、可重跑（journal 在树的 `.specs/<id>/.handback/journal.json`）；合并期同一行 / 同一条 / 同一个 key 被两边改过才停，主仓被改过本身不停；主仓已有同名归档目录 → 停、不覆盖。语义裁决（冲突怎么合、映射是否接受、删树确认）由 agent 与用户负责。
+- **STATE / ROADMAP 由 agent 写**：它们都在共享文件集内，但交接脚本只合并 `CONTEXT` / `LESSONS` / `CHANGELOG`、`docs/`、种子清单「带进并带回」列与树里新建的长期文件——主仓与树两份都在的 `STATE` / `ROADMAP` 交给 agent 在共享集内按原格式写，脚本不合并。
+- **顺序**：树里 `exit archive` 通过 → `change-handback.mjs run <change-id>`（阶段 2 的 cwd = 主仓，交接锁落主仓）→ 按清单逐项确认 → `change-handback.mjs remove-tree <change-id> --yes` 删树（分支与提交保留）→ 交付走 PR。**不要先删树再交接**：档案与项目级记录只在树里，删了就只剩分支。
+
 ### Completion reasoning
 
 This node is truly done when:
@@ -132,6 +143,7 @@ This node is truly done when:
 - STATE.md decision log has been updated (if the project keeps one; active change state lives in the state machine).
 - User has confirmed the archive operation.
 - LESSONS.md has NOT been moved or archived (it remains project-level).
+- change 跑在树里时：树内归档通过 KI 门、`change-handback.mjs run` 完成（归档副本无 `.seed/`、归档 `KNOWN-ISSUES.md` 未改）、清单确认后才删树。
 
 ### Red flags
 
@@ -140,6 +152,7 @@ This node is truly done when:
 - **Agent thought**: "No lessons to nominate, skip the scan." **Actual risk**: Even if no lessons qualify, the scan must be performed and documented. Skipping means potentially valuable knowledge is lost.
 - **Agent thought**: "Update CONTEXT.md with DESIGN section 9 suggestions during archive." **Actual risk**: Directly updating CONTEXT.md during archive violates the A-evolve workflow. Section 9 suggestions are deferred for batch sync, not applied immediately.
 - **Agent thought**: "Archived, done — the leftover issues will sort themselves out." **Actual risk**: Deferred findings and known limitations that are not compiled into KNOWN-ISSUES.md silently vanish after the archive move. Compile the leftover list before moving and enumerate it in the archive notification.
+- **Agent thought**: "归档在树里跑完，直接在树里收尾、删树就行。" **Actual risk**: 档案与项目级记录只存在于树里——先删树等于丢掉归档副本与记录（主仓没有替代品）。必须先 `change-handback.mjs run` 交接回主仓、按清单确认，再删树。
 
 ## Entry Check
 
@@ -244,6 +257,7 @@ If the script prints `NEXT: done`, run the 「归档完成后的交接」 sectio
 1. Re-run entry check to confirm workflow state.
 2. Check if `.specs/<change-id>/` still exists (not yet archived) or if `.specs/archive/<YYYY-MM-DD>-<change-id>/` exists (already archived).
 3. If not yet archived: resume from the first incomplete step (lessons scan, archive move, CHANGELOG update).
+   change 跑在树里时 `.specs/<change-id>/` 在树根：「未归档 / 已归档」分别在树根与主仓两处看；删树之前必须先完成 handback。
 4. If already archived but CHANGELOG not updated: update CHANGELOG.md manually.
 5. If already archived but LESSONS not updated: scan SUMMARY.md files in the archive directory and update LESSONS.md.
 6. If partially archived (source removed but destination incomplete): investigate and complete the move.
