@@ -54,7 +54,7 @@ claim <change-id> --root "<树>"
 
 **阶段 2（cwd = 主仓，做交接）**——树里归档通过 KI 门后回主仓交接：`handover`（**锁与 claim 的相位**）把会话 claim 改为 `phase=handover` / `root=主仓`，并把**交接锁落在交接目标根（主仓）**；把归档与项目级记录真正搬回主仓的是归档册的 `change-handback.mjs`——两件事，别混：
 
-- 锁是互斥资源：交接期只放行**共享文件集**（`CONTEXT` / `LESSONS` / `CHANGELOG` / `docs/` / `.specs/archive/` / `.specs/adr/` / `.specs/backups/` / `STATE` / `ROADMAP`，加种子清单「带进并带回」列与树里新建的长期文件）；主仓上并行的另一个会话写同一批共享文件会被拦，它写自己的 change 目录 / state / 源码照常放行。
+- 锁是互斥资源：交接期只放行**共享文件集**（可读版：`CONTEXT` / `LESSONS` / 双语 `CHANGELOG` / `docs/` / `.specs/archive/` / `.specs/adr/` / `.specs/backups/` / `STATE` / `ROADMAP`，加种子清单「带进并带回」列与树里新建的长期文件；项目根与 `.specs/` 两种既有布局都算；精确清单以实现 `SHARED_FILE_FACE` 与引擎打印的 `HANDOVER:` 行为准）；主仓上并行的另一个会话写同一批共享文件会被拦，它写自己的 change 目录 / state / 源码照常放行。
 - 锁 30 分钟过期、持有进程已死可接管；`handover end` 清锁清 claim。拿不到锁就停，等对方 `end` 或过期——不并发交接。
 - **节点白名单不因交接加宽**：共享集只服务守卫的交接模式，各节点的写入白名单照旧按节点判定。
 
