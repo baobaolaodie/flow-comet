@@ -14,12 +14,31 @@ import {
   workflowPathInside,
   workflowSameFileObject,
 } from './protocol-utils.mjs';
+// 根解析 / claim / 交接锁 / 共享文件集：判据单源在 lib/change-root.mjs 与 lib/change-claim.mjs，
+// 本文件只消费结论（不复制判据——两份推导必然在「证据承载谁」「claim.root 算不算根外」上分叉）。
+import {
+  CHANGE_ROOT_CODES,
+  defaultProbe,
+  findRootFromPath,
+  normalizeToolWorkdir,
+  resolveChangeRoot,
+  resolveRootProtocol,
+  rootMarkerAt,
+  sameRootPath,
+} from './lib/change-root.mjs';
+import {
+  CLAIM_MARKER_USAGE,
+  isSharedProjectPath,
+  normalizeSessionId,
+  readClaim,
+  readHandoverLock,
+  readSeedList,
+} from './lib/change-claim.mjs';
 // 运行时路径常量（单一来源：state-schema.mjs）——本脚本每次工具调用都会执行，故此处只 import
 // 同包内的本地 ESM 模块（与已存在的 protocol-utils.mjs import 同型，实测无可感知开销）；
 // 禁止在本文件重新硬编码命名空间/文件名。
 import {
   RUNTIME_DIR,
-  RUNTIME_STATE_FILE_NAME,
   RUNTIME_STATE_PATH,
 } from './state-schema.mjs';
 
@@ -743,41 +762,261 @@ function subagentIdentity(input) {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const packageRoot = path.resolve(__dirname, '..');
-// 项目根判定兜底链（级3 cwd 漂移实测暴露的 H5 残留缺口收口）：
-// ① FLOW_COMET_RUN_ROOT（测试/受限环境显式锚定）→ ② CLAUDE_PROJECT_DIR（Claude Code 在 hook env
-// 注入项目根——会话 cwd 漂移后仍可正确定位）→ ③ 自 cwd 逐级向上锚定最近祖先：含
-// .flow-comet/flow-comet-state.json 或 .claude/skills/flow-comet 即视为项目根 → ④ 兜底 cwd。
-// 意义：漂移会话不再因“协议/状态按错误 cwd 解析失败 → 报错式放行”而漏拦；判定根与项目根一致。
-const runRoot = (() => {
-  for (const candidate of [process.env.FLOW_COMET_RUN_ROOT, process.env.CLAUDE_PROJECT_DIR]) {
-    if (!candidate) continue;
-    // 候选须真实存在且含项目标记（state 或已装技能），陈旧/无效值不采纳 → 落入祖先/cwd 兜底
-    const resolved = path.resolve(candidate);
-    if (
-      fsExistsSync(resolved) &&
-      (fsExistsSync(path.join(resolved, RUNTIME_DIR, RUNTIME_STATE_FILE_NAME)) ||
-        fsExistsSync(path.join(resolved, '.claude', 'skills', 'flow-comet')))
-    ) {
-      return resolved;
-    }
+// ── 调用级根上下文（本次工具调用的 change 根与协议）────────────────────────────────────
+// 旧实现把运行根钉在模块加载时的 env/cwd 上。树里的 change 要求同一个守卫在**每次调用**里重新回答
+// 「这次写到哪个根」：根 = 目标 change 的状态与工件所在目录，证据只有三类（文件目标的绝对路径 /
+// dsh 的 args.workdir / 命令内绝对路径）+ claim（会话目标 change 及其当前允许写根）+ 会话根 state。
+// 判定单源在 lib/change-root.mjs（本文件只消费结论），因此判定顺序固定为：stdin 单次读 → 身份
+// （ADR-014 决策 2/3：身份先于路径判据）→ 载荷/目标 → 根 → 协议/state（DESIGN 的守卫重排）。
+// 本进程 = 一次工具调用（宿主每次调用新起进程），故 runRoot / protocolPath 是**调用级**量：在 main
+// 内解析后写入，供下方既有判据（写入目标解析 / 保护集 / 白名单 / KI 门 / 链接拒绝）共用；它们不跨
+// 调用共享，也不再有「模块加载时固定」的形态。解析之前读到 null 即抛（fail-closed，不静默落到 cwd）。
+let runRoot = null;
+let protocolPath = null;
+
+// 会话根 = 平台给会话的项目根（不是工具 cwd）。候选链与旧兜底链同序，只把「项目标记」换成
+// change-root 的根标记（三平台同一条，不再只认 .claude）：
+//   ① FLOW_COMET_SESSION_ROOT（桥接按会话 header 透传；claims 落在这里，与工具根不同）
+//   ② FLOW_COMET_RUN_ROOT（测试/受限环境显式锚定）
+//   ③ CLAUDE_PROJECT_DIR（Claude Code 在 hook env 注入会话根）
+//   ④ 载荷 cwd（Codex / CC 的会话根；只作兜底——它不随工具 cwd 变化）
+//   ⑤ 自 cwd 逐级向上锚定最近祖先 → ⑥ 兜底 cwd
+// env/载荷候选要求「存在且带根标记」，陈旧/无效值不采纳（漂移会话不会按错误根判协议/状态）。
+function resolveSessionRoot(hookInput) {
+  const explicit = resolvePathCandidate(process.env.FLOW_COMET_SESSION_ROOT);
+  if (explicit !== null && defaultProbe.isDirectory(explicit) && hasRuntimeNamespace(explicit)) {
+    return { root: explicit, source: 'session-root-env' };
+  }
+  const candidates = [
+    ['run-root-env', process.env.FLOW_COMET_RUN_ROOT],
+    ['claude-project-dir', process.env.CLAUDE_PROJECT_DIR],
+    ['payload-cwd', hookInput && typeof hookInput === 'object' ? hookInput.cwd : null],
+  ];
+  for (const [source, value] of candidates) {
+    const resolved = resolvePathCandidate(value);
+    if (resolved === null) continue;
+    if (fsExistsSync(resolved) && rootMarkerAt(resolved) !== null) return { root: resolved, source };
   }
   let current = path.resolve(process.cwd());
   for (;;) {
-    if (
-      fsExistsSync(path.join(current, RUNTIME_DIR, RUNTIME_STATE_FILE_NAME)) ||
-      fsExistsSync(path.join(current, '.claude', 'skills', 'flow-comet'))
-    ) {
-      return current;
-    }
+    if (rootMarkerAt(current) !== null) return { root: current, source: 'ancestor-anchor' };
     const parent = path.dirname(current);
     if (parent === current) break;
     current = parent;
   }
-  return path.resolve(process.cwd());
-})();
-// hook 由 settings.json 静态命令调用，不支持 CLI 参数（cliArgs 传 []）：
-// 协议路径取 env FLOW_COMET_PROTOCOL 或默认 <packageRoot>/reference/workflow-protocol.json
-const protocolPath = resolveProtocol(packageRoot, runRoot, []);
+  return { root: path.resolve(process.cwd()), source: 'cwd' };
+}
+
+// 显式会话根只作**提示**：必须是带运行时命名空间（或平台安装面）的目录——否则一个陈旧 / 误继承的
+// 环境变量会把 claim 的落点与「目标 change 的回退根」一起带偏（claim 读不到 = 跨根判据静默失效，
+// 而回退根又直接决定按谁的节点白名单判）。与身份通道的环境变量作用域收紧同一条纪律：env 面只作
+// 提示，取值形态与前提由守卫自己校验。
+function hasRuntimeNamespace(root) {
+  return rootMarkerAt(root) !== null || fsExistsSync(path.join(root, ...RUNTIME_DIR.split('/')));
+}
+
+// env / 载荷路径的归一（单一入口）：先按盘符根形态归一（win32 的 /d/... 写法），再绝对化。
+// 非字符串 / 空串 → null（调用方跳过该候选，不按空值猜根）。
+function resolvePathCandidate(value) {
+  if (typeof value !== 'string' || value.trim() === '') return null;
+  const normalized = normalizeToolWorkdir(value);
+  if (typeof normalized !== 'string' || normalized === '') return null;
+  return path.resolve(normalized);
+}
+
+// 会话 id（claim / 交接锁的键）：载荷 session_id（CC / Codex 的 hook 载荷）> env FLOW_COMET_SESSION_ID
+// （桥接按会话 header 透传）。形态收窄由 change-claim 的 normalizeSessionId 单源判定（该值会进文件名，
+// 放宽等于开放路径穿越）。取不到 → null = 本会话没有 claim（按会话根 state.activeChange 回退）。
+function sessionIdFromHook(hookInput) {
+  const payload = hookInput && typeof hookInput === 'object' && typeof hookInput.session_id === 'string'
+    ? hookInput.session_id
+    : '';
+  const fromEnv = typeof process.env.FLOW_COMET_SESSION_ID === 'string' ? process.env.FLOW_COMET_SESSION_ID : '';
+  return normalizeSessionId(payload) ?? normalizeSessionId(fromEnv) ?? null;
+}
+
+// 工具证据（change-root 的三类之一）：只放**绝对**路径。相对目标按什么根解释取决于判定根本身，
+// 把它当证据等于用被判定对象证明自己（已接受的边界：相对路径按会话根 / claim 根解释）。
+function isAbsoluteToolPath(value) {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return trimmed !== ''
+    && (path.isAbsolute(trimmed) || path.posix.isAbsolute(trimmed) || path.win32.isAbsolute(trimmed));
+}
+
+function buildToolEvidence(hookInput) {
+  const evidence = [];
+  const toolInput = hookInput && typeof hookInput === 'object' && hookInput.tool_input && typeof hookInput.tool_input === 'object'
+    ? hookInput.tool_input
+    : null;
+  // dsh 的 Bash 带 args.workdir（真 cwd）：它是「工具根」的直证，比会话根强。
+  const workdir = toolInput && typeof toolInput.workdir === 'string' ? toolInput.workdir : null;
+  if (isAbsoluteToolPath(workdir)) evidence.push({ kind: 'workdir', path: workdir.trim(), write: false });
+  // 桥接契约（工具根 ≠ 会话根）：两个 env 同时在场时 FLOW_COMET_RUN_ROOT 是**工具根**，只作工具证据；
+  // 只有它一个时它是会话根（既有语义），不再重复成证据。
+  const sessionRootEnv = resolvePathCandidate(process.env.FLOW_COMET_SESSION_ROOT);
+  const runRootEnv = resolvePathCandidate(process.env.FLOW_COMET_RUN_ROOT);
+  if (sessionRootEnv !== null && runRootEnv !== null) {
+    evidence.push({ kind: 'workdir', path: runRootEnv, write: false });
+  }
+  if (hookInput && typeof hookInput === 'object' && hookInput.tool_name === 'Bash') {
+    for (const token of codexWriteTargetsFromCommand(toolInput ? toolInput.command : null)) {
+      if (isAbsoluteToolPath(token)) evidence.push({ kind: 'command-path', path: token.trim(), write: true });
+    }
+    return evidence;
+  }
+  const filePath = toolFilePathFromHookInput(hookInput);
+  if (isAbsoluteToolPath(filePath)) evidence.push({ kind: 'file-target', path: filePath.trim(), write: true });
+  return evidence;
+}
+
+// 根解析（一次调用解析一次）：claim 由 change-claim 读、根由 change-root 判，本文件不复制判据。
+// claim 在场但过期 / 损坏 / 读不出 → 失败（跨根判据失去依据，不能退回会话根猜）；没有 claim 是常态
+// （按会话根 state.activeChange 定目标，与既有语义一致）。
+async function resolveGuardRoot(hookInput) {
+  const sessionRoot = resolveSessionRoot(hookInput);
+  const sessionId = sessionIdFromHook(hookInput);
+  let claim = null;
+  if (sessionId !== null) {
+    const read = await readClaim(sessionRoot.root, sessionId);
+    if (read.state === 'valid') {
+      claim = read.claim;
+    } else if (read.state !== 'absent') {
+      const messages = read.problems.map((item) => item.message);
+      return {
+        ok: false,
+        sessionRoot: sessionRoot.root,
+        sessionId,
+        headline: 'BLOCKED: 会话 claim 不可用，跨根写入判据无从成立——' + messages.join('；'),
+        detail: '恢复: 在入口重新声明目标 change（' + CLAIM_MARKER_USAGE + '）后重试；不要在过期/损坏的 claim 上继续写',
+      };
+    }
+  }
+  let resolution;
+  try {
+    resolution = resolveChangeRoot({
+      sessionRoot: sessionRoot.root,
+      claim,
+      evidence: buildToolEvidence(hookInput),
+      platform,
+      osPlatform: process.platform,
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      sessionRoot: sessionRoot.root,
+      sessionId,
+      headline: 'BLOCKED: 守卫无法解析本次调用的 change 根（' + (error && error.message ? error.message : String(error)) + '）',
+      detail: '恢复: 确认会话根、目标 change 的 claim 与根内 state/安装面完好后重试（恢复命令见技能册的根/cwd 提示）',
+    };
+  }
+  if (!resolution.ok) {
+    return {
+      ok: false,
+      sessionRoot: sessionRoot.root,
+      sessionId,
+      headline: 'BLOCKED: ' + resolution.message,
+      detail: resolution.recovery + (resolution.detail ? '（' + resolution.detail + '）' : ''),
+    };
+  }
+  const root = typeof resolution.root === 'string' && resolution.root !== '' ? resolution.root : sessionRoot.root;
+  return { ok: true, sessionRoot: sessionRoot.root, sessionRootSource: sessionRoot.source, sessionId, claim, resolution, root };
+}
+
+// 根内协议：根 = 树时用树内副本（协议必须在判定根内）。优先级与引擎族同序（state-schema 的单源选择器）：
+//   state.protocolPath（init 持久化绑定；存在即独占，不静默回退）
+//   > FLOW_COMET_PROTOCOL（必须落在根内——别的根的协议判不了当前根）
+//   > 根内安装面的 reference/workflow-protocol.json
+// 根内没有可用协议即抛：协议不可得则门禁与白名单都无从判定，按别的根判就是判错对象（fail-closed）。
+function resolveProtocolForRoot(root, state) {
+  const bound = state && typeof state === 'object' && typeof state.protocolPath === 'string'
+    ? (normalizeToolWorkdir(state.protocolPath) ?? '')
+    : '';
+  if (bound !== '') {
+    const resolved = resolveRootProtocol({ root, protocolPath: bound, platform, osPlatform: process.platform });
+    if (resolved.path === null || resolved.code === CHANGE_ROOT_CODES.PROTOCOL_OUTSIDE_ROOT) {
+      throw new Error('state.protocolPath 指向的协议不在当前根内或不可解析（' + bound + '，根 ' + root
+        + '）——绑定存在即独占，不回退环境变量/默认协议；修正 state.protocolPath 或移除绑定后重试');
+    }
+    return resolved.path;
+  }
+  const envProtocol = typeof process.env.FLOW_COMET_PROTOCOL === 'string' ? process.env.FLOW_COMET_PROTOCOL.trim() : '';
+  const resolved = resolveRootProtocol({
+    root,
+    protocolPath: envProtocol === '' ? null : envProtocol,
+    platform,
+    osPlatform: process.platform,
+  });
+  if (resolved.path === null) {
+    throw new Error('当前根内没有协议副本（根 ' + root + '）——协议必须在判定根内：把安装面装进该根后再重试，'
+      + '或把 FLOW_COMET_PROTOCOL 指到根内副本；不要用别的根的协议判定当前根');
+  }
+  return resolved.path;
+}
+
+// 根内相位状态（本次判定用）：旧实现的早期读法同语义——不存在 / 读不出都不阻断，只让节点上下文为空。
+// 文件存在但读不出时 present=true / readable=false：隔离区判据据此停下（见 agentWorktreeChangeState）。
+async function rootStateRead(root) {
+  const file = path.join(root, ...STATE_FILE_REL.split('/'));
+  let text;
+  try {
+    text = await fs.readFile(file, 'utf8');
+  } catch (error) {
+    if (error && typeof error === 'object' && error.code === 'ENOENT') return { present: false, readable: true, state: null };
+    return { present: true, readable: false, state: null, detail: error && error.code ? error.code : String(error) };
+  }
+  try {
+    const state = JSON.parse(text.replace(/^\uFEFF/, ''));
+    return { present: true, readable: true, state };
+  } catch {
+    return { present: true, readable: false, state: null, detail: '不是合法 JSON' };
+  }
+}
+
+// 建立本次调用的根上下文：解析根 → 写入调用级 runRoot → 读根内相位状态 → 选根内协议（可能抛）。
+async function establishGuardRoot(hookInput) {
+  const resolved = await resolveGuardRoot(hookInput);
+  if (!resolved.ok) return resolved;
+  runRoot = resolved.root;
+  const phaseRead = await rootStateRead(runRoot);
+  protocolPath = resolveProtocolForRoot(runRoot, phaseRead.state);
+  const context = { ...resolved, phaseRead };
+  // 交接锁 / 种子清单：每条相关写入都要读一次，按调用缓存（一次工具调用只读一份事实）。
+  context.handoverLockRead = lazyOnce(() => readHandoverLock(context.root));
+  context.seedListRead = lazyOnce(() => readSeedList(context.root));
+  return context;
+}
+
+function lazyOnce(factory) {
+  let cached = null;
+  return () => {
+    if (cached === null) cached = factory();
+    return cached;
+  };
+}
+
+// 身份通道的根上下文（ADR-014 顺序锚：身份在场时**不因根解析失败而拦截**）：能解析就用解析结果，
+// 解析失败退回会话根 + 既有协议解析（与旧实现的模块加载根同语义）——保护集仍按同一判据生效
+// （该根的 state / 该根生效的协议），只是不新增拦截。
+async function establishGuardRootForIdentity(hookInput) {
+  try {
+    const context = await establishGuardRoot(hookInput);
+    if (context.ok) return context;
+  } catch {
+    // 落到下方退回路径（子代理可写任意路径是既有语义）
+  }
+  const sessionRoot = resolveSessionRoot(hookInput);
+  runRoot = sessionRoot.root;
+  try {
+    const phaseRead = await rootStateRead(runRoot);
+    protocolPath = resolveProtocolForRoot(runRoot, phaseRead.state);
+    return { ok: true, root: runRoot, phaseRead, degraded: true };
+  } catch {
+    // 根内没有协议副本时退回既有解析（env / packageRoot 默认）：保护集只做同一性比较，读不到文件不误拦。
+    protocolPath = resolveProtocol(packageRoot, runRoot, []);
+    return { ok: true, root: runRoot, phaseRead: { present: false, readable: true, state: null }, degraded: true };
+  }
+}
 
 // ── 最小保护集（ADR-014 决策 4）：身份在场时仍受拦的两个目标 ─────────────────────
 // 判定的整条实现只在本文件（dsh 桥接按**实现位置修订**只透传身份信号、不另存一份保护集判定），
@@ -1057,16 +1296,124 @@ function nextNode(protocol, state) {
 }
 
 // PreToolUse hook 输入从 stdin 传入（JSON：{ tool_name, tool_input: { file_path, ... } }）。
+// **单次读**：载荷是本次判定的唯一输入面，读一次后缓存（main 与失败兜底共用）。旧实现的失败兜底
+// 会再读一次 stdin——已读空的流让「有没有写入语义」判成 false，兜底因此静默放行；这里不存在第二次读。
 // 解析失败 / 无输入时返回 null，phase 写入控制因此跳过（不阻断）。
+let hookInputCache = null;
+let hookInputRead = false;
 async function readHookInput() {
+  if (hookInputRead) return hookInputCache;
+  hookInputRead = true;
   try {
     const chunks = [];
     for await (const chunk of process.stdin) chunks.push(chunk);
     const text = Buffer.concat(chunks).toString('utf8').trim();
-    return text ? JSON.parse(text.replace(/^﻿/, '')) : null;
+    hookInputCache = text ? JSON.parse(text.replace(/^﻿/, '')) : null;
   } catch {
-    return null;
+    hookInputCache = null;
   }
+  return hookInputCache;
+}
+
+// 本次调用是否有写入语义（决定「判定失败」是拦还是降级放行）：与既有「未命中写入模式 = 无写入语义」
+// 同一提取面——Bash 取命令级写入目标，其余取 file_path。没有可判的对象时阻塞换不来安全性，只换来
+// 会话不可用（连恢复命令都会被同一条兜底再拒一次）。
+function hasWriteSemantics(input) {
+  if (!input || typeof input !== 'object') return false;
+  if (input.tool_name === 'Bash') {
+    const toolInput = input.tool_input && typeof input.tool_input === 'object' ? input.tool_input : null;
+    return codexWriteTargetsFromCommand(toolInput ? toolInput.command : null).length > 0;
+  }
+  return toolFilePathFromHookInput(input) !== null;
+}
+
+// 根外写入的共同拦截报文：目标落在**别的 change 根**上时，判定根不是它——只拦
+// 解析出根的外来写（路径不落在任何根的形态由既有「项目根之外」关断处理，两者报文与恢复动作不同）。
+// 报文正文与恢复指引取自 change-root 的判定结果（判据单源：本文件不拼第二份措辞）。
+function blockForeignRootWrite(context) {
+  const reason = context.resolution.blockReason;
+  const foreign = context.resolution.writes.find((write) => write.code !== null && write.root !== null);
+  hookBlock(
+    'BLOCKED: ' + (reason === null ? '写入目标不在允许写根内' : reason.message),
+    '目标根: ' + (foreign === undefined ? '未解析' : foreign.root)
+      + '；允许写根: ' + String(context.resolution.allowedRoot)
+      + (reason === null ? '' : '\n' + reason.recovery),
+  );
+}
+
+// 隔离区里的 worktree **自带 state** 时的拦截：只有无 state（agent 隔离区 / 未初始化的树）
+// 才走原隔离区放行；有 state 说明它是某个 change 的根，按 change 根判——不是放行面。
+function blockWorktreeChangeRoot(worktree, target) {
+  if (!worktree.readable) {
+    hookBlock(
+      'BLOCKED: 写入 "' + target + '" 所在 worktree "' + worktree.root + '" 的 state 读不出（'
+        + String(worktree.detail) + '）——无法判定它是不是 change 根，停',
+      '恢复: 先备份并修复该 worktree 的 .flow-comet/flow-comet-state.json，或删掉残留树后重试；隔离区放行只对无 state 的隔离区生效',
+    );
+  }
+  hookBlock(
+    'BLOCKED: 写入 "' + target + '" 位于 worktree "' + worktree.root + '"——该 worktree 有自己的 state（activeChange = '
+      + String(worktree.activeChange === null ? '无' : worktree.activeChange) + '，status = ' + String(worktree.status === null ? '缺' : worktree.status)
+      + '），按 change 根判，不是隔离区放行面',
+    '恢复: 该目录是一棵 change 树——在它自己的根内用相对路径判定；或先在入口声明目标 change 的 claim（' + CLAIM_MARKER_USAGE + '）再重试',
+  );
+}
+
+// 目标所在的最近根的 state 形态（隔离区 carve-out 用）：文件不存在 → 无 state（agent 隔离区）；
+// 存在但读不出 → 不可判定（调用方停，不按隔离区放行）。
+async function agentWorktreeChangeState(root, targetRel) {
+  const absolute = path.resolve(root, targetRel);
+  const found = findRootFromPath(path.dirname(absolute));
+  if (found === null || sameRootPath(found.root, root)) return { hasState: false };
+  const read = await rootStateRead(found.root);
+  if (!read.present) return { hasState: false, root: found.root };
+  if (!read.readable) return { hasState: true, readable: false, root: found.root, detail: read.detail };
+  const state = read.state;
+  return {
+    hasState: true,
+    readable: true,
+    root: found.root,
+    activeChange: typeof state.activeChange === 'string' && state.activeChange.trim() !== '' ? state.activeChange.trim() : null,
+    status: typeof state.status === 'string' ? state.status : null,
+  };
+}
+
+// 交接模式：项目级**共享文件集**的写面由交接锁的持有者独占——锁落在交接目标根（阶段 2 = 主仓），
+// 并行的另一个会话才看得到；判定只覆盖共享集，非共享写照旧走节点白名单（共享放行不扩任何节点白名单，
+// 两套判据不交叉）。
+// 判据只看**锁**（不看自己有没有 claim）：交接目标根上的锁是并行会话唯一共享的归属事实——没有 claim
+// 的会话（主仓里正跑另一个 change 的 A）也必须看见它，否则 A 的共享写会直接改坏 B 的交接。claim 只
+// 负责说明「我是谁、目标根在哪」；交接结束但锁残留时，判据仍按锁的形态给停因，而不是按 claim 猜。
+// 返回 null = 不适用（非共享文件 / 无锁）→ 调用方继续走既有判据；{ allow: true } = 持有者写共享集；
+// 其余 = 拦截报文（别人在交接中 / 锁不可判定）。
+async function handoverWriteVerdict(context, targetRel) {
+  if (typeof targetRel !== 'string' || targetRel === '') return null;
+  const seed = await context.seedListRead();
+  const seedProblem = seed.problems.length > 0 ? seed.problems.map((item) => item.message).join('；') : null;
+  let shared = false;
+  try {
+    shared = isSharedProjectPath(targetRel, { seedList: seed.list });
+  } catch {
+    shared = false; // 形态非法（绝对路径 / ..）由既有判据拦，不在这里当共享
+  }
+  if (!shared) return null;
+  const lockRead = await context.handoverLockRead();
+  if (lockRead.state === 'absent') return null; // 交接未开始 / 已结束：共享写回到节点白名单
+  if (lockRead.state !== 'valid') {
+    return {
+      headline: 'BLOCKED: 交接锁不可判定（' + lockRead.state + '）——共享文件 "' + targetRel + '" 的归属无从确认'
+        + (lockRead.problems.length > 0 ? '（' + lockRead.problems.map((item) => item.message).join('；') + '）' : ''),
+      detail: '恢复: 交接锁在 ' + context.root + '；重新执行 handover begin 接管（过期/死 pid 可恢复）后再写共享文件',
+    };
+  }
+  const holder = normalizeSessionId(lockRead.lock && lockRead.lock.sessionId);
+  if (holder !== null && context.sessionId !== null && holder === context.sessionId) return { allow: true };
+  return {
+    headline: 'BLOCKED: 交接进行中（持有者会话 ' + String(holder) + '，change ' + String(lockRead.lock.change)
+      + '）——共享文件 "' + targetRel + '" 暂由交接方独占',
+    detail: '恢复: 等交接方 handover end（或锁过期）后重试；不要并发写共享项目级文件'
+      + (seedProblem === null ? '' : '；另：' + seedProblem),
+  };
 }
 
 // 盘符根拼写归一（单一实现——只由下方写入目标解析消费，不得在别处再写一份同义归一）。
@@ -1266,13 +1613,13 @@ function protectedCandidateTargets(input) {
 }
 
 // 声明化写入白名单：协议 writeWhitelist（节点 id → 路径前缀数组）优先；
-// 协议读取/解析失败或未声明 writeWhitelist 时静默回退缺省表（fail-closed，不 throw、不阻断 hook 主体流程——
-// 与 state 读取失败放行不同：白名单缺失会出洞，缺省表是最小安全兜底）
+// 未声明 writeWhitelist 时静默回退缺省表（fail-closed，不 throw、不阻断 hook 主体流程——
+// 与 state 读取失败放行不同：白名单缺失会出洞，缺省表是最小安全兜底）。
+// 协议由 main 在**解析后的根**上读一次并传入（根 = 树时读树内协议；本函数不再自己读第二份）。
 // execute 收窄为通用规则：无论 execute 来自缺省还是协议，subagent 模式一律收窄为 ['.specs/']（协调者只写工件），
 // direct 模式用声明/缺省值（缺省 direct 允许所有 = 主代理直写源码）
-async function resolvePhaseWriteWhitelist(executionMode) {
+function resolvePhaseWriteWhitelist(executionMode, protocol) {
   try {
-    const protocol = await readProtocolFile(runRoot, protocolPath);
     validateProtocolSchema(protocol);
     const declared = parseProtocolWriteWhitelist(protocol);
     if (declared !== null) {
@@ -1308,44 +1655,21 @@ async function resolvePhaseWriteWhitelist(executionMode) {
   };
 }
 
+// 根上下文失败 → 收口到兜底处理（同一报文体例）：拦截报文取单一判据来源的措辞（change-root / claim
+// 读取器），「有无写入语义」决定拦还是降级放行（见 main().catch）。
+function rootContextFailure(context) {
+  const headline = typeof context.headline === 'string' ? context.headline : 'BLOCKED: 守卫无法解析本次调用的 change 根';
+  const detail = typeof context.detail === 'string'
+    ? context.detail
+    : '恢复: 确认目标 change 的 claim / 根内 state 与安装面完好后重试';
+  const error = new Error(headline.replace(/^BLOCKED: /u, ''));
+  error.hookHeadline = headline;
+  error.hookDetail = detail;
+  return error;
+}
+
 async function main() {
-  const protocol = await readProtocolFile(runRoot, protocolPath);
-  validateProtocolSchema(protocol);
-  const nodes = route(protocol);
-  if (nodes.length === 0) {
-    throw new Error('workflow protocol has no enabled nodes');
-  }
-  // Phase 写入控制：按运行时状态文件的 currentNode 检查写入目标是否在白名单内
-  // state 文件读取失败时不阻断（state 可能不存在），继续执行后续安全检查
-  // 机器状态文件的绝对路径（读取与保护集共用本表达式——各处不得再拼一遍）
-  const stateFileAbsolute = path.join(runRoot, ...STATE_FILE_REL.split('/'));
-  let currentNode = null;
-  let executionMode = 'subagent';
-  let activeChange = null;
-  let workflowStatus = null;
-  try {
-    const stateContent = await fs.readFile(stateFileAbsolute, 'utf8');
-    const state = JSON.parse(stateContent);
-    currentNode = state.currentNode;
-    executionMode = state.executionMode ?? 'subagent';
-    activeChange = state.activeChange ?? null;
-    workflowStatus = state.status ?? null;
-  } catch {}
-
-  // 白名单声明化：协议 writeWhitelist 优先（节点 id → 路径前缀数组），缺失/读取失败时静默回退缺省表（fail-closed）
-  // execute 收窄规则对缺省/声明表同样生效（subagent → ['.specs/'] 协调者；direct → 声明/缺省值）
-  const { whitelist: PHASE_WRITE_WHITELIST, declared } = await resolvePhaseWriteWhitelist(executionMode);
-
-  // KI 相位门的相位上下文（单一构造点）：两条通道共用这一份；allowedPrefixes 只服务报文，
-  // 判据不读它（判据见 enforceKnownIssuesPhaseGate）。
-  const knownIssuesPhase = {
-    node: typeof currentNode === 'string' && currentNode !== '' ? currentNode : null,
-    activeChange:
-      typeof activeChange === 'string' && activeChange.trim() !== '' ? activeChange.trim() : null,
-    completed: workflowStatus === 'completed',
-    allowedPrefixes: PHASE_WRITE_WHITELIST[currentNode] ?? null,
-  };
-
+  // stdin 单次读（见 readHookInput）：载荷是本次判定的唯一输入面——身份、目标、会话 id 都从这里取一次。
   const hookInput = await readHookInput();
 
   // ── ①【ADR-014 决策 2·3】身份短路：身份判据**先于**路径判据求值 ──────────────────────
@@ -1360,10 +1684,63 @@ async function main() {
   // 顺序锚（AC-4 ②）：身份在场 + 目标在 runRoot 之外 ⇒ 放行；顺序若反转（先解析路径）必 BLOCK。
   // 放行覆盖「手工 worktree / 独立工作区」形态：路径判定在平台载荷 cwd ≠ 实际工作目录时不可用
   // （交互式真机探针实证），故身份通道不以路径为前置。
+  // 身份通道也要知道「当前根」：最小保护集只保护**解析后的当前根**的 state / 协议（别的根的控制面
+  // 不在保护集里——跨根写由 write_files 声明与提交子集后校验覆盖，不加第二层）。根解析失败时退回
+  // 会话根（与旧实现的模块加载根同语义），不新增拦截。
   if (subagentIdentity(hookInput)) {
+    await establishGuardRootForIdentity(hookInput);
+    // 协议可读性沿用既有性质：判定面（协议 / state）不可得时**一律**拦，不因身份在场而放宽——
+    // 否则「协议装坏了」这条失败路径会变成子代理可写任意路径（旧实现在身份判据之前就读协议，
+    // 同一条失败路径同样落到兜底拦截；这里保持同一方向，不新增 fail-open 面）。
+    validateProtocolSchema(await readProtocolFile(runRoot, protocolPath));
     await enforceMinimalProtectionSet(hookInput);
     hookOk('(subagent identity)');
     return;
+  }
+
+  // ── ② 根解析（本次调用的 change 根）→ 根内协议 → 根内相位状态 ───────────────────────────
+  // 失败即停（有无写入语义由兜底判据决定拦还是降级）：协议 / 状态 / claim 任一不可得，就没有可判的
+  // 对象，按会话根猜就是判错根。
+  const context = await establishGuardRoot(hookInput);
+  if (!context.ok) throw rootContextFailure(context);
+
+  const protocol = await readProtocolFile(runRoot, protocolPath);
+  validateProtocolSchema(protocol);
+  const nodes = route(protocol);
+  if (nodes.length === 0) {
+    throw new Error('workflow protocol has no enabled nodes');
+  }
+  // Phase 写入控制：按**解析后根**内运行时状态文件的 currentNode 检查写入目标是否在白名单内。
+  // 状态文件读不出时不阻断（与既有读法同语义：state 可能不存在 / 损坏），继续执行后续安全检查。
+  // 机器状态文件的绝对路径（读取与保护集共用本表达式——各处不得再拼一遍）。
+  const stateFileAbsolute = path.join(runRoot, ...STATE_FILE_REL.split('/'));
+  const phaseState = context.phaseRead.readable ? context.phaseRead.state : null;
+  const currentNode = phaseState ? phaseState.currentNode : null;
+  const executionMode = phaseState ? (phaseState.executionMode ?? 'subagent') : 'subagent';
+  const activeChange = phaseState ? (phaseState.activeChange ?? null) : null;
+  const workflowStatus = phaseState ? (phaseState.status ?? null) : null;
+
+  // 白名单声明化：协议 writeWhitelist 优先（节点 id → 路径前缀数组），未声明时静默回退缺省表（fail-closed）
+  // execute 收窄规则对缺省/声明表同样生效（subagent → ['.specs/'] 协调者；direct → 声明/缺省值）
+  const { whitelist: PHASE_WRITE_WHITELIST, declared } = resolvePhaseWriteWhitelist(executionMode, protocol);
+
+  // KI 相位门的相位上下文（单一构造点）：两条通道共用这一份；allowedPrefixes 只服务报文，
+  // 判据不读它（判据见 enforceKnownIssuesPhaseGate）。
+  const knownIssuesPhase = {
+    node: typeof currentNode === 'string' && currentNode !== '' ? currentNode : null,
+    activeChange:
+      typeof activeChange === 'string' && activeChange.trim() !== '' ? activeChange.trim() : null,
+    completed: workflowStatus === 'completed',
+    allowedPrefixes: PHASE_WRITE_WHITELIST[currentNode] ?? null,
+  };
+
+  // ── ①' 写入目标根 ≠ 允许写根（claim.root 与「别的 change 根」）──────────────────────────────
+  // change-root 已按「写入目标根 vs 允许写根」逐个判过：目标落在**别的 change 根**上（含 claim.root
+  // 不是它的情形）即根外。只拦解析出根的外来写——路径不落在任何根的形态由既有「项目根之外」关断
+  // 处理（两者报文与恢复动作不同）。空闲（无目标 change）时 change-root 不给写入裁决。
+  if (context.resolution.blocked
+    && context.resolution.writes.some((write) => write.code !== null && write.root !== null)) {
+    blockForeignRootWrite(context);
   }
 
   const fileTarget = await fileWriteTargetFromHookInput(hookInput);
@@ -1414,9 +1791,19 @@ async function main() {
         // KI 相位门（两通道同判之一）：在 resolveWriteTarget 与 state/protocol/链接检查之后、
         // 隔离区早退与相位白名单之前——两处早退都不得豁免它（否则同一 KI 换个工具/换个目录就能写）。
         await enforceKnownIssuesPhaseGate(resolvedTarget, knownIssuesPhase);
+        // 交接模式：共享文件集的写面由交接锁持有者独占——持有者放行（这是交接模式这条判据的
+        // 放行面，不是节点白名单的放宽），别的会话在交接中写共享文件即拦（AC-11 不丢更新）。
+        const handover = await handoverWriteVerdict(context, targetRel);
+        if (handover !== null) {
+          if (handover.allow === true) continue;
+          hookBlock(handover.headline, handover.detail);
+        }
         // worktree 隔离区放行(与 file_path 判定共用同一判定——同路径同结论);
-        // 放行前置 = 物理包含性(词法命中但真实落点在区外 → 拒,不放行)
+        // 放行前置 = 该 worktree 自己没有 state（有 state 说明它是某 change 的根，按 change 根判）
+        // + 物理包含性(词法命中但真实落点在区外 → 拒,不放行)
         if (targetRel !== null && isInsideAgentWorktree(targetRel)) {
+          const worktreeState = await agentWorktreeChangeState(context.root, targetRel);
+          if (worktreeState.hasState) blockWorktreeChangeRoot(worktreeState, t);
           if (await agentWorktreeWriteStaysIsolated(targetRel)) continue;
           hookBlock(
             `BLOCKED: 命令写入 "${t}" 位于 worktree 隔离区但物理落点在区外（符号链接/junction 穿越）`,
@@ -1472,11 +1859,25 @@ async function main() {
   // 调用同一判据（不写第二份），隔离区早退与白名单前缀因此都豁免不了它。
   await enforceKnownIssuesPhaseGate(fileTarget, knownIssuesPhase);
 
+  // ── 交接模式（两通道同判）──────────────────────────────────────────────────
+  // 与上方 Bash 分支同一判据（不写第二份）：持有者写共享集放行，别的会话在交接中写共享文件即拦。
+  // 共享放行只跳过**节点白名单**这一条判据（交接模式是独立判据，不扩任何节点白名单）；保护集、
+  // 链接拒绝、KI 门已在它之前判完。空闲（无 state / 无 activeChange / completed）不进入——与既有
+  // 空闲语义逐条对齐（锁的残留由 handover 命令清理，守卫不替它裁决）。
+  const fileHandover = currentNode === null ? null : await handoverWriteVerdict(context, target);
+  if (fileHandover !== null && fileHandover.allow !== true) {
+    hookBlock(fileHandover.headline, fileHandover.detail);
+  }
+  const sharedWriteAllowed = fileHandover !== null && fileHandover.allow === true;
+
   // ── worktree 隔离区放行（CC Agent isolation:"worktree"）────────────────────
   // 判定实现见 isInsideAgentWorktree + agentWorktreeWriteStaysIsolated（与上方 Bash 命令写入
-  // 判定共用——同一路径不因工具而异）；词法命中但物理落点在区外 → 拒（fail-closed）。
+  // 判定共用——同一路径不因工具而异）；放行前置是该 worktree **自己没有 state**（有 state
+  // 说明它是某 change 的根，按 change 根判），且物理落点仍在区内；词法命中但物理落点在区外 → 拒。
   // 空闲态不进入：隔离区放行与它的穿越拒绝都只在活跃流程生效（空闲放行语义；与 Bash 分支逐条对齐）。
-  if (currentNode && isInsideAgentWorktree(target)) {
+  if (!sharedWriteAllowed && currentNode && isInsideAgentWorktree(target)) {
+    const worktreeState = await agentWorktreeChangeState(context.root, target);
+    if (worktreeState.hasState) blockWorktreeChangeRoot(worktreeState, target);
     if (!(await agentWorktreeWriteStaysIsolated(target))) {
       hookBlock(
         `BLOCKED: 写入 "${target}" 位于 worktree 隔离区但物理落点在区外（符号链接/junction 穿越）`,
@@ -1499,7 +1900,8 @@ async function main() {
     );
   }
 
-  if (currentNode && target) {
+  // 交接模式已放行的共享写跳过节点白名单（同上：独立判据，不放宽白名单本身）。
+  if (!sharedWriteAllowed && currentNode && target) {
     const whitelist = PHASE_WRITE_WHITELIST[currentNode];
     if (whitelist) {
       const allowed = targetAllowed(target, whitelist, activeChange);
@@ -1567,27 +1969,19 @@ main().catch(async (error) => {
   // 都被拒——而报文给出的恢复命令（prepare-env / workflow-state）本身也是 Bash 调用，会被同一条
   // 兜底再拒一次，恢复路径被自己堵死。判据与既有「未命中写入模式 = 无写入语义，放行」同源：
   // 拿不到写入目标就没有可判的对象，阻塞换不来安全性，只换来会话不可用。
-  let hasWriteSemantics = false;
-  try {
-    const input = await readHookInput();
-    if (input && typeof input === 'object') {
-      if (input.tool_name === 'Bash') {
-        const command = input.tool_input && typeof input.tool_input === 'object' ? input.tool_input.command : null;
-        hasWriteSemantics = codexWriteTargetsFromCommand(command).length > 0;
-      } else {
-        hasWriteSemantics = toolFilePathFromHookInput(input) !== null;
-      }
-    }
-  } catch {
-    hasWriteSemantics = true; // 读不出来就按有写入语义处理（保守）
-  }
-  if (!hasWriteSemantics) {
+  // 写入语义用**已读**的载荷判（单次读：不再从已读空的 stdin 里取第二遍——那会把「有写入」误判成
+  // 「无写入」而静默放行）。读失败（hookInputRead=false）时按有写入语义处理（保守）。
+  const hasWrite = hookInputRead ? hasWriteSemantics(hookInputCache) : true;
+  if (!hasWrite) {
     console.error('DEGRADED: 守卫无法完成判定（' + detail + '）——本次调用没有写入目标，放行；写入仍会被拦，直到协议/状态修好');
     hookOk('(guard degraded: no write target)');
     return;
   }
+  // 根上下文失败自带点名报文（claim / 根 / 协议各说各的恢复动作）；其余失败用既有通用措辞。
   hookBlock(
-    'BLOCKED: 守卫无法完成判定（' + detail + '）',
-    '恢复: 确认本次运行使用的协议文件（技能包 reference/workflow-protocol.json，或 FLOW_COMET_PROTOCOL 指定的文件）与 .flow-comet/flow-comet-state.json 完好；必要时重跑安装器（prepare-env）修复技能副本，或用 workflow-state.mjs 修复状态。若恢复命令本身也被拒，先在 agent 会话之外的终端执行',
+    typeof error.hookHeadline === 'string' ? error.hookHeadline : 'BLOCKED: 守卫无法完成判定（' + detail + '）',
+    typeof error.hookDetail === 'string'
+      ? error.hookDetail
+      : '恢复: 确认本次运行使用的协议文件（技能包 reference/workflow-protocol.json，或 FLOW_COMET_PROTOCOL 指定的文件）与 .flow-comet/flow-comet-state.json 完好；必要时重跑安装器（prepare-env）修复技能副本，或用 workflow-state.mjs 修复状态。若恢复命令本身也被拒，先在 agent 会话之外的终端执行',
   );
 });
