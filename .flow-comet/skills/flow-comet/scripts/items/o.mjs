@@ -7,9 +7,10 @@
 // （change-tree / change-handback / workflow-state / workflow-guard / comet-hook-guard），
 // 夹具只铺前提（git 仓库与工作树、树内 state 与协议副本、claim / 交接锁文件、备份目录）。
 //
-// 未覆盖（如实标注，不冒充通过）：claim 文件与交接锁的**写入口**（入口 marker 落盘、handover
-// begin/end 的相位切换与 TTL / 死 pid 接管）不在本组条目的覆盖面内——本组只验证消费侧
-// （夹具造 claim / 锁 → 真跑守卫、状态命令、备份清理）。写出面的覆盖由承接任务补。
+// 覆盖面：消费侧（夹具造 claim / 锁 → 真跑守卫、状态命令、备份清理）与写入口（命令里带
+// 入口 claim / handover marker → 守卫按平台会话 id 落盘 claim / 抢放交接锁）都在本组条目的
+// 真实序列里；交接锁的归属只看会话 id（pid / host 只作诊断），同会话在任何可判态都能继续与
+// end 清锁，他人有效持有要停，过期可由本会话 begin 接管——这些语义只在 O3 / O11 断言。
 
 import fs from 'fs';
 import path from 'path';
@@ -568,6 +569,133 @@ const RAW_ENTRIES = [
       const outside = await call('Write', { file_path: path.join(longTmp, 'outside-note.md') });
       assertTrue(!outside.usedNext, '根外写入应被包含性拦下');
       assertOut({ status: 0, output: outside.reason }, '不在项目根');
+    },
+  },
+  {
+    name: 'O10 入口 claim 声明：命令里带 marker 才落盘 / 无 marker 零写入 / 相对根与会话 id 缺失拦 / 换 change 拦',
+    run: (dir) => {
+      const project = path.join(dir, 'marker');
+      initRepo(project, 'dev');
+      writeFile(project, 'README.md', '# fixture\n');
+      commitAll(project);
+      writeGuardProtocol(project);
+      // 主仓里跑着另一个 change；B 的目标 change 只活在树里（claim 就是这条归属的唯一依据）。
+      writeState(project, {
+        activeChange: 'other', currentNode: 'subagent-execute', status: 'running',
+        completedNodes: [], enteredNodes: ['subagent-execute'], executionMode: 'subagent',
+      });
+      const tree = treePathFor(project, CHANGE_ID);
+      writeTreeState(tree, {
+        activeChange: CHANGE_ID, currentNode: 'execute', executionMode: 'direct', status: 'running',
+        completedNodes: [], enteredNodes: ['execute'],
+      });
+      writePlatformProtocol(tree);
+      const bash = (command, sessionId) => runHookGuard(project, { tool_name: 'Bash', tool_input: { command }, session_id: sessionId });
+      const claimFile = claimPathFor(project, 'session-b');
+
+      // 无 marker：零写入、零事实行（判定链与既有行为一致）。
+      const plain = bash('git status', 'session-b');
+      assertExit(plain, 0);
+      assertNotOut(plain, 'CLAIM:');
+      assertTrue(!fs.existsSync(claimFile), '没有 marker 的调用不应写 claim');
+
+      // 带 marker：先落盘，再按刚写下的事实判同一行里的写入（主仓源码在 claim 根之外 → 拦）。
+      const declared = bash('claim ' + CHANGE_ID + ' --root "' + tree + '" && echo x > "' + path.join(project, 'src', 'bad.mjs') + '"', 'session-b');
+      assertExit(declared, 2);
+      assertOut(declared, 'CLAIM: 已写会话 claim —— change=' + CHANGE_ID + '，root=' + tree + '，phase=tree');
+      assertOut(declared, '写入目标不在允许写根内');
+      assertOut(declared, '允许写根 ' + tree);
+      const written = JSON.parse(readText(claimFile));
+      if (written.change !== CHANGE_ID || written.root !== tree || written.phase !== 'tree') {
+        throw new Error('claim 落盘内容不符：' + JSON.stringify(written));
+      }
+
+      const relativeRoot = bash('claim ' + CHANGE_ID + ' --root src', 'session-a');
+      assertExit(relativeRoot, 2);
+      assertOut(relativeRoot, '入口 claim marker 不可用');
+      assertOut(relativeRoot, '--root 必须是绝对路径');
+
+      const noSession = runHookGuard(project, { tool_name: 'Bash', tool_input: { command: 'claim ' + CHANGE_ID + ' --root "' + tree + '"' } }, { FLOW_COMET_SESSION_ID: '' });
+      assertExit(noSession, 2);
+      assertOut(noSession, '拿不到平台会话 id');
+      assertOut(noSession, '未落盘');
+
+      const otherChange = bash('claim other --root "' + tree + '"', 'session-b');
+      assertExit(otherChange, 2);
+      assertOut(otherChange, '已绑定 change ' + CHANGE_ID);
+      assertOut(otherChange, '一个会话只做一个 change');
+      if (JSON.parse(readText(claimFile)).change !== CHANGE_ID) throw new Error('换 change 的声明改写了既有 claim');
+
+      // 恢复：同一个会话重新声明自己的 change → 落盘成功。
+      const recovered = bash('claim ' + CHANGE_ID + ' --root "' + tree + '"', 'session-b');
+      assertExit(recovered, 0);
+      assertOut(recovered, 'CLAIM: 已写会话 claim');
+    },
+  },
+
+  {
+    name: 'O11 交接相位：begin 抢锁与端到端报文 / 交接中入口声明不许退回 / 他人 begin 被拒 / end 清锁清 claim',
+    run: (dir) => {
+      const project = path.join(dir, 'handover');
+      initRepo(project, 'dev');
+      writeFile(project, 'README.md', '# fixture\n');
+      commitAll(project);
+      writeGuardProtocol(project);
+      writeChangeArtifactDir(project);
+      writeState(project, {
+        activeChange: CHANGE_ID, currentNode: 'subagent-execute', status: 'running',
+        completedNodes: ['open', 'design', 'plan', 'execute'], enteredNodes: ['open', 'design', 'plan', 'execute', 'subagent-execute'],
+        executionMode: 'subagent',
+      });
+      const tree = treePathFor(project, CHANGE_ID);
+      writeTreeState(tree, { activeChange: CHANGE_ID, status: 'completed', completedNodes: ['open', 'design', 'plan', 'execute', 'review', 'verify', 'archive'] });
+      writePlatformProtocol(tree);
+      const bash = (command, sessionId) => runHookGuard(project, { tool_name: 'Bash', tool_input: { command }, session_id: sessionId });
+      const claimFile = claimPathFor(project, 'session-b');
+      const lockFile = handoverLockPath(project);
+      const sharedWrite = (sessionId) => runHookGuard(project, { tool_name: 'Write', tool_input: { file_path: path.join(project, 'CHANGELOG.md') }, session_id: sessionId });
+
+      assertExit(bash('claim ' + CHANGE_ID + ' --root "' + tree + '"', 'session-b'), 0);
+
+      // begin：claim 相位切到 handover、锁落在交接目标根（主仓），端到端报文可核对。
+      const begin = bash('handover begin --root "' + project + '"', 'session-b');
+      assertExit(begin, 0);
+      assertOut(begin, 'HANDOVER: 已开始交接 —— change=' + CHANGE_ID + '，root=' + project + '，phase=handover');
+      assertOut(begin, '锁 ' + lockFile);
+      assertTrue(fs.existsSync(lockFile), '交接锁未落在交接目标根');
+      const claim = JSON.parse(readText(claimFile));
+      if (claim.phase !== 'handover' || claim.root !== project) throw new Error('begin 后 claim 相位 / 根不符：' + JSON.stringify(claim));
+
+      // 交接中：持有者写共享集放行；别的会话写共享集被锁停；入口声明不能把相位退回 tree。
+      const holder = sharedWrite('session-b');
+      assertExit(holder, 0);
+      assertOut(holder, 'workflow-hook-guard-ok');
+      const other = sharedWrite('session-a');
+      assertExit(other, 2);
+      assertOut(other, '交接进行中（持有者会话 session-b，change ' + CHANGE_ID);
+      assertOut(other, '共享文件 "CHANGELOG.md" 暂由交接方独占');
+      const backToTree = bash('claim ' + CHANGE_ID + ' --root "' + tree + '"', 'session-b');
+      assertExit(backToTree, 2);
+      assertOut(backToTree, '不能把相位退回 tree');
+      assertOut(backToTree, 'handover end --root ' + project);
+
+      // 别的会话抢锁：先声明自己的 claim，再 begin → 被持有者与到期时刻挡住。
+      assertExit(bash('claim ' + CHANGE_ID + ' --root "' + tree + '"', 'session-c'), 0);
+      const stolen = bash('handover begin --root "' + project + '"', 'session-c');
+      assertExit(stolen, 2);
+      assertOut(stolen, '交接 begin 被拒');
+      assertOut(stolen, '交接锁已被会话 session-b 持有');
+      if (JSON.parse(readText(claimPathFor(project, 'session-c'))).phase !== 'tree') throw new Error('被拒的 begin 改了别人的 claim 相位');
+
+      // end：释放锁、清 claim，状态命令回到「无交接锁」。
+      const end = bash('handover end --root "' + project + '"', 'session-b');
+      assertExit(end, 0);
+      assertOut(end, 'HANDOVER: 已结束交接 —— 释放锁=是，清除 claim=是');
+      assertTrue(!fs.existsSync(lockFile), 'end 后交接锁仍在');
+      assertTrue(!fs.existsSync(claimFile), 'end 后 claim 仍在');
+      const status = runCli(STATE_SCRIPT, ['status'], project, { FLOW_COMET_RUN_ROOT: project, FLOW_COMET_PROTOCOL: path.join(project, 'reference', 'workflow-protocol.json') });
+      assertExit(status, 0);
+      assertOut(status, 'HANDOVER: 无交接锁');
     },
   },
 ];
