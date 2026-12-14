@@ -22,6 +22,20 @@
 >
 > **未覆盖清单（显式标注，不得写成已支持）**：判级列为 **未覆盖** 的两项（Codex 桌面端 `26.1123.92249` 未探测 · dsh 实验 worktree 未跑真实会话）之外，Claude Code 主会话「`cd` 后 hook `cwd` 不变」只按 `ADR-028` 记录引用——仓库没有原始探针日志，不写成已实测；非 Windows 环境 / 非 `bypassPermissions` 权限模式等限定形态见下方「已知边界」段。
 
+### dsh 会话内运行时事实（本机取证 · 2026-12-14 · dsh `0.3.0-rc.1`）
+
+> **口径同三态**：下表五条都在**真实 dsh 会话内**实测（headless 会话 · 会话 cwd = 目标工作树根 · 命令经会话内 pwsh 工具执行），与上表并列；**换 surface 或换版本必须重测**，不得外推。**未覆盖 ≠ 已验证**。
+>
+> | surface | 本机实测版本 | 实测事实 | 判级 |
+> |---|---|---|---|
+> | dsh 会话内 · 分支类判定 | **0.3.0-rc.1** | 会话内起 `git` 子进程返回 **`EPERM`**（守卫侧报文 `spawnSync git EPERM`）；`workflow-state status` 随之显示 `BRANCH: none` / `branchMode=false`，而宿主侧（会话外）读同一份 state 为 `branchMode: true` 与正确分支名。⇒ **归档分支门在该形态下失明**——这是**环境面边界**（沙箱不允许会话内起 `git`），**不是门禁缺陷**：门判据未变，只是会话内取不到分支信息；需要分支证据时在**会话外**复核 | **证实**（会话内形态） |
+> | dsh 会话内 · 验证命令执行 | **0.3.0-rc.1** | 同一沙箱限制也命中 verify 的真实执行：先打印 `VERIFY-DEGRADED: <验证命令>（沙箱管道受限，以 inherit 重试）`，再以 `stdio: inherit` 重试同一命令并成功（退出码 0，**未误判为失败**）。属**既有降级机制**（捕获后继承 stdio 重试）的实测形态，本条不改其语义 | **证实** |
+> | dsh 会话内 · `record` 传参 | **0.3.0-rc.1** | `workflow-state.mjs record` 的**内联 JSON** 在 Windows 传参链路上**被剥掉引号**，判为 `payload looks like an object literal but is not valid JSON`（长度差值恰为被剥掉的引号数）⇒ 会话内写记录一律用 `--json-file <路径>`（该路径须在 run root 内） | **证实** |
+> | dsh 会话内 · 委派任务文本 | **0.3.0-rc.1** | dsh 的 **task 文本里双引号同样会被剥离**（子代理只收到无引号版本，按目标语言语法自行补回）⇒ 构造委派 prompt / 任务文本**不得依赖引号转义**：代码片段以文件传递，或写成不依赖引号的形态 | **证实** |
+> | dsh 会话内 · design 适用性门 | **0.3.0-rc.1** | CHANGE.md「视觉调性」段内的「不适用」须成**结构形态**（独立行 / 行首 / 适用性类标签的字段值位），散文式「不涉及视觉调性」不计，design 出口即 BLOCKED；判据的唯一权威仍是 `flow-comet-ui-design` 册。**非 dsh 专属**：这是引擎的适用性判定口径，在此记录是因为该形态在 dsh 会话内踩到 | **证实**（引擎判定口径） |
+>
+> **未覆盖（不得写成已支持）**：上表只覆盖 **Windows + headless dsh 会话 + 该版本**；交互式会话形态、「会话内可正常起 `git`」的其它版本、非 Windows 环境**均未覆盖**——不得据此说「该 surface 已支持分支门」或「`record` 可直接传内联 JSON」。
+
 ## Codex 平台事实与当前支持面
 
 > **Codex 平台事实与 flow-comet 当前支持面（2026-09-30 记录）**：**平台事实**——Codex 的常规用法是交互式 CLI（`codex` 无子命令）与会话内 agent，`codex exec` 只是 headless 子面；原生多代理 `multi_agent` 为 stable、默认启用（`codex features list` 可查），本机真实交互式会话日志中记录到 `spawn_agent` / `wait_agent` / `close_agent` 的实际调用——因此「Codex 不能委派 / 不使用并行委托」**不是平台事实**。**已关闭的机制缺口**——本节点此前记录「原生子代理形态未被守卫 / 白名单 / 隔离模型覆盖」的**机制缺口**，已由身份分派（载荷 `agent_id`）关闭：**三平台均可并行委派，差异只在谁建树**（Codex 无自动建树、默认共享工作区）；headless 子面实测见下（仅 `codex exec`，不得外推）。
