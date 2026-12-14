@@ -595,7 +595,7 @@ function surfaceLines(root) {
   return lines;
 }
 
-// 交接锁与共享集：锁的状态由 claim 模块判（过期 / 持有进程不在都是「文件在场且不可用」，不是没锁），
+// 交接锁与共享集：锁的状态由 claim 模块判（过期即「文件在场但归属已失效」——判据是会话 id 与 30 分钟活动窗口，不是进程存活），
 // 本段只把它说成人话；共享集条目数取自同一常量。
 async function handoverLines(root) {
   const sharedFiles = SHARED_FILE_FACE.files.length;

@@ -1162,7 +1162,7 @@ async function writeEntryHandover(marker, sessionRoot, sessionId) {
   if (!result.ok) {
     hookBlock(
       'BLOCKED: 交接 ' + marker.action + ' 被拒——' + result.problems.map((item) => item.message).join('；'),
-      '恢复: 按上面的停因处理（锁 30 分钟过期 / 持有进程已死可接管）后重试: ' + markerLine,
+      '恢复: 按上面的停因处理（锁由会话持有，持有者 30 分钟无活动后才过期、才可接管）后重试: ' + markerLine,
     );
   }
   if (marker.action === 'begin') {

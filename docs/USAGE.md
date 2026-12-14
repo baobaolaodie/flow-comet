@@ -33,7 +33,7 @@ A change has a **root**: the directory that holds its state file, its artifacts 
 
 You do not have to change directory for this: stay in the session you have and pass absolute paths. `status` prints the target change, the root it resolved and the directory the command ran in; `next` prints the command to continue with.
 
-When a second change has to run while one is already in flight in the same checkout, name a **worktree** in the entry line — `/flow-comet 使用worktree：…`（中文）, or the same request in words. The tree is built before `init`, from the project's default branch and with the project's branch prefix:
+When a second change has to run while one is already in flight in the same checkout, name a **worktree** in the entry line — say that this change should run in a worktree of its own, or simply put the same request in ordinary words. The tree is built before `init`, from the project's default branch and with the project's branch prefix:
 
 | Platform | Tree location | Installed into the tree |
 |---|---|---|
