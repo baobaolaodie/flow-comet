@@ -1405,6 +1405,43 @@ export const ENTRIES = [
       assertTrue(entry.includes('建树用脚本') || entry.includes('change-tree.mjs'), '入口册应要求用脚本建树而不是手工 git worktree add');
       assertTrue(entry.includes('先定根') || entry.includes('根'), '入口册应把定根放在执行之前');
 
+      // 树内会话的入口分支：先判会话是否在树里，再按树自己的 state 收口（三子句各自取到它那一行再断判据——
+      // 抽掉任一句，或把「空 / 已完成」写成照跑，这里就红）。
+      const entryLines = entry.split('\n');
+      const entryBullet = (...tokens) => entryLines.find(
+        (line) => line.startsWith('- **') && tokens.every((token) => line.includes(token)),
+      );
+
+      const treeWithState = entryBullet('树里已有 state');
+      assertTrue(treeWithState !== undefined, '入口册应写明树内会话已有 state 时怎么定目标 change');
+      assertTrue(treeWithState.includes('activeChange'), '树里已有 state 应用其 activeChange 定目标 change');
+      assertTrue(!treeWithState.includes('停'), '已有 state 时不该停——树自己就能定出目标 change');
+
+      const treeStaleState = entryBullet('activeChange', '为空');
+      assertTrue(treeStaleState !== undefined, '入口册应写明 activeChange 为空或已完成时怎么办');
+      assertTrue(treeStaleState.includes('已完成'), '该子句应覆盖「已完成」而不只是「为空」');
+      assertTrue(treeStaleState.includes('停') && treeStaleState.includes('问'), 'activeChange 为空或已完成应停 / 问一次，不当成有 change');
+
+      const treeNoState = entryBullet('树里还没有 state');
+      assertTrue(treeNoState !== undefined, '入口册应写明树里还没有 state（建树后、init 前）时怎么办');
+      assertTrue(treeNoState.includes('停'), '树里还没有 state 应停，不猜一个 change 接着跑');
+      assertTrue(treeNoState.includes('主仓'), '该子句应指明由主仓会话完成 init');
+      assertTrue(treeNoState.includes('不在树里从头 init'), '该子句应明说不在树里从头 init');
+
+      // 三子句是入口节的判据，不能散到别处（Decision Core 之前）。
+      const decisionCore = entryLines.indexOf('## Decision Core');
+      assertTrue(decisionCore > 0, '入口册应有 Decision Core 一节（树内分支要落在入口节里）');
+      const beforeCore = [treeWithState, treeStaleState, treeNoState].every((line) => entryLines.indexOf(line) < decisionCore);
+      assertTrue(beforeCore, '树内会话的三子句应落在入口节里');
+
+      // 定根这一步先判会话是否在树里；否则「未带 + 空闲 → 主仓」会把树内会话吞掉。
+      const stepZero = entryLines.find((line) => line.startsWith('0. **先定根**'));
+      assertTrue(stepZero !== undefined, '入口册的自动节点检测应有「先定根」这一步');
+      assertTrue(
+        stepZero.includes('树里还没有 state') && stepZero.includes('activeChange'),
+        '定根要带树内 state 判据，否则未带 + 空闲会被判成在主仓跑',
+      );
+
       const execute = fs.readFileSync(path.join(SCRIPTS_DIR, '..', '..', 'flow-comet-execute', 'SKILL.md'), 'utf8');
       for (const token of ['绝对路径', '树内引擎副本', 'write_files', '不扩节点白名单']) {
         assertTrue(execute.includes(token), '执行册应写明 ' + token);

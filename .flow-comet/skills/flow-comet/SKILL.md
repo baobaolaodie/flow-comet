@@ -29,6 +29,12 @@ description: "Use when the user wants the flow-comet managed workflow for flow-k
 | `/flow-comet 实现需求：…` | 主仓**忙**：`state.activeChange` 非空且 `status !== 'completed'` | **问一次**是否用树（结构化提问工具；当前版本没有就退回文本提问 + 内联确认）。问不到就停——不默认并入主仓正在跑的那条线 |
 | `/flow-comet 实现需求：…` | 主仓**空闲**：无 `activeChange` 或已完成 | 在主仓跑，不建树 |
 
+**先判「会话是不是开在树里」，再套上表**：上表三行判的是**主仓会话**的入口；会话根或命令 cwd 落在树根里（`<平台目录>/worktrees/<change-id>`）就是**树内会话**，不套这三行——尤其「未带 + 主仓空闲 → 在主仓跑」对树内会话是误判（树里跑的不是主仓那条线）。树内会话按**树自己的 state** 收口：
+
+- **树里已有 state** → 用其 `activeChange` 定目标 change（一棵树一个 change），不再问一次。
+- **`activeChange` 为空、或状态已完成** → **停 / 问一次**（按下面「用户决策」分类），不当成有 change、不接着往下推。
+- **树里还没有 state**（建树后、`init` 前）→ **停**：由**主仓会话**按本节下文（先定 change-id、再建树、最后在树根里 `init`）推进；树内会话**不在树里从头 init**、不自选 change-id、也不猜一个 change 接着跑。
+
 **change-id 先于建树**：先定 change-id，再建树，最后在**树根**里 `init`。澄清可以发生在 `init` 之前甚至 `open` 之内（澄清阶段不依赖树）；树建好后状态与工件都落在树里，主仓不写这个 change 的 state。
 
 **建树用脚本，不手工 `git worktree add`**：
@@ -68,7 +74,7 @@ node "<树>/.claude/skills/flow-comet/scripts/workflow-state.mjs" init <change-i
 
 **Step 0：确定当前节点与意图**
 
-0. **先定根**：按「入口三分支与工作树」判定本会话跑在树里还是主仓（带 `使用worktree` → 树；未带 + 主仓忙 → 问一次；未带 + 空闲 → 主仓）。根定了，后面的节点检测才有对象。
+0. **先定根**：按「入口三分支与工作树」判定本会话跑在树里还是主仓——**先判会话是不是开在树里**（会话根或命令 cwd 在树根里 → 树）：在树里 → 按树自己的 state 收口（已有 state → 用其 `activeChange`；`activeChange` 为空或已完成 → 停 / 问一次；树里还没有 state → 停，由主仓会话完成 `init`，不在树里从头 init）；不在树里才套主仓三分支（带 `使用worktree` → 树；未带 + 主仓忙 → 问一次；未带 + 空闲 → 主仓）。根定了，后面的节点检测才有对象。
 
 1. 检查 workflow protocol 的有序 Node 列表（open→design→plan→execute→subagent-execute→review→verify→archive）。
 2. 运行 `node .claude/skills/flow-comet/scripts/workflow-state.mjs status` 确认检测到的节点。
