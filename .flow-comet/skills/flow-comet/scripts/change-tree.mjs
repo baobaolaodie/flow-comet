@@ -1240,6 +1240,12 @@ function printStopped(result) {
   for (const line of result.recovery ?? []) console.log('RECOVERY: ' + line);
 }
 
+// 安装器输出里的告警行（判据只有这一处）：不同平台与版本的安装器前缀写法不统一，
+// 过滤只认其中一种会让告警在别的写法下静默消失——那正是「树看起来装好了」的常见来源。
+export function collectInstallWarnings(output) {
+  return String(output ?? '').split('\n').filter((line) => /警告|warn/i.test(line));
+}
+
 function printCreated(result) {
   const label = result.status === 'resumed' ? 'RESUME' : result.status === 'planned' ? 'PLAN' : 'CREATE';
   console.log(label + ': ' + result.changeId + '（' + result.status + '）');
@@ -1254,8 +1260,7 @@ function printCreated(result) {
     console.log('INSTALL: ' + parts.join(' · '));
     // 安装器的告警不吞：模板版本偏离、hook 未注入一类问题不会让安装失败，却正好是树「看起来装好了」
     // 的常见偏差；只回传不打印等于让用户看不见。
-    const warnings = String(result.install.output ?? '').split('\n').filter((line) => line.indexOf('警告') >= 0 || line.indexOf('WARN') >= 0);
-    for (const line of warnings) console.log('INSTALL WARN: ' + line);
+    for (const line of collectInstallWarnings(result.install.output)) console.log('INSTALL WARN: ' + line);
   }
   if (result.seed) {
     const list = result.seed.list ?? result.seed.proposal ?? { 'only-in': [], 'in-and-back': [] };

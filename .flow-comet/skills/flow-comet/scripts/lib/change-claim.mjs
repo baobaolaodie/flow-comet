@@ -577,7 +577,6 @@ export async function endHandover(input = {}) {
     sessionId,
     now: nowMs,
     host: input.host,
-    isAlive: input.isAlive,
   });
   if (!released.ok) {
     return { ok: false, releasedLock: false, claimRemoved: false, claimFile, lockFile, problems: released.problems };
@@ -772,6 +771,16 @@ function tokenizeMarkerLine(text) {
   return tokens;
 }
 
+// marker 的 `--root` 取值（`--root <值>` 与 `--root=<值>` 两种写法）：两个 marker 的解析器共用这一处
+// 扫描。各写一份的后果是写法演进时一边能读到、另一边读不到——同一条声明在两条命令上行为不同。
+function markerRootAfter(tokens, startIndex) {
+  for (let cursor = startIndex; cursor < tokens.length; cursor += 1) {
+    if (tokens[cursor] === '--root') return tokens[cursor + 1] === undefined ? null : tokens[cursor + 1];
+    if (tokens[cursor].startsWith('--root=')) return tokens[cursor].slice('--root='.length);
+  }
+  return null;
+}
+
 // 返回 { found, change, root, problems }：found=false 表示这段文本里没有声明（不是错误）。
 // 相对根 → found=true 且 problems 非空（声明在，但根不可用，调用方按 fail-closed 处理）。
 export function parseClaimMarker(text) {
@@ -780,17 +789,7 @@ export function parseClaimMarker(text) {
     if (tokens[index] !== 'claim') continue;
     const change = tokens[index + 1];
     if (!isChangeId(change)) continue;
-    let root = null;
-    for (let cursor = index + 2; cursor < tokens.length; cursor += 1) {
-      if (tokens[cursor] === '--root') {
-        root = tokens[cursor + 1] === undefined ? null : tokens[cursor + 1];
-        break;
-      }
-      if (tokens[cursor].startsWith('--root=')) {
-        root = tokens[cursor].slice('--root='.length);
-        break;
-      }
-    }
+    const root = markerRootAfter(tokens, index + 2);
     if (root === null || root.trim() === '') continue;
     const changeId = change.trim();
     if (!isAbsoluteRoot(root)) {
@@ -820,9 +819,10 @@ export function formatClaimMarker(input = {}) {
 }
 
 // ---------- 交接 marker（handover begin|end --root <交接目标根>） ----------
-// 两个动作都靠同一行声明：动作 + 交接目标根。解析**复用** claim marker 的词法（tokenizeMarkerLine）
-// 与绝对根判据（isAbsoluteRoot）——第二份 token 化必然在引号 / 换行上与第一份分叉，两个 marker 的
-// 写法就会各自漂移。与 claim marker 一样只解析、不写任何文件（写者仍是守卫：只有它拿得到会话 id）。
+// 两个动作都靠同一行声明：动作 + 交接目标根。解析**复用** claim marker 的词法（tokenizeMarkerLine）、
+// `--root` 取值扫描（markerRootAfter）与绝对根判据（isAbsoluteRoot）——第二份实现必然在引号 / 换行 /
+// 两种 --root 写法上与第一份分叉，两个 marker 的写法就会各自漂移。
+// 与 claim marker 一样只解析、不写任何文件（写者仍是守卫：只有它拿得到会话 id）。
 // 返回 { found, action: 'begin' | 'end' | null, root, problems }：found=false 表示没有声明（不是错误），
 // 相对根 → found=true + problems 非空（声明在，但根不可用，调用方按 fail-closed 处理）。
 export function parseHandoverMarker(text) {
@@ -831,17 +831,7 @@ export function parseHandoverMarker(text) {
     if (tokens[index] !== 'handover') continue;
     const action = tokens[index + 1];
     if (action !== 'begin' && action !== 'end') continue;
-    let root = null;
-    for (let cursor = index + 2; cursor < tokens.length; cursor += 1) {
-      if (tokens[cursor] === '--root') {
-        root = tokens[cursor + 1] === undefined ? null : tokens[cursor + 1];
-        break;
-      }
-      if (tokens[cursor].startsWith('--root=')) {
-        root = tokens[cursor].slice('--root='.length);
-        break;
-      }
-    }
+    const root = markerRootAfter(tokens, index + 2);
     if (root === null || root.trim() === '') continue;
     if (!isAbsoluteRoot(root)) {
       return {

@@ -61,6 +61,7 @@ import {
   CHANGE_TREE_CODES,
   REQUIRED_TEMPLATES,
   buildSeedProposal,
+  collectInstallWarnings,
   diffSeedList,
   evaluateInstallSurface,
   isExcludedSeedPath,
@@ -358,17 +359,17 @@ export const ENTRIES = [
       assertTrue(normalizeSessionId('a/b') === null, '会话 id 含路径分隔符应拒绝（它会进文件名）');
       assertTrue(normalizeSessionId('') === null && normalizeSessionId(null) === null, '空会话 id 应拒绝');
 
-      // ② 交接锁：形态 / TTL / 死进程。过期与死进程是「文件在场且不可用」——可恢复，但不是没锁。
+      // ② 交接锁：形态 / TTL / 归属。过期是「文件在场且不可用」——可恢复，但不是没锁。
       assertTrue(posix(handoverLockFilePath(dir)).endsWith('.flow-comet/handover.lock'), '交接锁落点应在交接目标根');
       assertTrue((await readHandoverLock(dir)).state === 'absent', '没有锁文件时应判缺失');
       writeLockFile(dir, lockBody());
-      const held = await readHandoverLock(dir, { now: Date.now(), host: os.hostname(), isAlive: () => true });
-      assertTrue(held.state === 'valid', '在场且持有者存活的锁应判有效');
+      const held = await readHandoverLock(dir, { now: Date.now(), host: os.hostname() });
+      assertTrue(held.state === 'valid', '在场且未过期的锁应判有效');
       assertTrue(held.lock.sessionId === 'sess-b' && held.lock.change === 'tree-ch', '锁应带持有者会话与 change');
       assertTrue(handoverLockState(lockBody({ expiresAt: stamp(-1000) }), { now: Date.now() }).state === 'expired', '过期锁应判过期（可接管）');
-      // 归属只看会话 id：持有进程是否还活着只作诊断，不改变锁状态（否则一次性的钩子进程写完即退出，
-      // 下一次调用就会把持有者自己判成死锁）。
-      assertTrue(handoverLockState(lockBody(), { now: Date.now(), isAlive: () => false }).state === 'valid', '持有进程不在不改变锁状态');
+      // 归属只看会话 id：pid 是诊断字段（写锁的是每次调用新起的临时 hook 进程），把它改写成别的值
+      // 不得改变锁状态——否则下一次调用就会把持有者自己判成死锁。
+      assertTrue(handoverLockState(lockBody({ pid: process.pid + 1 }), { now: Date.now() }).state === 'valid', '改写锁的 pid 不得改变锁状态（pid 只作诊断）');
       assertTrue(handoverLockState(lockBody({ host: 'other-host' }), { now: Date.now() }).state === 'valid', 'host 只作诊断，不参与判活');
       const noDiagnostics = lockBody();
       delete noDiagnostics.pid;
@@ -834,6 +835,10 @@ export const ENTRIES = [
       const after = evaluateInstallSurface({ treeRoot: tree, platform: 'claude-code' });
       assertTrue(after.ok === true, '装齐后应判安装面齐全，缺: ' + after.missing.map((item) => item.id).join(','));
       assertTrue(after.checks.length === 3 + REQUIRED_TEMPLATES.length + 2, '检查项数应覆盖技能/协议/模板/hook/rules');
+      // 安装器告警不吞：中文「警告」与 warn / WARN / warning 任一写法都浮出来（不同平台与版本的安装器
+      // 前缀不统一，只认一种写法会让告警静默消失），普通进度行不得被当成告警。
+      const warned = collectInstallWarnings('installing…\nwarn: template drift\nWARNING: hook not injected\n警告：模板版本偏离\nnote: progress line\n');
+      assertTrue(JSON.stringify(warned) === JSON.stringify(['warn: template drift', 'WARNING: hook not injected', '警告：模板版本偏离']), '安装器告警应浮出四种写法并丢掉普通行：' + JSON.stringify(warned));
 
       // ⑧ init 命令形态与建树同源：cwd 在树、树内副本、树内协议、前缀同一份。
       const init = renderInitCommand({ treeRoot: tree, platform: 'claude-code', changeId: 'demo', branchPrefix: 'feat/' });

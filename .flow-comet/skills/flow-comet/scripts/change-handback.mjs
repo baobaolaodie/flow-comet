@@ -1787,6 +1787,26 @@ export function buildChecklist(result = {}) {
   };
 }
 
+// 收尾清单的类别（顺序 = renderChecklistLines 的行序）：key 是 buildChecklist 的字段名，
+// label 是引擎 CLOSE-OUT 提示语里那一段。类别文案只在这里声明一次，提示语由它拼出——
+// 若提示语自己再数一遍类别，加一段只会改渲染、漏改提示语，两处文案从此各说各的。
+const CHECKLIST_CATEGORY_LABELS = {
+  copiedBack: '搬回',
+  backup: '备份与校验和',
+  gitStatus: 'git status',
+  mapping: '编号映射',
+  conflicts: '冲突处置',
+  archivedKi: '归档遗留清单未改',
+};
+
+// 提示语消费的类别标签：键必须仍是清单的字段（改名即抛错，不静默少一段、也不多说一段）。
+export function checklistCategoryLabels() {
+  const known = new Set(Object.keys(buildChecklist()));
+  const stale = Object.keys(CHECKLIST_CATEGORY_LABELS).filter((key) => !known.has(key));
+  if (stale.length > 0) throw new Error('收尾清单已没有这些类别：' + stale.join('、'));
+  return Object.values(CHECKLIST_CATEGORY_LABELS);
+}
+
 function previewList(items, limit = 8) {
   const list = (items ?? []).slice(0, limit);
   const suffix = (items ?? []).length > limit ? ' …（共 ' + items.length + ' 项）' : '';

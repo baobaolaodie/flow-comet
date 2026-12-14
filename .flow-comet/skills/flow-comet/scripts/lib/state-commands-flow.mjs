@@ -43,7 +43,7 @@ import {
   seedSnapshotDir,
   worktreePath,
 } from '../change-tree.mjs';
-import { describeBackupUsage, formatStopLines, listBackups, readJournal } from '../change-handback.mjs';
+import { checklistCategoryLabels, describeBackupUsage, formatStopLines, listBackups, readJournal } from '../change-handback.mjs';
 
 // 本模块位于 <技能包>/scripts/lib：脚本目录由自身位置推导一次（与 guard-evidence-gates 同形态）。
 // 「自己在哪」是本模块可提供的事实，平台化与引号形态本身留在 state-explain。
@@ -716,12 +716,13 @@ export async function printCloseOutLines(options = {}) {
       const skillRoot = typeof platform === 'string' ? platformSkillRoot(mainRoot, platform) : null;
       const handbackScripts = skillRoot === null ? scriptsDir : path.join(skillRoot, 'scripts');
       // 树里跑完命令就删树，且脚本路径是主仓相对形态：cwd 必须写明在主仓根，否则照抄会在树里找脚本。
+      // 清单类别由收尾实现派生（checklistCategoryLabels），这里不另抄一份类别文案。
       produced.push('CLOSE-OUT: 收尾清单' + (tree.isTree ? '（在主仓根执行）' : '') + '由 ' + scriptCommand({
         scriptsDir: handbackScripts,
         runRoot: mainRoot,
         script: 'change-handback.mjs',
         args: ['run', changeName, '--root', quoteArg(mainRoot)],
-      }) + ' 输出（搬回 / 备份与校验和 / git status / 编号映射 / 冲突处置 / 归档遗留清单未改）');
+      }) + ' 输出（' + checklistCategoryLabels().join(' / ') + '）');
       produced.push('CLOSE-OUT: 删树要你确认后执行' + (tree.isTree ? '（在主仓根执行）' : '') + ' ' + scriptCommand({
         scriptsDir: handbackScripts,
         runRoot: mainRoot,
