@@ -845,8 +845,60 @@ export function parseLessonEntries(text) {
   return { eol: decoded.eol, bom: decoded.bom, finalNewline: decoded.finalNewline, entries };
 }
 
+// 重跑时的映射合成：首跑把树里的条目从旧号改成了中号，本轮会算出中号→新号；真实推进要把整条链
+// 留住（旧→中 ∘ 中→新），而不是拿中号→新号把首跑那份覆盖掉。只有同一个条目才接链（两行的
+// title 是条目身份；两边都有且不同说明这个号已经换了主人）；同一个 old 以本轮为准——树里现在
+// 那个号代表的是现在的条目。
+function composeRenumberMappings(priorMapping, nextMapping) {
+  const prior = (Array.isArray(priorMapping) ? priorMapping : []).filter((row) => isNonEmptyString(row?.old) && isNonEmptyString(row?.new));
+  const next = (Array.isArray(nextMapping) ? nextMapping : []).filter((row) => isNonEmptyString(row?.old) && isNonEmptyString(row?.new));
+  if (prior.length === 0) return next.map((row) => ({ ...row }));
+  if (next.length === 0) return prior.map((row) => ({ ...row }));
+  const key = (value) => String(value).trim().toUpperCase();
+  const sameEntry = (left, right) => !isNonEmptyString(left.title) || !isNonEmptyString(right.title) || String(left.title) === String(right.title);
+  const nextByOld = new Map(next.map((row) => [key(row.old), row]));
+  const nextByTitle = new Map();
+  for (const row of next) if (isNonEmptyString(row.title)) nextByTitle.set(String(row.title), row);
+  // 顺着本轮映射把中号推到它最终的号（按 title 或 old 接链；带环保护）。
+  const forwarded = (row) => {
+    let current = row;
+    const seen = new Set([key(current.new)]);
+    for (;;) {
+      const byTitle = isNonEmptyString(current.title) ? nextByTitle.get(String(current.title)) : undefined;
+      const byOld = nextByOld.get(key(current.new));
+      const step = byTitle !== undefined && sameEntry(current, byTitle) ? byTitle
+        : (byOld !== undefined && sameEntry(current, byOld) ? byOld : undefined);
+      if (step === undefined) return current.new;
+      const target = key(step.new);
+      if (seen.has(target)) return step.new;
+      seen.add(target);
+      current = step;
+    }
+  };
+  const composed = [];
+  const seenOld = new Set();
+  for (const row of prior) {
+    const taken = nextByOld.get(key(row.old));
+    // 这个旧号在本轮代表别的条目（同号复用）：首轮那条链不再指向它，交给本轮映射。
+    if (taken !== undefined && !sameEntry(row, taken)) continue;
+    if (seenOld.has(key(row.old))) continue;
+    seenOld.add(key(row.old));
+    composed.push({ ...row, new: forwarded(row) });
+  }
+  for (const row of next) {
+    if (seenOld.has(key(row.old))) continue;
+    seenOld.add(key(row.old));
+    composed.push({ ...row });
+  }
+  return composed;
+}
+
 // 续编计划：树里相对种子新增的条目按主仓当前最大号往后排；已经交回过（重跑）的条目按主仓里的号
 // 对齐，不重新分配——重跑不能把号越编越大。既有条目不进映射。
+// priorMapping（journal 里已完成的续编步映射；null / 缺省 = 没有既往记录）是重跑时的权威：树里的
+// 条目首跑就改过号，本轮计划可能算不出映射——把它并回来而不是报空；两边都有且不同（真实推进）
+// 时按链式合成。返回值里 mapping = 有效映射（reused / composed 后的整条链），freshMapping =
+// 本轮要落盘的增量（复用时不落盘）。
 export function planLessonRenumber(options = {}) {
   const mainParsed = parseLessonEntries(String(options.mainLessons ?? ''));
   const treeParsed = parseLessonEntries(String(options.treeLessons ?? ''));
@@ -863,7 +915,7 @@ export function planLessonRenumber(options = {}) {
     if (!mainByIdentity.has(identity)) mainByIdentity.set(identity, entry);
   }
   const baseIdentities = new Set(baseParsed.entries.map((entry) => lessonEntryIdentity(entry.heading)));
-  const mapping = [];
+  const plannedMapping = [];
   const assigned = new Map();
   let next = maxBefore;
   for (const entry of treeParsed.entries) {
@@ -872,19 +924,28 @@ export function planLessonRenumber(options = {}) {
     const existing = mainByIdentity.get(identity);
     if (existing !== undefined) {
       if (existing.number !== entry.number) {
-        mapping.push({ old: entry.label, new: 'L-' + pad3(existing.number), title: identity, handedBackBefore: true });
+        plannedMapping.push({ old: entry.label, new: 'L-' + pad3(existing.number), title: identity, handedBackBefore: true });
       }
       continue;
     }
     if (assigned.has(identity)) continue;
     next += 1;
     assigned.set(identity, next);
-    if (next !== entry.number) mapping.push({ old: entry.label, new: 'L-' + pad3(next), title: identity });
+    if (next !== entry.number) plannedMapping.push({ old: entry.label, new: 'L-' + pad3(next), title: identity });
   }
+  const priorMapping = Array.isArray(options.priorMapping) ? options.priorMapping : null;
+  const reused = priorMapping !== null
+    && (plannedMapping.length === 0 || JSON.stringify(priorMapping) === JSON.stringify(plannedMapping));
+  const composed = priorMapping !== null && priorMapping.length > 0 && !reused && plannedMapping.length > 0;
+  const mapping = reused ? priorMapping
+    : (composed ? composeRenumberMappings(priorMapping, plannedMapping) : plannedMapping);
   return {
     ok: problems.length === 0,
     problems,
     mapping,
+    freshMapping: reused ? [] : plannedMapping,
+    reused,
+    composed,
     maxBefore,
     maxAfter: next,
     treeEntries: treeParsed.entries.length,
@@ -1397,10 +1458,14 @@ export async function buildHandbackPlan(options = {}) {
   const archiveName = archives[0];
   const treeArchiveDir = path.join(treeRoot, '.specs', 'archive', archiveName);
   const mainArchiveDir = path.join(mainRoot, '.specs', 'archive', archiveName);
+  // 重跑的进度锚在 journal：已完成的续编步带着首跑的映射，归档复制那一步带着已复制的目标。
+  // 这里只读（journal 形态问题由执行侧按 JOURNAL_INCOMPLETE 停下，不在计划里猜）。
+  const journalRead = await readJournal({ treeRoot, mainRoot, change: changeId });
+  const priorRenumber = journalRead.journal === null ? null : completedStep(journalRead.journal, 'renumber');
+  const priorMapping = priorRenumber === null ? null : ((priorRenumber.detail ?? {}).mapping ?? null);
   if (pathExists(mainArchiveDir)) {
     // 重跑形态：上一趟已经把归档复制过来（journal 里记着这一份），本次只做复算与复用；
     // 没有这条记录时按「主仓已有同名目录」停下，不覆盖。
-    const journalRead = await readJournal({ treeRoot, mainRoot, change: changeId });
     const prior = journalRead.journal === null ? null : completedStep(journalRead.journal, 'archive-copy');
     const priorTarget = prior === null ? '' : String((prior.detail ?? {}).target ?? '');
     if (priorTarget === '' || !samePath(priorTarget, mainArchiveDir)) {
@@ -1452,6 +1517,7 @@ export async function buildHandbackPlan(options = {}) {
     mainLessons: lessonsFace === null ? '' : (readTextIfExists(lessonsFace.file) ?? ''),
     treeLessons: lessonsFace === null ? '' : (readTextIfExists(path.join(treeRoot, ...lessonsFace.rel.split('/'))) ?? ''),
     baseLessons: lessonsFace === null || lessonsFace.baseFile === null ? '' : (readTextIfExists(lessonsFace.baseFile) ?? ''),
+    priorMapping: Array.isArray(priorMapping) ? priorMapping : null,
   });
   if (!renumber.ok) {
     throw stop(HANDBACK_CODES.LESSONS_NUMBERING, '主仓 LESSONS 编号不可续编：' + renumber.problems.join('；'), [
@@ -1864,12 +1930,13 @@ export async function runHandback(options = {}) {
     }
 
     // 改号：先改树（含归档副本与 CHANGELOG 的引用），再复制归档与合并，这样复制出去的档案也带新号。
+    // 重跑时树里的条目已经改过号，本轮计划算不出映射——有效映射由 journal 里已完成的续编步给回
+    // （plan.renumber.reused）。复用时不重写 journal：否则清单与引擎 CLOSE-OUT 会把已经发生的
+    // 改号说成「无编号映射」。真实推进只落盘本轮的增量（旧号已不在树里，链式映射的旧段不再改）。
     const priorRenumber = completedStep(journal, 'renumber');
-    const priorMapping = priorRenumber === null ? null : ((priorRenumber.detail ?? {}).mapping ?? []);
-    const mappingChanged = priorRenumber === null || JSON.stringify(priorMapping) !== JSON.stringify(plan.renumber.mapping);
-    if (mappingChanged) {
+    if (plan.renumber.reused !== true) {
       try {
-        const applied = await applyLessonRenumber({ treeRoot, changeId, mapping: plan.renumber.mapping });
+        const applied = await applyLessonRenumber({ treeRoot, changeId, mapping: plan.renumber.freshMapping });
         await saveJournal('renumber', 'completed', { ...applied, mapping: plan.renumber.mapping });
         result.renumber = { ...plan.renumber, applied };
       } catch (error) {
@@ -1877,7 +1944,11 @@ export async function runHandback(options = {}) {
         throw error;
       }
     } else {
-      result.renumber = { ...plan.renumber, applied: priorRenumber.detail, reused: true };
+      result.renumber = {
+        ...plan.renumber,
+        applied: priorRenumber === null ? null : (priorRenumber.detail ?? {}),
+        reused: true,
+      };
     }
 
     // 归档复制：同名目录先停下；已完成的重跑时复算校验和，对不上就停。
@@ -1937,7 +2008,7 @@ export async function runHandback(options = {}) {
     result.archiveKi = describeArchiveKi({ plan, backupDir: result.backup ? result.backup.dir : null });
     result.delivery = deliveryPlan({ mainRoot, branch: plan.branch });
     result.checklist = buildChecklist(result);
-    await saveJournal('checklist', 'completed', { mapping: plan.renumber.mapping, conflicts: 0 });
+    await saveJournal('checklist', 'completed', { mapping: result.renumber.mapping, conflicts: 0 });
     result.status = 'completed';
     result.exitCode = 0;
     result.code = null;

@@ -51,11 +51,11 @@ import {
 // 树内命令的环境：运行根由进程 cwd 决定（不继承运行根变量），协议由树内副本决定（不继承外部值）。
 const TREE_ENV = { FLOW_COMET_RUN_ROOT: '', FLOW_COMET_PROTOCOL: '' };
 
-// 状态输出的 JSON 块解析（命令行尾巴的提示行不进 JSON：提示行刻意不含花括号）。
-function parseStateOutput(res) {
+// 命令输出的 JSON 块解析（命令行尾巴的提示行不进 JSON：提示行刻意不含花括号）。
+function parseCommandJson(res) {
   const start = res.output.indexOf('{');
   const end = res.output.lastIndexOf('}');
-  if (start < 0 || end <= start) throw new Error('状态命令输出缺少 JSON 块：\n' + res.output);
+  if (start < 0 || end <= start) throw new Error('命令输出缺少 JSON 块：\n' + res.output);
   return JSON.parse(res.output.slice(start, end + 1));
 }
 
@@ -100,7 +100,7 @@ const RAW_ENTRIES = [
 
       const status = runStateIn(created.treePath, ['status']);
       assertExit(status, 0);
-      const parsed = parseStateOutput(status);
+      const parsed = parseCommandJson(status);
       if (parsed.change !== CHANGE_ID) throw new Error('树内 status 的 change 不符：' + JSON.stringify(parsed));
       assertOut(status, 'TARGET: ' + CHANGE_ID);
       assertOut(status, 'TREE: ' + created.treePath + '（claude-code 树 · 主仓根 ' + project + '）');
@@ -334,6 +334,30 @@ const RAW_ENTRIES = [
         throw new Error('冲突停手前应先写一份可回滚备份');
       }
 
+      // AC-9 失败注入（第 3 步 applyMergePlan 失败后重跑）：树里的条目在首跑就改过号，重跑时计划
+      // 算不出映射——journal 里已完成的续编步骤必须被复用：不删树、不删备份、不丢映射。
+      const journalFile = path.join(conflict.tree, '.specs', conflict.change, '.handback', 'journal.json');
+      const journalBefore = JSON.parse(readText(journalFile));
+      const renumberBefore = journalBefore.steps.find((step) => step.id === 'renumber');
+      assertTrue(renumberBefore !== undefined && renumberBefore.status === 'completed', '失败注入前续编步应已完成');
+      assertTrue(Array.isArray(renumberBefore.detail.mapping) && renumberBefore.detail.mapping.length === 1
+        && renumberBefore.detail.mapping[0].old === 'L-004' && renumberBefore.detail.mapping[0].new === 'L-005',
+      '首跑应记下 L-004→L-005 映射：' + JSON.stringify(renumberBefore.detail.mapping));
+      const backupsBefore = fs.readdirSync(path.join(conflict.main, '.specs', 'backups')).join(',');
+      const rerun = runCli(HANDBACK_SCRIPT, ['run', conflict.change, '--root', conflict.main, '--json'], conflict.main);
+      assertExit(rerun, 2);
+      const rerunResult = parseCommandJson(rerun);
+      assertTrue(rerunResult.status === 'stopped' && rerunResult.code === 'merge-conflict', '重跑应停在原处：' + String(rerunResult.code));
+      assertTrue(rerunResult.lastCompleted === 'archive-copy', '停因应点名最后完成步：' + String(rerunResult.lastCompleted));
+      assertTrue(rerunResult.renumber.reused === true, '重跑应复用 journal 的映射并标 reused：' + JSON.stringify(rerunResult.renumber));
+      assertTrue(JSON.stringify(rerunResult.renumber.mapping) === JSON.stringify(renumberBefore.detail.mapping), '重跑丢了编号映射：' + JSON.stringify(rerunResult.renumber.mapping));
+      assertTrue(JSON.stringify(rerunResult.checklist.mapping) === JSON.stringify(renumberBefore.detail.mapping), '重跑清单丢了编号映射：' + JSON.stringify(rerunResult.checklist.mapping));
+      const renumberAfter = JSON.parse(readText(journalFile)).steps.find((step) => step.id === 'renumber');
+      assertTrue(JSON.stringify(renumberAfter) === JSON.stringify(renumberBefore), '重跑改写了 journal 的续编步（映射被覆盖）');
+      assertTrue(fs.existsSync(conflict.tree), '重跑停手时删了树');
+      assertTrue(fs.readdirSync(path.join(conflict.main, '.specs', 'backups')).join(',') === backupsBefore, '重跑停手时删/加了备份');
+      assertTrue(readText(contextFile) === before, '重跑停手时主仓 CONTEXT 被改写');
+
       const existing = writeHandbackScenario(path.join(dir, 'existing'), { archiveExists: true });
       const archiveStopped = runCli(HANDBACK_SCRIPT, ['run', existing.change, '--root', existing.main], existing.main);
       assertExit(archiveStopped, 2);
@@ -473,7 +497,7 @@ const RAW_ENTRIES = [
 
       const status = runStateIn(tree, ['status'], { FLOW_COMET_BACKUP_MAX_COUNT: '2' });
       assertExit(status, 0);
-      const parsed = parseStateOutput(status);
+      const parsed = parseCommandJson(status);
       if (parsed.change !== CHANGE_ID) throw new Error('树内 status 的 change 不符：' + JSON.stringify(parsed));
       assertOut(status, 'TARGET: ' + CHANGE_ID + ' · ROOT: ' + tree);
       assertOut(status, 'SURFACE: claude-code 齐');

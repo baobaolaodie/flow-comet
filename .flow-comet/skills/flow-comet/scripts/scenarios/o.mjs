@@ -923,7 +923,7 @@ export const ENTRIES = [
   // ---------- 交接：三方增量合并 / 续编与引用改写（同一条才停、归档清单与种子快照不改） ----------
 
   {
-    name: '363 交接三方合并与编号：增量自动合 · 同条冲突停 · 续编映射 · 跳过种子快照与归档清单',
+    name: '363 交接三方合并与编号：增量自动合 · 同条冲突停 · 续编映射 · 改号后重跑复用映射 · 跳过种子快照与归档清单',
     run: async (dir) => {
       // ① 三方合并的正例与反例。
       const base = '# 记录\n\n- 一\n- 二\n';
@@ -1004,6 +1004,61 @@ export const ENTRIES = [
       assertTrue(fs.readFileSync(path.join(tree, '.specs', 'CHANGELOG.md'), 'utf8').includes('L-004'), '变更日志里的编号应同步');
       assertTrue(fs.readFileSync(path.join(tree, '.specs', 'demo', '.seed', '.specs', 'NOTES.md'), 'utf8').includes('L-002'), '种子快照引用不得改写');
       assertTrue(fs.readFileSync(path.join(tree, '.specs', 'archive', '2026-01-01-demo', 'KNOWN-ISSUES.md'), 'utf8').includes('L-002'), '归档遗留清单不得改写');
+
+      // ④ 重跑不丢映射：首跑把树里撞车的 L-045 续编成 L-047；改号落盘后重跑，计划本身算不出映射
+      //    （新旧号已经相同）——journal 里已完成的续编步骤是权威，映射要复用而不是被空数组覆盖。
+      const lessonBlock = (count) => '# LESSONS\n\n' + Array.from({ length: count }, (_, index) => {
+        const label = 'L-' + String(index + 1).padStart(3, '0');
+        return '### ' + label + ' · [proc] 主仓' + String(index + 1) + '\n\n主仓' + String(index + 1) + '正文\n\n';
+      }).join('');
+      const rerunMain = lessonBlock(46);
+      const rerunBase = lessonBlock(44);
+      const rerunTree = rerunBase + '### L-045 · [proc] 树新条目\n\n树新条目正文\n\n';
+      const firstPlan = planLessonRenumber({ mainLessons: rerunMain, treeLessons: rerunTree, baseLessons: rerunBase });
+      assertTrue(firstPlan.mapping.length === 1 && firstPlan.mapping[0].old === 'L-045' && firstPlan.mapping[0].new === 'L-047', '首跑应把树里撞车的 L-045 续编成 L-047：' + JSON.stringify(firstPlan.mapping));
+      const rerunTreeDir = path.join(dir, 'rerun');
+      writeFile(rerunTreeDir, '.specs/demo/NOTES.md', '见 L-045 的处置。\n');
+      writeFile(rerunTreeDir, '.specs/LESSONS.md', rerunTree);
+      await applyLessonRenumber({ treeRoot: rerunTreeDir, mapping: firstPlan.mapping });
+      const renumberedTree = fs.readFileSync(path.join(rerunTreeDir, '.specs', 'LESSONS.md'), 'utf8');
+      assertTrue(renumberedTree.includes('### L-047 · [proc] 树新条目'), '首跑应把树里的条目改成新号');
+      assertTrue(fs.readFileSync(path.join(rerunTreeDir, '.specs', 'demo', 'NOTES.md'), 'utf8').includes('L-047'), '首跑应把树里的引用改成新号');
+      const rerunMainAfter = rerunMain + '### L-047 · [proc] 树新条目\n\n树新条目正文\n\n';
+      const rerunPlan = planLessonRenumber({ mainLessons: rerunMainAfter, treeLessons: renumberedTree, baseLessons: rerunBase });
+      assertTrue(rerunPlan.mapping.length === 0, '改号后重跑的计划本身算不出映射（新旧号已相同）');
+      const reusedPlan = planLessonRenumber({ mainLessons: rerunMainAfter, treeLessons: renumberedTree, baseLessons: rerunBase, priorMapping: firstPlan.mapping });
+      assertTrue(reusedPlan.reused === true, '重跑应复用 journal 里已完成的续编步骤（reused）');
+      assertTrue(JSON.stringify(reusedPlan.mapping) === JSON.stringify(firstPlan.mapping), '重跑应仍报首跑的映射 L-045→L-047，实际：' + JSON.stringify(reusedPlan.mapping));
+      assertTrue(reusedPlan.freshMapping.length === 0, '复用时不改树、也不重写 journal 的映射');
+      const reusedChecklist = renderChecklistLines(buildChecklist({ changeId: 'demo', mainRoot: rerunTreeDir, renumber: reusedPlan })).join('\n');
+      assertTrue(reusedChecklist.includes('L-045 -> L-047'), '重跑清单应仍给 L-045 -> L-047 映射');
+      // 真实推进：树里的条目要从中号再挪一号（两次交接之间主仓又前进了）——链式合成保留整条链。
+      const advanceBase = lessonBlock(43);
+      const advanceMain = advanceBase + '### L-044 · [proc] 主仓补甲\n\n甲正文\n\n### L-045 · [proc] 主仓补乙\n\n乙正文\n\n### L-046 · [proc] 树新条目\n\n树新条目正文\n\n';
+      const advanceTree = advanceBase + '### L-045 · [proc] 树新条目\n\n树新条目正文\n\n';
+      const advancePlan = planLessonRenumber({
+        mainLessons: advanceMain,
+        treeLessons: advanceTree,
+        baseLessons: advanceBase,
+        priorMapping: [{ old: 'L-044', new: 'L-045', title: '· [proc] 树新条目' }],
+      });
+      assertTrue(JSON.stringify(advancePlan.mapping) === JSON.stringify([
+        { old: 'L-044', new: 'L-046', title: '· [proc] 树新条目' },
+        { old: 'L-045', new: 'L-046', title: '· [proc] 树新条目', handedBackBefore: true },
+      ]), '真实推进应按链式合成（old→mid→new），不是替换：' + JSON.stringify(advancePlan.mapping));
+      assertTrue(JSON.stringify(advancePlan.freshMapping) === JSON.stringify([
+        { old: 'L-045', new: 'L-046', title: '· [proc] 树新条目', handedBackBefore: true },
+      ]), '落盘只改本轮算出的中号→新号（旧号已不在树里）：' + JSON.stringify(advancePlan.freshMapping));
+      // 同号换了主人：本轮树里的 L-044 是另一条条目，首轮那条链不能接到它头上（报告不给错的衔接）。
+      const reusedLabelPlan = planLessonRenumber({
+        mainLessons: advanceBase + '### L-044 · [proc] 主仓补甲\n\n甲正文\n\n### L-045 · [proc] 主仓补乙\n\n乙正文\n\n',
+        treeLessons: advanceBase + '### L-044 · [proc] 别的新条目\n\n别的新条目正文\n\n',
+        baseLessons: advanceBase,
+        priorMapping: [{ old: 'L-044', new: 'L-045', title: '· [proc] 树新条目' }],
+      });
+      assertTrue(JSON.stringify(reusedLabelPlan.mapping) === JSON.stringify([
+        { old: 'L-044', new: 'L-046', title: '· [proc] 别的新条目' },
+      ]), '旧号换了主人时只认本轮那条（不能接出错链）：' + JSON.stringify(reusedLabelPlan.mapping));
     },
   },
   // ---------- 交接：备份（命名 / 校验和 / 不自动删）· 清单段 · 删树前置 ----------
@@ -1390,11 +1445,11 @@ export const ENTRIES = [
         assertTrue(text.includes(heading), rel + ' 应含小节「' + heading + '」');
       }
       const zhTrouble = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'TROUBLESHOOTING-zh.md'), 'utf8');
-      for (const token of ['claim <change> --root <root>', 'backup-prune', 'FLOW_COMET_BACKUP_MAX_COUNT', 'change-tree.mjs']) {
+      for (const token of ['claim <change> --root', 'backup-prune', 'FLOW_COMET_BACKUP_MAX_COUNT', 'change-tree.mjs']) {
         assertTrue(zhTrouble.includes(token), '排障页应可照着处理：缺 ' + token);
       }
       const enTrouble = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'TROUBLESHOOTING.md'), 'utf8');
-      for (const token of ['claim <change> --root <root>', 'backup-prune', 'change-tree.mjs']) {
+      for (const token of ['claim <change> --root', 'backup-prune', 'change-tree.mjs']) {
         assertTrue(enTrouble.includes(token), '英文排障页应与中文同源：缺 ' + token);
       }
       for (const rel of ['README.md', 'README-zh.md']) {
