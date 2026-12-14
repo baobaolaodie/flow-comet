@@ -1,0 +1,1558 @@
+// 场景组 o — change 根 / 会话 claim 与交接锁（消费面）/ 目标根上的守卫判据 / 隔离区三态 /
+// 工作树生命周期 / 交接合并与备份 / 引擎提示与备份阈值 / 平台事实与技能册口径。
+//
+// 元素形态 `{ name, run }` 与其它组一致；计数由 lib/count-derivation.mjs 从本目录聚合。
+//
+// 本组遵循的构造纪律：
+//   · 期望先从验收准则与设计语义推出，再跑；每条判据都带反向构造（抽掉目标行为必红）或与之
+//     配对的负例，避免「只要放行就算过」的假绿。
+//   · claim / 交接锁两侧都在本组：消费面按「守卫读什么」造夹具（直接落文件），写入口面用真
+//     命令串（入口 marker / 交接 marker）触发，断言落在「落盘了什么 / 没落盘 / 拒的哪一类」上。
+//   · 不解析成品措辞：断言落在判定与点名类别（拦没拦、按哪个根判、点了哪一类原因）上。
+//
+// 编号接着既有组继续排；场景名里的数字只是顺序号，不表达分组。
+
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { spawnSync } from 'child_process';
+import { pathToFileURL } from 'url';
+import {
+  assertExit,
+  assertNotOut,
+  assertOut,
+  assertTrue,
+  runGuard,
+  runHook,
+  runState,
+  writeFile,
+  writeState,
+} from '../lib/test-helpers.mjs';
+import {
+  BUILTIN_PROTOCOL_SOURCE,
+  REPO_ROOT,
+  SCRIPTS_DIR,
+} from '../lib/test-fixtures.mjs';
+import { parseStatusJson } from '../lib/test-assertions.mjs';
+import { formatLocalTimestamp } from '../time-utils.mjs';
+import {
+  CHANGE_ROOT_CODES,
+  classifyRoot,
+  findRootFromPath,
+  normalizeToolWorkdir,
+  resolveChangeRoot,
+  resolveRootProtocol,
+  sameRootPath,
+} from '../lib/change-root.mjs';
+import {
+  claimFilePath,
+  formatClaimMarker,
+  handoverLockFilePath,
+  handoverLockState,
+  isSharedProjectPath,
+  normalizeSessionId,
+  parseClaimMarker,
+  readClaim,
+  readHandoverLock,
+  readSeedList,
+  SHARED_FILE_FACE,
+} from '../lib/change-claim.mjs';
+import {
+  CHANGE_TREE_CODES,
+  REQUIRED_TEMPLATES,
+  buildSeedProposal,
+  diffSeedList,
+  evaluateInstallSurface,
+  isExcludedSeedPath,
+  mergeSeedList,
+  normalizeBranchPrefix,
+  pickBaseRef,
+  pickDefaultBranch,
+  planTreeCreate,
+  platformWorktreeRelativePath,
+  renderInitCommand,
+  seedEntryForPath,
+  seedSnapshotDir,
+  treeBranchName,
+  worktreePath,
+  createTree,
+  removeTree,
+} from '../change-tree.mjs';
+import {
+  HANDBACK_CODES,
+  applyLessonRenumber,
+  backupDirName,
+  buildChecklist,
+  createBackup,
+  describeBackupUsage,
+  formatBackupStamp,
+  isRenumberExcluded,
+  joinUnits,
+  listBackups,
+  mergeThreeWay,
+  parseBackupDirName,
+  parseLessonEntries,
+  planLessonRenumber,
+  removeHandbackTree,
+  renderChecklistLines,
+  rewriteLessonRefs,
+  selectRenumberTargets,
+  splitUnits,
+  unitKey,
+  validateLessonsNumbering,
+  verifyBackup,
+} from '../change-handback.mjs';
+import { resolveArchiveMergeBase, runArchiveBranchMergeGate } from '../lib/guard-gates.mjs';
+
+// ---------- 组内夹具助手（只服务于本组；跨组复用一律走 lib/） ----------
+
+const PLATFORM_SURFACE = { 'claude-code': '.claude', codex: '.agents', dsh: '.dsh' };
+
+function posix(value) {
+  return String(value).split(path.sep).join('/');
+}
+
+function stamp(offsetMs = 0) {
+  return formatLocalTimestamp(new Date(Date.now() + offsetMs));
+}
+
+function runningState(changeId, node = 'review', extra = {}) {
+  return {
+    activeChange: changeId,
+    currentNode: node,
+    completedNodes: [],
+    evidence: {},
+    verifyFailures: 0,
+    executionMode: 'subagent',
+    directOverride: false,
+    enteredNodes: [node],
+    ...extra,
+  };
+}
+
+// 平台安装面三件（技能入口 / 引擎副本 / 根内协议）：根标记与协议解析都按它取。
+function installSurface(root, platform = 'claude-code', protocolBody = null) {
+  const surfaceDir = path.join(root, PLATFORM_SURFACE[platform]);
+  const skillDir = path.join(surfaceDir, 'skills', 'flow-comet');
+  const body = protocolBody === null ? fs.readFileSync(BUILTIN_PROTOCOL_SOURCE, 'utf8') : protocolBody;
+  writeFile(skillDir, 'SKILL.md', '# flow-comet\n');
+  writeFile(skillDir, 'scripts/workflow-state.mjs', '// engine copy\n');
+  writeFile(skillDir, 'reference/workflow-protocol.json', body);
+  return skillDir;
+}
+
+function writeClaimFile(sessionRoot, sessionId, body) {
+  writeFile(sessionRoot, '.flow-comet/claims/' + sessionId + '.json', JSON.stringify(body, null, 2));
+}
+
+function claimBody(change, root, extra = {}) {
+  return {
+    change,
+    root,
+    phase: 'tree',
+    platform: 'claude-code',
+    createdAt: stamp(-60000),
+    expiresAt: stamp(3600000),
+    ...extra,
+  };
+}
+
+function writeLockFile(root, body) {
+  writeFile(root, '.flow-comet/handover.lock', JSON.stringify(body, null, 2));
+}
+
+function lockBody(extra = {}) {
+  return {
+    sessionId: 'sess-b',
+    change: 'tree-ch',
+    startedAt: stamp(-60000),
+    pid: process.pid,
+    host: os.hostname(),
+    expiresAt: stamp(1800000),
+    ...extra,
+  };
+}
+
+// 守卫夹具世界：主仓（会话根）+ 一棵带状态与安装面的树。
+function makeWorld(dir, options = {}) {
+  const mainChange = options.mainChange === undefined ? 'main-ch' : options.mainChange;
+  const treeChange = options.treeChange === undefined ? 'tree-ch' : options.treeChange;
+  writeState(dir, runningState(mainChange, options.mainNode === undefined ? 'review' : options.mainNode));
+  installSurface(dir);
+  const tree = path.join(dir, '.claude', 'worktrees', 'tree-ch');
+  writeState(tree, runningState(treeChange, options.treeNode === undefined ? 'review' : options.treeNode));
+  installSurface(tree);
+  return tree;
+}
+
+function git(args, cwd) {
+  const res = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 120000 });
+  return { status: res.status ?? 1, out: String(res.stdout || '') + String(res.stderr || '') };
+}
+
+export const ENTRIES = [
+
+  // ---------- 根解析：目标 change 优先、三类工具证据、claim 允许写根（正反例成对） ----------
+
+  {
+    name: '354 change 根解析：三类工具证据 · 会话根兜底 · claim 允许写根（正反例成对）',
+    run: (dir) => {
+      // 工具工作目录的盘符根形态：POSIX 写法在 Windows 上会被读成「当前盘根下的目录」，故入口统一归一。
+      const win = { osPlatform: 'win32' };
+      assertTrue(normalizeToolWorkdir('/d/Alpha/beta', win) === 'D:/Alpha/beta', '盘符根形态未归一');
+      assertTrue(normalizeToolWorkdir('/d', win) === 'D:/', '单字母盘符根应归一为 D:/');
+      assertTrue(normalizeToolWorkdir('/dev/x', win) === '/dev/x', '多字母段不得被当成盘符归一');
+      assertTrue(normalizeToolWorkdir('/d/x', { osPlatform: 'linux' }) === '/d/x', '非 win32 平台不归一');
+      assertTrue(normalizeToolWorkdir('  "D:/a b"  ', win) === 'D:/a b', '引号与首尾空白应剥掉');
+      assertTrue(normalizeToolWorkdir('', win) === null, '空串应判为无值');
+      assertTrue(normalizeToolWorkdir(42, win) === null, '非字符串应判为无值');
+
+      const main = path.join(dir, 'main');
+      writeState(main, runningState('main-ch'));
+      installSurface(main);
+      const tree = path.join(main, '.claude', 'worktrees', 'tree-ch');
+      writeState(tree, runningState('tree-ch'));
+      installSurface(tree);
+
+      const claim = claimBody('tree-ch', tree);
+      const inTree = { kind: 'file-target', path: path.join(tree, '.specs', 'note.md'), write: true };
+
+      // ① claim.root 内：按 claim 的根判，写入落在允许写根内。
+      const inside = resolveChangeRoot({ sessionRoot: main, claim, evidence: [inTree] });
+      assertTrue(inside.ok === true, 'claim 生效时应解析成功: ' + JSON.stringify(inside));
+      assertTrue(inside.status === 'running', 'claim 生效时状态应为运行中');
+      assertTrue(sameRootPath(inside.root, tree), '判定根应为 claim 指明的树');
+      assertTrue(inside.allowedSource === 'claim', '允许写根应来自 claim');
+      assertTrue(inside.verdict === 'inside' && inside.blocked === false, '树内写入应判在允许写根内');
+      assertTrue(inside.claimRootMatched === true, 'claim.root 匹配标志应为真');
+      assertTrue(sameRootPath(inside.protocol.path, path.join(tree, '.claude', 'skills', 'flow-comet', 'reference', 'workflow-protocol.json')), '根内协议应取树的安装面副本');
+
+      // ② 反向：同一 claim 下写主仓 → 根外。这是「阶段 1 的会话写回主仓」的真实形态。
+      const outsideMain = resolveChangeRoot({
+        sessionRoot: main,
+        claim,
+        evidence: [{ kind: 'file-target', path: path.join(main, 'src', 'x.mjs'), write: true }],
+      });
+      assertTrue(outsideMain.ok === true && outsideMain.blocked === true, '写主仓应判根外并被拦');
+      assertTrue(outsideMain.writes[0].code === CHANGE_ROOT_CODES.OUTSIDE_CLAIM_ROOT, '根外原因应点名 claim 的允许写根');
+      assertTrue(String(outsideMain.blockReason.message).includes('允许写根'), '拦因应点出允许写根');
+      assertTrue(String(outsideMain.blockReason.recovery).includes('claim'), '恢复指引应给出 claim 标记');
+
+      // ③ 命令内绝对路径与文件目标是同一判据（同路径不因工具而异）。
+      const viaCommand = resolveChangeRoot({
+        sessionRoot: main,
+        claim,
+        evidence: [{ kind: 'command-path', path: path.join(main, 'src', 'y.mjs'), write: true }],
+      });
+      assertTrue(viaCommand.blocked === true && viaCommand.writes[0].code === CHANGE_ROOT_CODES.OUTSIDE_CLAIM_ROOT, '命令内路径应同判为根外');
+
+      // ④ 无 claim：目标来自会话根状态；写别的根的树 → 根外，且把那个根报成「别的 change」。
+      const foreign = resolveChangeRoot({
+        sessionRoot: main,
+        evidence: [{ kind: 'file-target', path: path.join(tree, 'src', 'a.mjs'), write: true }],
+      });
+      assertTrue(foreign.ok === true, '无 claim 时应按会话根状态解析');
+      assertTrue(foreign.targetSource === 'session-root', '无 claim 时目标应来自会话根状态');
+      assertTrue(sameRootPath(foreign.allowedRoot, main), '允许写根应为会话根');
+      assertTrue(foreign.verdict === 'outside' && foreign.writes[0].code === CHANGE_ROOT_CODES.OUTSIDE_ROOT, '写别的根应判根外');
+      assertTrue(foreign.foreignChangeRoots.length === 1 && sameRootPath(foreign.foreignChangeRoots[0].root, tree), '别的 change 根应被点名');
+
+      // ⑤ 空闲：无 state 的根只有安装面 → 空闲，无允许写根（不替守卫裁决写入）。
+      const solo = path.join(dir, 'solo');
+      installSurface(solo);
+      const idle = resolveChangeRoot({
+        sessionRoot: solo,
+        evidence: [{ kind: 'file-target', path: path.join(solo, 'loose.md'), write: true }],
+      });
+      assertTrue(idle.ok === true && idle.status === 'idle', '无 state 应判空闲');
+      assertTrue(idle.allowedRoot === null, '空闲不给允许写根');
+      assertTrue(idle.evidence[0].rootKind === 'uninitialized', '无 state 的根应标为未初始化');
+
+      // ⑥ 相对证据按会话根解释（不做基于进程工作目录的猜测）。
+      const relative = resolveChangeRoot({ sessionRoot: main, evidence: [{ kind: 'file-target', path: 'notes.md', write: true }] });
+      assertTrue(relative.ok === true, '相对证据在有会话根时应可解析');
+      assertTrue(sameRootPath(relative.evidence[0].absolute, path.join(main, 'notes.md')), '相对证据应落在会话根下');
+
+      // ⑦ claim 的失败面：过期 / 形态非法 / 目标不一致 / 根不存在 / 根被别的 change 占着 / 同一目标双根。
+      const expired = resolveChangeRoot({ sessionRoot: main, claim: claimBody('tree-ch', tree, { expiresAt: stamp(-1000) }), evidence: [] });
+      assertTrue(expired.ok === false && expired.code === CHANGE_ROOT_CODES.CLAIM_EXPIRED, '过期 claim 应停下并点名');
+      assertTrue(String(expired.recovery).includes('claim'), '过期 claim 的恢复指引应给出重新声明');
+      const malformed = resolveChangeRoot({ sessionRoot: main, claim: { change: 'tree-ch' }, evidence: [] });
+      assertTrue(malformed.ok === false && malformed.code === CHANGE_ROOT_CODES.CLAIM_MALFORMED, '缺 root 的 claim 应判形态非法');
+      const mismatch = resolveChangeRoot({ sessionRoot: main, claim, targetChange: 'other-ch', evidence: [] });
+      assertTrue(mismatch.ok === false && mismatch.code === CHANGE_ROOT_CODES.CLAIM_CHANGE_MISMATCH, '调用方目标与 claim 不一致应停下');
+      const missingRoot = resolveChangeRoot({ sessionRoot: main, claim: claimBody('tree-ch', path.join(dir, 'nope')), evidence: [] });
+      assertTrue(missingRoot.ok === false && missingRoot.code === CHANGE_ROOT_CODES.CLAIM_ROOT_MISSING, 'claim.root 不存在应停下');
+      const conflict = resolveChangeRoot({ sessionRoot: main, claim: claimBody('tree-ch', main), evidence: [] });
+      assertTrue(conflict.ok === false && conflict.code === CHANGE_ROOT_CODES.CLAIM_CONFLICT, 'claim.root 正跑别的 change 应停下');
+
+      const twin = path.join(dir, 'twin');
+      writeState(twin, runningState('same-ch'));
+      installSurface(twin);
+      const twinTree = path.join(twin, '.claude', 'worktrees', 'same-ch');
+      writeState(twinTree, runningState('same-ch'));
+      installSurface(twinTree);
+      const dual = resolveChangeRoot({
+        sessionRoot: twin,
+        evidence: [
+          { kind: 'file-target', path: path.join(twin, 'a.md'), write: true },
+          { kind: 'file-target', path: path.join(twinTree, 'b.md'), write: true },
+        ],
+      });
+      assertTrue(dual.ok === false && dual.code === CHANGE_ROOT_CODES.TARGET_ROOT_CONFLICT, '同一目标在两处运行中应停下（判哪处都是猜）');
+
+      const broken = path.join(dir, 'broken');
+      writeFile(broken, '.flow-comet/flow-comet-state.json', '{ not json');
+      const unreadable = resolveChangeRoot({ sessionRoot: broken, evidence: [] });
+      assertTrue(unreadable.ok === false && unreadable.code === CHANGE_ROOT_CODES.STATE_UNREADABLE, '根内 state 读不出应停下');
+
+      // ⑧ 协议必须落在判定根内：根外传入的协议不作为生效路径，根内安装面副本优先。
+      const outsideProtocol = resolveRootProtocol({ root: tree, protocolPath: path.join(main, 'reference', 'workflow-protocol.json') });
+      assertTrue(outsideProtocol.source === 'root-surface', '根外协议应改用根内安装面副本');
+      assertTrue(outsideProtocol.code === CHANGE_ROOT_CODES.PROTOCOL_OUTSIDE_ROOT, '根外协议应给出可判别的错误码');
+      assertTrue(sameRootPath(outsideProtocol.path, path.join(tree, '.claude', 'skills', 'flow-comet', 'reference', 'workflow-protocol.json')), '生效协议应落在树内');
+      const declared = resolveRootProtocol({ root: tree, protocolPath: path.join(tree, '.claude', 'skills', 'flow-comet', 'reference', 'workflow-protocol.json') });
+      assertTrue(declared.source === 'declared' && declared.code === null, '根内传入的协议应原样生效');
+      const bareRoot = path.join(dir, 'bare');
+      fs.mkdirSync(bareRoot, { recursive: true });
+      const noProtocol = resolveRootProtocol({ root: bareRoot, protocolPath: null });
+      assertTrue(noProtocol.path === null && noProtocol.code === CHANGE_ROOT_CODES.PROTOCOL_NOT_IN_ROOT, '根内没有协议副本应 fail-closed');
+
+      // ⑨ 根分类与向上查找：最近标记就是树自己（树装在主仓的 worktrees 目录下）。
+      const found = findRootFromPath(path.join(tree, 'src', 'deep', 'a.mjs'));
+      assertTrue(found !== null && sameRootPath(found.root, tree), '向上查找应命中树自己的根标记');
+      const classified = classifyRoot(tree, { targetChange: 'tree-ch' });
+      assertTrue(classified.ok === true && classified.rootKind === 'target', '目标 change 的根应分类为目标');
+      assertTrue(classifyRoot(main, { targetChange: 'tree-ch' }).rootKind === 'other-change', '跑着别的 change 的根应分类为别的 change');
+
+      // ⑩ 会话根 ≠ 工具工作目录不是冲突，只作提示。
+      const hinted = resolveChangeRoot({ sessionRoot: main, claim, evidence: [{ kind: 'workdir', path: tree, write: false }] });
+      assertTrue(hinted.ok === true && hinted.warnings.includes('session-root-differs-from-tool-cwd'), '会话根与工具工作目录不同应给提示而不判冲突');
+    },
+  },
+  // ---------- 会话 claim / 交接锁 / 共享集：只测消费面（守卫读的形态与判定） ----------
+
+  {
+    name: '355 会话 claim 与交接锁的消费面：形态判定 · TTL 与死进程可恢复 · 共享集边界',
+    run: async (dir) => {
+      // ① claim 文件：落点与读回（含过期 / 损坏 / 缺失三种失败形态）。
+      const claimPath = claimFilePath(dir, 'sess-1');
+      assertTrue(posix(claimPath).endsWith('.flow-comet/claims/sess-1.json'), 'claim 落点应在会话根的运行时目录下');
+      writeClaimFile(dir, 'sess-1', claimBody('tree-ch', path.join(dir, 'tree')));
+      const valid = await readClaim(dir, 'sess-1');
+      assertTrue(valid.state === 'valid' && valid.claim.change === 'tree-ch', '合法 claim 应读成有效');
+      writeClaimFile(dir, 'sess-old', claimBody('tree-ch', path.join(dir, 'tree'), { expiresAt: stamp(-5000) }));
+      const expired = await readClaim(dir, 'sess-old');
+      assertTrue(expired.state === 'expired' && String(expired.problems[0].message).includes('过期'), '过期 claim 应判过期并点名');
+      writeFile(dir, '.flow-comet/claims/sess-bad.json', '{ not json');
+      const bad = await readClaim(dir, 'sess-bad');
+      assertTrue(bad.state === 'invalid', '损坏的 claim 应判非法而不是当成没有');
+      writeFile(dir, '.flow-comet/claims/sess-shape.json', JSON.stringify({ change: 'tree-ch', root: path.join(dir, 'tree') }));
+      assertTrue((await readClaim(dir, 'sess-shape')).state === 'invalid', '缺字段的 claim 应判非法');
+      assertTrue((await readClaim(dir, 'sess-none')).state === 'absent', '没有 claim 是常态，应判缺失');
+      assertTrue(normalizeSessionId(' sess-1 ') === 'sess-1', '会话 id 应去空白');
+      assertTrue(normalizeSessionId('a/b') === null, '会话 id 含路径分隔符应拒绝（它会进文件名）');
+      assertTrue(normalizeSessionId('') === null && normalizeSessionId(null) === null, '空会话 id 应拒绝');
+
+      // ② 交接锁：形态 / TTL / 死进程。过期与死进程是「文件在场且不可用」——可恢复，但不是没锁。
+      assertTrue(posix(handoverLockFilePath(dir)).endsWith('.flow-comet/handover.lock'), '交接锁落点应在交接目标根');
+      assertTrue((await readHandoverLock(dir)).state === 'absent', '没有锁文件时应判缺失');
+      writeLockFile(dir, lockBody());
+      const held = await readHandoverLock(dir, { now: Date.now(), host: os.hostname(), isAlive: () => true });
+      assertTrue(held.state === 'valid', '在场且持有者存活的锁应判有效');
+      assertTrue(held.lock.sessionId === 'sess-b' && held.lock.change === 'tree-ch', '锁应带持有者会话与 change');
+      assertTrue(handoverLockState(lockBody({ expiresAt: stamp(-1000) }), { now: Date.now() }).state === 'expired', '过期锁应判过期（可接管）');
+      // 归属只看会话 id：持有进程是否还活着只作诊断，不改变锁状态（否则一次性的钩子进程写完即退出，
+      // 下一次调用就会把持有者自己判成死锁）。
+      assertTrue(handoverLockState(lockBody(), { now: Date.now(), isAlive: () => false }).state === 'valid', '持有进程不在不改变锁状态');
+      assertTrue(handoverLockState(lockBody({ host: 'other-host' }), { now: Date.now() }).state === 'valid', 'host 只作诊断，不参与判活');
+      const noDiagnostics = lockBody();
+      delete noDiagnostics.pid;
+      delete noDiagnostics.host;
+      assertTrue(handoverLockState(noDiagnostics, { now: Date.now() }).state === 'valid', '诊断字段可缺，缺了仍是有效锁');
+      assertTrue(handoverLockState(lockBody({ pid: 0 }), { now: Date.now() }).state === 'invalid', '诊断字段写了就得是合法形态');
+      writeFile(dir, '.flow-comet/handover.lock', '{ not json');
+      assertTrue((await readHandoverLock(dir)).state === 'invalid', '损坏的锁文件应判不可判定（不静默当成无锁）');
+
+      // ③ 共享文件集：产品必需面在、各会话自己的 change 工件与源码不在。
+      for (const rel of ['CONTEXT.md', '.specs/CONTEXT.md', '.specs/LESSONS.md', '.specs/CHANGELOG.md', 'STATE.md', 'ROADMAP.md']) {
+        assertTrue(isSharedProjectPath(rel) === true, rel + ' 应在共享集内');
+      }
+      for (const rel of ['docs/guide/a.md', '.specs/archive/a-b/b.md', '.specs/adr/ADR-001-x.md', '.specs/backups/z/meta.json']) {
+        assertTrue(isSharedProjectPath(rel) === true, rel + ' 所在的目录应在共享集内');
+      }
+      assertTrue(isSharedProjectPath('src/app.mjs') === false, '源码不在共享集内');
+      assertTrue(isSharedProjectPath('.specs/tree-ch/NOTES.md') === false, '各会话自己的 change 工件不在共享集内');
+      assertTrue(isSharedProjectPath('.flow-comet/flow-comet-state.json') === false, '运行时状态不在共享集内');
+      assertTrue(isSharedProjectPath('project/NOTES.md', { seedList: { 'in-and-back': ['project/NOTES.md'] } }) === true, '种子清单第二列应并入共享集');
+      assertTrue(isSharedProjectPath('tree/new.md', { treeCreated: ['tree/new.md'] }) === true, '树里新建的长期文件应并入共享集');
+      let threw = false;
+      try { isSharedProjectPath(posix(path.join(dir, 'CONTEXT.md'))); } catch { threw = true; }
+      assertTrue(threw === true, '绝对路径不是项目根相对路径，应抛错而不是猜');
+      threw = false;
+      try { isSharedProjectPath('~/CONTEXT.md'); } catch { threw = true; }
+      assertTrue(threw === true, '~ 缩写应抛错');
+      threw = false;
+      try { isSharedProjectPath('a/../CONTEXT.md'); } catch { threw = true; }
+      assertTrue(threw === true, '含 .. 分段应抛错');
+      assertTrue(SHARED_FILE_FACE.dirs.indexOf('docs/') >= 0, '长期文档目录在共享集内');
+
+      // ④ 种子清单：缺失 / 损坏不再当成「只剩产品必需面」（方向对共享写是放行）。
+      const missingSeed = await readSeedList(dir);
+      assertTrue(missingSeed.list === null && missingSeed.problems.length > 0, '清单缺失应报问题而不是空列');
+      writeFile(dir, '.flow-comet/change-seed-list.json', JSON.stringify({ 'only-in': ['docs/internal/'], 'in-and-back': ['CONTEXT.md'] }));
+      const seed = await readSeedList(dir);
+      assertTrue(seed.problems.length === 0 && seed.list['in-and-back'].length === 1, '两列清单应可读回');
+      writeFile(dir, '.flow-comet/change-seed-list.json', JSON.stringify({ 'in-and-back': 'nope' }));
+      assertTrue((await readSeedList(dir)).problems.length > 0, '列不是数组应报问题');
+
+      // ⑤ 入口标记：只有「claim + change + --root + 绝对路径」齐全才算声明（检索里的字样不算）。
+      const marker = parseClaimMarker('请先执行 claim demo --root "' + posix(dir) + '"');
+      assertTrue(marker.found === true && marker.change === 'demo', '标记应解析出 change');
+      assertTrue(marker.problems.length === 0 && sameRootPath(marker.root, dir), '标记的根应解析为绝对路径');
+      const relativeMarker = parseClaimMarker('claim demo --root ./here');
+      assertTrue(relativeMarker.found === true && relativeMarker.problems.length > 0, '相对根应判不可用而不是放行');
+      assertTrue(parseClaimMarker('grep claim 的用法').found === false, '没有根值的字样不算声明');
+      assertTrue(formatClaimMarker({ change: 'demo', root: posix(dir) }).includes('claim demo'), '标记文本应可直接照抄');
+    },
+  },
+  // ---------- 守卫按解析后的目标根判（阶段 1 / 别的 change 根 / 树的协议与状态） ----------
+
+  {
+    name: '356 守卫按目标根判：阶段 1 写主仓 · 别的 change 的树 · 树内自写 · 树自己的协议',
+    run: (dir) => {
+      const tree = makeWorld(dir);
+      writeClaimFile(dir, 'sess-b', claimBody('tree-ch', tree));
+      const b = (payload) => runHook(['before_tool'], dir, { session_id: 'sess-b', tool_name: 'Write', tool_input: { file_path: payload } });
+
+      // 树内自写：允许写根就是树，按树的节点白名单判。
+      const treeSpecs = b(path.join(tree, '.specs', 'note.md'));
+      assertExit(treeSpecs, 0);
+      assertOut(treeSpecs, 'workflow-hook-guard-ok');
+      const treeSource = b(path.join(tree, 'src', 'a.mjs'));
+      assertExit(treeSource, 2);
+      assertOut(treeSource, 'BLOCKED');
+      assertOut(treeSource, '允许范围: .specs/');
+
+      // 阶段 1 的会话写回主仓：写入目标根 ≠ 允许写根 → 根外。文件通道与命令通道同判。
+      const mainSource = b(path.join(dir, 'src', 'x.mjs'));
+      assertExit(mainSource, 2);
+      assertOut(mainSource, 'BLOCKED');
+      assertOut(mainSource, '允许写根');
+      assertNotOut(mainSource, 'workflow-hook-guard-ok');
+      const mainViaBash = runHook(['before_tool'], dir, {
+        session_id: 'sess-b',
+        tool_name: 'Bash',
+        tool_input: { command: 'printf x > "' + posix(path.join(dir, 'src', 'y.mjs')) + '"' },
+      });
+      assertExit(mainViaBash, 2);
+      assertOut(mainViaBash, '允许写根');
+
+      // 会话根在主仓的另一个会话写这棵树：那棵树是别的 change 的根，按根外拦。
+      const foreign = runHook(['before_tool'], dir, { tool_name: 'Write', tool_input: { file_path: path.join(tree, 'src', 'b.mjs') } });
+      assertExit(foreign, 2);
+      assertOut(foreign, '允许写根');
+      assertOut(foreign, 'BLOCKED');
+
+      // 树自己的状态里绑定了协议：绑定存在即独占，判定按树内协议的声明面走（而不是环境变量那份）。
+      const custom = JSON.parse(fs.readFileSync(BUILTIN_PROTOCOL_SOURCE, 'utf8'));
+      custom.writeWhitelist = { review: ['src/'] };
+      writeFile(tree, 'reference/custom-protocol.json', JSON.stringify(custom, null, 2));
+      writeState(tree, runningState('tree-ch', 'review', { protocolPath: path.join(tree, 'reference', 'custom-protocol.json') }));
+      const underCustom = b(path.join(tree, '.specs', 'again.md'));
+      assertExit(underCustom, 2);
+      assertOut(underCustom, '允许范围: src/');
+      const customAllowsSource = b(path.join(tree, 'src', 'c.mjs'));
+      assertExit(customAllowsSource, 0);
+      assertOut(customAllowsSource, 'workflow-hook-guard-ok');
+
+      // 反向：把绑定移除，同一条树内源码写在默认协议下必须回到白名单拦截（判据确实换了来源）。
+      writeState(tree, runningState('tree-ch', 'review'));
+      const backToDefault = b(path.join(tree, 'src', 'c.mjs'));
+      assertExit(backToDefault, 2);
+      assertOut(backToDefault, '允许范围: .specs/');
+    },
+  },
+
+  {
+    name: '357 会话 claim 与交接锁的守卫面：过期/损坏 claim 停下 · 共享集由锁持有者独占',
+    run: (dir) => {
+      const tree = makeWorld(dir);
+      const write = (sessionId, filePath) => runHook(['before_tool'], dir, { session_id: sessionId, tool_name: 'Write', tool_input: { file_path: filePath } });
+
+      // ctx：过期 / 损坏的 claim 让跨根判据失去依据 —— 停，且点名 claim（不退回会话根猜）。
+      writeClaimFile(dir, 'sess-exp', claimBody('tree-ch', tree, { expiresAt: stamp(-2000) }));
+      const expired = write('sess-exp', path.join(tree, '.specs', 'a.md'));
+      assertExit(expired, 2);
+      assertOut(expired, 'claim');
+      assertOut(expired, '过期');
+      writeFile(dir, '.flow-comet/claims/sess-bad.json', '{ not json');
+      const broken = write('sess-bad', path.join(tree, '.specs', 'a.md'));
+      assertExit(broken, 2);
+      assertOut(broken, 'claim');
+
+      // 阶段 2：B 的 claim 指回主仓，交接锁落在交接目标根；共享集由持有者独占。
+      writeClaimFile(dir, 'sess-b', claimBody('tree-ch', dir, { phase: 'handover' }));
+      writeLockFile(dir, lockBody());
+      const aShared = write('sess-a', path.join(dir, 'CONTEXT.md'));
+      assertExit(aShared, 2);
+      assertOut(aShared, '交接进行中');
+      assertOut(aShared, 'sess-b');
+      const bShared = write('sess-b', path.join(dir, 'CONTEXT.md'));
+      assertExit(bShared, 0);
+      assertOut(bShared, 'workflow-hook-guard-ok');
+      // 共享放行只跳过节点白名单这一条判据：非共享目标仍按节点白名单判。
+      const bSource = write('sess-b', path.join(dir, 'src', 'z.mjs'));
+      assertExit(bSource, 2);
+      assertOut(bSource, '不允许写入');
+
+      // 锁过期：文件在场但不可用 → 停，并给「等 end 或过期后接管」的指引，不能当成没有锁。
+      writeLockFile(dir, lockBody({ expiresAt: stamp(-1000) }));
+      const expiredLock = write('sess-a', path.join(dir, 'CONTEXT.md'));
+      assertExit(expiredLock, 2);
+      assertTrue(/过期|交接进行中/.test(expiredLock.output), '过期锁应被当成「在场不可用」而不是没有锁: ' + expiredLock.output);
+      assertOut(expiredLock, 'expired');
+      assertOut(expiredLock, 'expiresAt');
+      assertOut(expiredLock, 'sess-b');
+      assertOut(expiredLock, '接管');
+      // 锁文件不可判定（形态坏了）：同样停，且不给「接管」误导——先确认没有交接在跑。
+      writeFile(dir, '.flow-comet/handover.lock', '{ not json');
+      const undecidable = write('sess-a', path.join(dir, 'CONTEXT.md'));
+      assertExit(undecidable, 2);
+      assertOut(undecidable, '不可判定');
+      // 持有进程已不在只作诊断：锁仍是有效的，别人照样不许写（失败方向是停，不是放行）。
+      writeLockFile(dir, lockBody({ pid: 2147483646 }));
+      const stalePid = write('sess-a', path.join(dir, 'CONTEXT.md'));
+      assertExit(stalePid, 2);
+      assertOut(stalePid, '交接进行中');
+      assertOut(stalePid, 'sess-b');
+
+      // 反向构造：锁移除后同一共享写回到节点白名单判（说明拦住它的是锁，不是别的判据）。
+      fs.rmSync(path.join(dir, '.flow-comet', 'handover.lock'));
+      const noLock = write('sess-a', path.join(dir, 'CONTEXT.md'));
+      assertExit(noLock, 2);
+      assertOut(noLock, '不允许写入');
+      assertNotOut(noLock, '交接进行中');
+    },
+  },
+
+  {
+    name: '358 CC 隔离区 carve-out：无 state 才放行 · 有 state 不是放行面 · state 读不出即停',
+    run: (dir) => {
+      const tree = makeWorld(dir);
+      writeClaimFile(dir, 'sess-b', claimBody('tree-ch', tree));
+
+      // ① 无 state 的隔离区：仍然放行（这是 CC 的隔离委托面，与当代 change 树无关）。
+      fs.mkdirSync(path.join(dir, '.claude', 'worktrees', 'fresh'), { recursive: true });
+      const fresh = runHook(['before_tool'], dir, {
+        tool_name: 'Write',
+        tool_input: { file_path: path.join(dir, '.claude', 'worktrees', 'fresh', 'src', 'a.mjs') },
+      });
+      assertExit(fresh, 0);
+      assertOut(fresh, 'workflow-hook-guard-ok');
+
+      // ② 有 state 的树不是放行面：它按自己的 change 根判，别的会话写它就是根外。
+      const intoTree = runHook(['before_tool'], dir, {
+        tool_name: 'Write',
+        tool_input: { file_path: path.join(dir, '.claude', 'worktrees', 'tree-ch', '.specs', 'x.md') },
+      });
+      assertExit(intoTree, 2);
+      assertOut(intoTree, 'BLOCKED');
+      assertOut(intoTree, '允许写根');
+
+      // ③ state 读不出：无法判定它是不是 change 根 → 停（不按隔离区放行）。
+      writeFile(dir, '.claude/worktrees/broken/.flow-comet/flow-comet-state.json', '{ not json');
+      const brokenState = runHook(['before_tool'], dir, {
+        tool_name: 'Write',
+        tool_input: { file_path: path.join(dir, '.claude', 'worktrees', 'broken', 'src', 'a.mjs') },
+      });
+      assertExit(brokenState, 2);
+      assertOut(brokenState, 'BLOCKED');
+      assertOut(brokenState, 'state');
+    },
+  },
+
+  {
+    name: '359 最小保护集只保护解析出的当前根 · 空闲两态：只拦机器状态文件',
+    run: (dir) => {
+      const tree = makeWorld(dir);
+      writeClaimFile(dir, 'sess-b', claimBody('tree-ch', tree));
+      const identity = (filePath) => runHook(['before_tool'], dir, {
+        session_id: 'sess-b',
+        agent_id: 'agent-abc123',
+        tool_name: 'Write',
+        tool_input: { file_path: filePath },
+      });
+
+      // 身份在场也拦：当前根（树）的机器状态文件。
+      const currentState = identity(path.join(tree, '.flow-comet', 'flow-comet-state.json'));
+      assertExit(currentState, 2);
+      assertOut(currentState, 'state 文件');
+      // 保护集只覆盖当前根：另一个根的机器状态文件不在其内（跨根控制面由写面声明与后校验承担）。
+      const otherState = identity(path.join(dir, '.flow-comet', 'flow-comet-state.json'));
+      assertExit(otherState, 0);
+      assertOut(otherState, 'subagent identity');
+
+      // 协调者通道：无论活跃还是空闲，机器状态文件恒拦（否则删掉状态就能重建宽松状态）。
+      const coordinatorState = runHook(['before_tool'], dir, {
+        tool_name: 'Write',
+        tool_input: { file_path: path.join(dir, '.flow-comet', 'flow-comet-state.json') },
+      });
+      assertExit(coordinatorState, 2);
+      assertOut(coordinatorState, 'state 文件');
+
+      // 空闲态（无 state）：普通写入放行，状态文件仍拦。
+      const idle = path.join(dir, 'idle');
+      installSurface(idle);
+      writeFile(idle, 'reference/workflow-protocol.json', fs.readFileSync(BUILTIN_PROTOCOL_SOURCE, 'utf8'));
+      const idlePlain = runHook(['before_tool'], idle, { tool_name: 'Write', tool_input: { file_path: path.join(idle, 'anything.md') } });
+      assertExit(idlePlain, 0);
+      assertOut(idlePlain, 'no active workflow');
+      const idleState = runHook(['before_tool'], idle, { tool_name: 'Write', tool_input: { file_path: path.join(idle, '.flow-comet', 'flow-comet-state.json') } });
+      assertExit(idleState, 2);
+      assertOut(idleState, 'state 文件');
+
+      // 空闲态（已完成）：同样只拦状态文件，协议文件放行。
+      const done = path.join(dir, 'done');
+      installSurface(done);
+      writeFile(done, 'reference/workflow-protocol.json', fs.readFileSync(BUILTIN_PROTOCOL_SOURCE, 'utf8'));
+      writeState(done, runningState('done-ch', null, { status: 'completed', currentNode: null, enteredNodes: [] }));
+      const donePlain = runHook(['before_tool'], done, { tool_name: 'Write', tool_input: { file_path: path.join(done, 'notes.md') } });
+      assertExit(donePlain, 0);
+      assertOut(donePlain, 'workflow completed');
+      const doneProtocol = runHook(['before_tool'], done, {
+        tool_name: 'Write',
+        tool_input: { file_path: path.join(done, '.claude', 'skills', 'flow-comet', 'reference', 'workflow-protocol.json') },
+      });
+      assertExit(doneProtocol, 0);
+      const doneState = runHook(['before_tool'], done, { tool_name: 'Write', tool_input: { file_path: path.join(done, '.flow-comet', 'flow-comet-state.json') } });
+      assertExit(doneState, 2);
+      assertOut(doneState, 'state 文件');
+    },
+  },
+  // ---------- dsh 桥接：工具根 / 归一 / 根·协议·会话身份透传（纯函数面） ----------
+
+  {
+    name: '360 dsh 桥接：工具根 · 盘符根归一 · 根/协议/会话身份透传 · 版本戳同源',
+    run: async (dir) => {
+      const bridgePath = path.join(REPO_ROOT, 'scripts', 'dsh-bridge.mjs');
+      if (!fs.existsSync(bridgePath)) {
+        console.error('SKIP: 桥接 loader 不在本检出（安装副本形态）——未覆盖，不是通过');
+        return;
+      }
+      const bridge = await import(pathToFileURL(bridgePath).href);
+      const changeRootModule = await import(pathToFileURL(path.join(SCRIPTS_DIR, 'lib', 'change-root.mjs')).href);
+
+      // ① 盘符根归一：桥接随 loader 分发、不能 import 技能树模块，故同一规则各存一份——两份必须同判。
+      const matrix = ['/d/x', '/D/Alpha beta', '/d', '/dev/x', '/etc/passwd', 'D:/x', '  D:/a b  ', '', 'relative/dir', null, 42];
+      for (const value of matrix) {
+        for (const osPlatform of ['win32', 'linux']) {
+          assertTrue(
+            bridge.normalizeToolWorkdir(value, { osPlatform }) === changeRootModule.normalizeToolWorkdir(value, { osPlatform }),
+            '桥接与根解析对同一输入的归一结果不一致: ' + JSON.stringify(value) + ' on ' + osPlatform,
+          );
+        }
+      }
+      assertTrue(bridge.normalizeToolWorkdir('/d/Alpha/beta', { osPlatform: 'win32' }) === 'D:/Alpha/beta', '工作目录的盘符形态应归一');
+
+      // ② 工具根：Bash 取 args.workdir，文件工具取绝对目标，取不到回落会话根（不切换判定根）。
+      const main = path.join(dir, 'main');
+      const tree = path.join(main, '.dsh', 'worktrees', 'demo');
+      // 根比较按真实路径：临时目录在 Windows 上常以短名（8.3）给出，向上查找会返回长形态。
+      const canon = (value) => {
+        try { return fs.realpathSync.native(value); } catch { return path.resolve(value); }
+      };
+      writeFile(tree, '.dsh/skills/flow-comet/SKILL.md', '# flow-comet\n');
+      fs.mkdirSync(path.join(tree, 'src', 'deep'), { recursive: true });
+      assertTrue(canon(bridge.locateFlowCometRoot(path.join(tree, 'src', 'deep'))) === canon(tree), '向上应找到最近的安装面根');
+      assertTrue(bridge.locateFlowCometRoot(main) === null, '没有安装面的目录不应被当成工具根');
+      const viaWorkdir = bridge.resolveToolRoot({ sessionRoot: main, canonicalName: 'Bash', args: { workdir: tree } });
+      assertTrue(canon(viaWorkdir.root) === canon(tree) && viaWorkdir.source === 'workdir', 'Bash 的工作目录应作为工具根');
+      if (process.platform === 'win32') {
+        const unified = tree.split(path.sep).join('/');
+        const posixForm = '/' + unified.charAt(0).toLowerCase() + unified.slice(2);
+        const viaPosix = bridge.resolveToolRoot({ sessionRoot: main, canonicalName: 'Bash', args: { workdir: posixForm } });
+        assertTrue(canon(viaPosix.root) === canon(tree), '盘符根形态的工作目录应先归一再用');
+      } else {
+        console.error('SKIP: 盘符根形态断言不适用（非 win32 平台）——未覆盖，不是通过');
+      }
+      const viaFile = bridge.resolveToolRoot({ sessionRoot: main, canonicalName: 'Write', args: { file_path: path.join(tree, 'src', 'a.mjs') } });
+      assertTrue(canon(viaFile.root) === canon(tree) && viaFile.source === 'file-target', '文件目标应作为工具根');
+      const viaRelative = bridge.resolveToolRoot({ sessionRoot: main, canonicalName: 'Bash', args: { workdir: 'src' } });
+      assertTrue(canon(viaRelative.root) === canon(main) && viaRelative.source === 'session-root', '相对工作目录不切换判定根');
+      const viaNone = bridge.resolveToolRoot({ sessionRoot: main, canonicalName: 'Read', args: { file_path: path.join(tree, 'x') } });
+      assertTrue(canon(viaNone.root) === canon(main) && viaNone.source === 'session-root', '非写面工具回落会话根');
+      const outsideWorld = bridge.resolveToolRoot({ sessionRoot: main, canonicalName: 'Bash', args: { workdir: dir } });
+      assertTrue(canon(outsideWorld.root) === canon(main), '根外工作目录不切换判定根');
+
+      // ③ 会话身份：只认非空字符串（缺失不伪造）。
+      assertTrue(bridge.sessionId({ agent: { session: { header: { id: ' sess-1 ' } } } }) === 'sess-1', '会话 id 应去空白');
+      assertTrue(bridge.sessionId({}) === null && bridge.sessionId(null) === null, '缺失会话 id 应为 null');
+
+      // ④ spawn 环境：根 / 协议 / 会话身份透传；缺失时删掉继承值（确定性回退，不带错根）。
+      const protocolInTree = path.join(tree, '.dsh', 'skills', 'flow-comet', 'reference', 'workflow-protocol.json');
+      writeFile(tree, '.dsh/skills/flow-comet/reference/workflow-protocol.json', fs.readFileSync(BUILTIN_PROTOCOL_SOURCE, 'utf8'));
+      assertTrue(bridge.existingRootProtocol(tree) === protocolInTree, '根内协议副本应可定位');
+      assertTrue(bridge.existingRootProtocol(main) === null, '根内没有副本时应报 null');
+      const env = bridge.guardEnv({
+        baseEnv: {
+          FLOW_COMET_RUN_ROOT: 'stale-root',
+          FLOW_COMET_PROTOCOL: 'stale-protocol',
+          FLOW_COMET_SESSION_ID: 'stale-session',
+          FLOW_COMET_SESSION_ROOT: 'stale-root-2',
+        },
+        toolRoot: tree,
+        protocolPath: protocolInTree,
+        sessionIdValue: 'sess-1',
+        sessionRootValue: main,
+        agentDepthValue: 2,
+      });
+      assertTrue(env.FLOW_COMET_RUN_ROOT === tree, '透传的运行根应是工具根');
+      assertTrue(env.FLOW_COMET_PROTOCOL === protocolInTree, '透传的协议应是根内副本');
+      assertTrue(env.FLOW_COMET_SESSION_ID === 'sess-1', '透传的会话 id 应来自会话头');
+      assertTrue(env.FLOW_COMET_SESSION_ROOT === main, '透传的会话根应来自会话头');
+      assertTrue(env.FLOW_COMET_AGENT_DEPTH === '2', '委派深度应透传为字符串');
+      assertTrue(env.FLOW_COMET_AGENT_DEPTH_SOURCE === 'dsh-bridge', '通道标记应与深度成对注入');
+      const pruned = bridge.guardEnv({
+        baseEnv: { FLOW_COMET_PROTOCOL: 'stale-protocol', FLOW_COMET_SESSION_ID: 'stale-session' },
+        toolRoot: main,
+        protocolPath: null,
+        sessionIdValue: null,
+        sessionRootValue: null,
+      });
+      assertTrue(!('FLOW_COMET_PROTOCOL' in pruned), '根内没有协议副本时应删掉继承值');
+      assertTrue(!('FLOW_COMET_SESSION_ID' in pruned), '没有会话 id 时应删掉继承值');
+      assertTrue(!('FLOW_COMET_SESSION_ROOT' in pruned), '没有会话根时应删掉继承值');
+
+      // ⑤ 版本戳同源：桥接的发布版本与安装版本标识一致（跨值同步的守卫在别处，这里钉住本文件的值）。
+      const installed = fs.readFileSync(path.join(SCRIPTS_DIR, '..', 'INSTALLED_VERSION'), 'utf8').trim();
+      assertTrue(bridge.version === installed, '桥接版本应与安装版本标识一致: ' + bridge.version + ' vs ' + installed);
+      // 身份标记必须是对象字面量形态：分发副本的静态锚按字面量取文本，赋值形态会让锚失效。
+      const source = fs.readFileSync(bridgePath, 'utf8');
+      assertTrue(source.includes("FLOW_COMET_AGENT_DEPTH_SOURCE: 'dsh-bridge'"), '身份通道标记应以对象字面量形态写死');
+      assertTrue(source.includes('normalizeToolWorkdir'), '归一规则应是具名实现（便于同判断言）');
+    },
+  },
+  // ---------- 工作树生命周期：平台路径 / 分支来源 / 停因 / 两列种子 / init 命令同源（纯函数面） ----------
+
+  {
+    name: '361 工作树路径与分支：三平台落点 · 默认分支与起点 · 停因 · 两列种子 · init 同源',
+    run: (dir) => {
+      // ① 三平台落点：树放在各平台自己的目录下（与安装面同一张表，不另推导）。
+      assertTrue(platformWorktreeRelativePath('claude-code', 'demo') === '.claude/worktrees/demo', 'claude-code 落点');
+      assertTrue(platformWorktreeRelativePath('codex', 'demo') === '.agents/worktrees/demo', 'codex 落点');
+      assertTrue(platformWorktreeRelativePath('dsh', 'demo') === '.dsh/worktrees/demo', 'dsh 落点');
+      let threw = false;
+      try { platformWorktreeRelativePath('unknown', 'demo'); } catch { threw = true; }
+      assertTrue(threw === true, '未知平台应抛错而不是猜目录');
+      assertTrue(worktreePath(dir, 'claude-code', 'demo') === path.join(dir, '.claude', 'worktrees', 'demo'), '树路径应由项目根拼出');
+
+      // ② 分支：前缀归一 + 与 change 同名；前缀形态非法即拒。
+      assertTrue(normalizeBranchPrefix('feat') === 'feat/', '缺尾斜杠的写法应归一');
+      assertTrue(normalizeBranchPrefix('feat/') === 'feat/', '已带尾斜杠应原样');
+      assertTrue(treeBranchName('feat', 'demo') === 'feat/demo', '树分支名 = 前缀 + change');
+      for (const bad of ['', '  ', '/abs', 'a//b', 'a/../b', 'has space', 'back\\slash']) {
+        threw = false;
+        try { normalizeBranchPrefix(bad); } catch { threw = true; }
+        assertTrue(threw === true, '非法分支前缀应拒绝: ' + JSON.stringify(bad));
+      }
+
+      // ③ 默认分支与起点引用：远端默认优先，其次项目约定候选；都没有则不猜。
+      assertTrue(pickDefaultBranch({ remoteHead: 'refs/remotes/origin/trunk' }).branch === 'trunk', '远端默认分支应优先');
+      assertTrue(pickDefaultBranch({ localBranches: ['main'] }).branch === 'main', '没有远端时按候选顺序取本地分支');
+      assertTrue(pickDefaultBranch({}).branch === null, '判不出默认分支时不猜');
+      assertTrue(pickBaseRef({ branch: 'dev', localBranches: ['dev'], remoteBranches: ['origin/dev'] }).ref === 'dev', '本地同名分支优先');
+      assertTrue(pickBaseRef({ branch: 'dev', localBranches: [], remoteBranches: ['origin/dev'] }).ref === 'origin/dev', '本地没有时用远端同名分支');
+      assertTrue(pickBaseRef({ branch: 'dev', localBranches: [], remoteBranches: [] }).ref === null, '两边都没有则不猜');
+
+      // ④ 建树计划：新建 / 恢复 / 停三种结论，每种停因可判别（报文给下一步）。
+      const baseFacts = { projectRoot: dir, changeId: 'demo', platform: 'claude-code', branchPrefix: 'feat/', isRepo: true, base: 'dev' };
+      const planned = planTreeCreate(baseFacts);
+      assertTrue(planned.action === 'create', '新鲜形态应判新建');
+      assertTrue(planned.treePath === path.join(dir, '.claude', 'worktrees', 'demo'), '计划里应给出树路径');
+      assertTrue(planned.branch === 'feat/demo' && planned.base === 'dev', '计划里应给出分支与起点');
+      const stops = [
+        ['not-a-repository', { ...baseFacts, isRepo: false }],
+        ['path-occupied', { ...baseFacts, treeExists: true }],
+        ['path-occupied', { ...baseFacts, registered: true }],
+        ['branch-exists', { ...baseFacts, branchExists: true }],
+        ['main-has-change', { ...baseFacts, mainActiveChange: 'demo' }],
+        ['main-has-change', { ...baseFacts, mainChangeDir: true }],
+        ['base-branch-missing', { ...baseFacts, base: null }],
+      ];
+      for (const [code, facts] of stops) {
+        const stopped = planTreeCreate(facts);
+        assertTrue(stopped.action === 'stop' && stopped.code === code, '停因应为 ' + code + '，实际 ' + stopped.code);
+        assertTrue(Array.isArray(stopped.recovery) && stopped.recovery.length > 0, code + ' 的停因应给恢复动作');
+      }
+      assertTrue(planTreeCreate({ ...baseFacts, resume: true }).code === CHANGE_TREE_CODES.WORKTREE_NOT_FOUND, '没有可恢复的树时应停');
+      const mismatch = planTreeCreate({ ...baseFacts, resume: true, treeExists: true, worktreeBranch: 'feat/other' });
+      assertTrue(mismatch.code === CHANGE_TREE_CODES.BRANCH_MISMATCH, '既有树的分支不符应停（不硬切）');
+      const resumed = planTreeCreate({ ...baseFacts, resume: true, treeExists: true, worktreeBranch: 'feat/demo' });
+      assertTrue(resumed.action === 'resume' && resumed.code === null, '分支一致时应复用既有树');
+
+      // ⑤ 种子候选面：安装面 / 运行时 / 模板来源 / 依赖 / 归档不进清单；别的 change 的工件也不进。
+      for (const rel of ['.claude/settings.local.json', '.dsh/skills/flow-comet/SKILL.md', '.flow-comet/flow-comet-state.json', 'flow-kit/templates/CHANGE.md', 'node_modules/x/index.js', 'dist/bundle.js', '.specs/archive/a-b/CHANGE.md', '.specs/backups/b/meta.json', '.specs/other-ch/NOTES.md']) {
+        assertTrue(isExcludedSeedPath(rel) === true, rel + ' 应从种子候选面排除');
+      }
+      for (const rel of ['.specs/CONTEXT.md', '.specs/LESSONS.md', '.specs/adr/ADR-001.md', 'docs/internal/NOTE.md', 'CONTEXT.md']) {
+        assertTrue(isExcludedSeedPath(rel) === false, rel + ' 应在种子候选面内');
+      }
+      assertTrue(seedEntryForPath('.specs/adr/ADR-001.md') === '.specs/adr/', '归档决策记录按目录收');
+      assertTrue(seedEntryForPath('docs/internal/a/b.md') === 'docs/internal/', '长期文档按目录收');
+      assertTrue(seedEntryForPath('.specs/CONTEXT.md') === '.specs/CONTEXT.md', '记录面按文件收');
+
+      // ⑥ 两列：项目级记录面带进并带回，其余只带进；差异与合并保留人工改过的列归属。
+      const proposal = buildSeedProposal(['.specs/CONTEXT.md', 'notes/scratch.md', 'docs/guide/a.md']);
+      assertTrue(proposal['in-and-back'].includes('.specs/CONTEXT.md'), '记录面应进「带进并带回」列');
+      assertTrue(proposal['only-in'].includes('notes/scratch.md'), '非记录面应进「只带进」列');
+      const list = { 'only-in': ['notes/scratch.md'], 'in-and-back': ['.specs/CONTEXT.md'] };
+      const diff = diffSeedList(list, ['notes/scratch.md', '.specs/CONTEXT.md', 'docs/new.md']);
+      assertTrue(diff.changed === true && diff.added.includes('docs/new.md'), '主仓新出现的面应列为新增');
+      const removedDiff = diffSeedList(list, ['notes/scratch.md']);
+      assertTrue(removedDiff.removed.includes('.specs/CONTEXT.md'), '清单里有、主仓已没有的面应列为消失');
+      const merged = mergeSeedList({ 'only-in': ['.specs/CONTEXT.md'], 'in-and-back': [] }, ['.specs/CONTEXT.md', 'fresh.md']);
+      assertTrue(merged.list['only-in'].includes('.specs/CONTEXT.md'), '人工调整过的列归属应保留（不按默认重算）');
+      assertTrue(merged.list['only-in'].includes('fresh.md'), '新条目按默认归属进列');
+      assertTrue(seedSnapshotDir(dir, 'demo') === path.join(dir, '.specs', 'demo', '.seed'), '种子快照落点应在 change 目录下');
+
+      // ⑦ 安装面判据：15 项检查（技能入口 / 引擎副本 / 协议 / 9 份模板 / hook / rules）逐一可判。
+      const tree = path.join(dir, '.claude', 'worktrees', 'demo');
+      const before = evaluateInstallSurface({ treeRoot: tree, platform: 'claude-code' });
+      assertTrue(before.ok === false, '空树应判安装面不全');
+      for (const required of ['skill:entry', 'skill:engine', 'protocol', 'hook', 'rules', 'template:CHANGE.md']) {
+        assertTrue(before.missing.some((item) => item.id === required), '缺件清单应点名 ' + required);
+      }
+      installSurface(tree);
+      for (const name of REQUIRED_TEMPLATES) writeFile(tree, 'flow-kit/templates/' + name, '# template\n');
+      writeFile(tree, '.claude/settings.local.json', JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: 'command', command: 'node comet-hook-guard.mjs before_tool' }] }] } }));
+      writeFile(tree, '.claude/rules/flow-comet-orchestration.md', '# rules\n');
+      const after = evaluateInstallSurface({ treeRoot: tree, platform: 'claude-code' });
+      assertTrue(after.ok === true, '装齐后应判安装面齐全，缺: ' + after.missing.map((item) => item.id).join(','));
+      assertTrue(after.checks.length === 3 + REQUIRED_TEMPLATES.length + 2, '检查项数应覆盖技能/协议/模板/hook/rules');
+
+      // ⑧ init 命令形态与建树同源：cwd 在树、树内副本、树内协议、前缀同一份。
+      const init = renderInitCommand({ treeRoot: tree, platform: 'claude-code', changeId: 'demo', branchPrefix: 'feat/' });
+      assertTrue(init.cwd === tree, 'init 的 cwd 应是树');
+      assertTrue(init.protocolInsideTree === true, 'init 用的协议必须落在树内');
+      assertTrue(init.expectedBranch === treeBranchName('feat/', 'demo'), 'init 期望的分支应与建树同一算法');
+      assertTrue(init.args.includes('--branch-prefix') && init.args.includes('feat/'), 'init 应带同源的前缀');
+      assertTrue(init.command.includes('skills/flow-comet/scripts/workflow-state.mjs') || init.command.includes('skills\\flow-comet\\scripts\\workflow-state.mjs'), 'init 应使用树内引擎副本');
+      assertTrue(init.claimMarker.includes('claim demo'), 'init 应给出入口标记');
+    },
+  },
+
+  // ---------- 工作树生命周期端到端：真 git 仓库 + 假安装器（不联网、不装依赖） ----------
+
+  {
+    name: '362 工作树端到端：建树装面 · 两列种子与快照 · 恢复不覆盖 · 移除守卫 · 命令行退出码',
+    run: async (dir) => {
+      const repo = path.join(dir, 'repo');
+      fs.mkdirSync(repo, { recursive: true });
+      assertTrue(git(['init'], repo).status === 0, '夹具仓库应能初始化');
+      git(['symbolic-ref', 'HEAD', 'refs/heads/dev'], repo);
+      writeFile(repo, '.gitignore', '.specs/\ndocs/internal/\nnotes/\n');
+      writeFile(repo, '.specs/CONTEXT.md', '# CONTEXT\n\n主仓形态。\n');
+      writeFile(repo, '.specs/LESSONS.md', '# LESSONS\n\n### L-001 夹具教训\n');
+      writeFile(repo, 'docs/internal/NOTE.md', '工作笔记\n');
+      writeFile(repo, 'docs/guide/a.md', '# 指南\n');
+      writeFile(repo, 'notes/scratch.md', '草稿\n');
+      writeFile(repo, '.claude/skills/flow-comet/SKILL.md', '# flow-comet\n');
+      const installer = path.join(repo, 'tools', 'fake-installer.mjs');
+      writeFile(repo, 'tools/fake-installer.mjs', "import fs from 'fs';\nimport path from 'path';\nconst argv = process.argv.slice(2);\nconst target = argv[argv.indexOf('--target') + 1];\nconst platform = argv[argv.indexOf('--platform') + 1] || 'claude-code';\nconst top = platform === 'codex' ? '.agents' : platform === 'dsh' ? '.dsh' : '.claude';\nconst skill = path.join(target, top, 'skills', 'flow-comet');\nfs.mkdirSync(path.join(skill, 'scripts'), { recursive: true });\nfs.mkdirSync(path.join(skill, 'reference'), { recursive: true });\nfs.writeFileSync(path.join(skill, 'SKILL.md'), '# flow-comet\\n');\nfs.writeFileSync(path.join(skill, 'scripts', 'workflow-state.mjs'), '// engine copy\\n');\nfs.writeFileSync(path.join(skill, 'reference', 'workflow-protocol.json'), '{\"schemaVersion\":1,\"nodes\":[{\"id\":\"open\"}]}');\nfor (const name of ['CHANGE.md', 'REQUIREMENT.md', 'DESIGN.md', 'TASK.md', 'SUMMARY.md', 'TEST.md', 'REVIEW.md', 'CONTEXT.md', 'LESSONS.md']) {\n  const file = path.join(target, 'flow-kit', 'templates', name);\n  fs.mkdirSync(path.dirname(file), { recursive: true });\n  fs.writeFileSync(file, '# template\\n');\n}\nfs.mkdirSync(path.join(target, '.claude', 'rules'), { recursive: true });\nfs.writeFileSync(path.join(target, '.claude', 'settings.local.json'), JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: 'command', command: 'node comet-hook-guard.mjs before_tool' }] }] } }));\nfs.writeFileSync(path.join(target, '.claude', 'rules', 'flow-comet-orchestration.md'), '# rules\\n');\n");
+      const staged = git(['add', '.gitignore', 'docs/guide', 'tools', '.claude'], repo);
+      assertTrue(staged.status === 0, '夹具应能暂存: ' + staged.out);
+      const commit = git(['-c', 'user.email=fixture@example.com', '-c', 'user.name=fixture', 'commit', '-m', 'fixture'], repo);
+      assertTrue(commit.status === 0, '夹具应能提交: ' + commit.out);
+
+      const createOptions = { root: repo, change: 'demo', platform: 'claude-code', branchPrefix: 'feat/', installer, confirmSeed: true };
+      const created = await createTree(createOptions);
+      assertTrue(created.status === 'created', '建树应成功: ' + JSON.stringify({ code: created.code, message: created.message }));
+      const tree = path.join(repo, '.claude', 'worktrees', 'demo');
+      assertTrue(fs.existsSync(tree), '树目录应存在');
+      assertTrue(fs.existsSync(path.join(tree, '.claude', 'skills', 'flow-comet', 'SKILL.md')), '树里应有安装面');
+      assertTrue(git(['branch', '--list', 'feat/demo'], repo).out.includes('feat/demo'), '树分支应已创建');
+      assertTrue(created.init.expectedBranch === 'feat/demo' && created.init.cwd === tree, '建树结果应给出同源的 init 形态');
+
+      // 两列种子：项目级记录面「带进并带回」，其余「只带进」；快照留下建树时的主仓原样。
+      const seedFile = path.join(repo, '.flow-comet', 'change-seed-list.json');
+      assertTrue(fs.existsSync(seedFile), '确认后应写两列清单');
+      const seedList = JSON.parse(fs.readFileSync(seedFile, 'utf8'));
+      assertTrue(seedList['in-and-back'].includes('.specs/CONTEXT.md'), '记录面应在「带进并带回」列');
+      assertTrue(seedList['only-in'].includes('notes/scratch.md'), '非记录面应在「只带进」列');
+      assertTrue(fs.readFileSync(path.join(tree, '.specs', 'CONTEXT.md'), 'utf8').includes('主仓形态'), '种子应复制进树');
+      const snapshot = path.join(tree, '.specs', 'demo', '.seed', '.specs', 'CONTEXT.md');
+      assertTrue(fs.existsSync(snapshot), '建树应留种子快照（交接三方合并的 base）');
+
+      // 恢复：复用既有树与分支；树里演化过的记录与快照不被主仓内容覆盖。
+      fs.writeFileSync(snapshot, '# CONTEXT\n\n树里演化后的形态。\n', 'utf8');
+      const resumed = await createTree({ ...createOptions, resume: true });
+      assertTrue(resumed.status === 'resumed', '已有树应走恢复而不是重建: ' + JSON.stringify({ code: resumed.code, message: resumed.message }));
+      assertTrue(fs.readFileSync(snapshot, 'utf8').includes('树里演化后的形态'), '恢复不得覆盖已存在的种子快照');
+
+      // 移除守卫：脏树 / 未确认 / change 未跑完 / 状态不符 / 状态读不出，都先停。
+      const dirty = await removeTree({ root: repo, change: 'demo', branchPrefix: 'feat/' });
+      assertTrue(dirty.code === 'tree-dirty', '树里有未提交改动应先停: ' + dirty.code);
+      const unconfirmed = await removeTree({ root: repo, change: 'demo', branchPrefix: 'feat/', force: true });
+      assertTrue(unconfirmed.code === 'confirmation-required', '删除必须有显式确认: ' + unconfirmed.code);
+      writeState(tree, runningState('demo', 'execute', { status: 'running' }));
+      const running = await removeTree({ root: repo, change: 'demo', branchPrefix: 'feat/', force: true, yes: true });
+      assertTrue(running.code === 'tree-change-running', 'change 未跑完不得删树: ' + running.code);
+      writeState(tree, runningState('other', 'execute', { status: 'running' }));
+      const mismatched = await removeTree({ root: repo, change: 'demo', branchPrefix: 'feat/', force: true, yes: true });
+      assertTrue(mismatched.code === 'state-mismatch', '树里是别的 change 时应停: ' + mismatched.code);
+      writeFile(tree, '.flow-comet/flow-comet-state.json', '{ not json');
+      const unreadable = await removeTree({ root: repo, change: 'demo', branchPrefix: 'feat/', force: true, yes: true });
+      assertTrue(unreadable.code === 'state-unreadable', '树内 state 读不出应停: ' + unreadable.code);
+      writeState(tree, runningState('demo', 'archive', { status: 'completed' }));
+      const removed = await removeTree({ root: repo, change: 'demo', branchPrefix: 'feat/', force: true, yes: true });
+      assertTrue(removed.status === 'removed', '确认后应删树: ' + JSON.stringify({ code: removed.code, message: removed.message }));
+      assertTrue(!fs.existsSync(tree), '树目录应已删除');
+      assertTrue(removed.branchKept === true, '删树后分支与提交应保留');
+
+      // 命令行：退出码按「完成 0 / 按设计停下 2 / 意外 1」分派。
+      const cli = path.join(SCRIPTS_DIR, 'change-tree.mjs');
+      const notRepo = spawnSync(process.execPath, [cli, 'create', 'demo9', '--root', dir, '--platform', 'claude-code'], { cwd: dir, encoding: 'utf8', timeout: 120000 });
+      assertTrue(notRepo.status === 2, '不是仓库时应按设计停下（exit 2），实际 ' + notRepo.status);
+      assertTrue(String(notRepo.stdout).includes('STOP: not-a-repository'), '停因应可判别');
+      const help = spawnSync(process.execPath, [cli, '--help'], { cwd: dir, encoding: 'utf8', timeout: 120000 });
+      assertTrue(help.status === 0 && String(help.stdout).includes('用法'), '帮助应按完成退出');
+    },
+  },
+
+  // ---------- 交接：三方增量合并 / 续编与引用改写（同一条才停、归档清单与种子快照不改） ----------
+
+  {
+    name: '363 交接三方合并与编号：增量自动合 · 同条冲突停 · 续编映射 · 跳过种子快照与归档清单',
+    run: async (dir) => {
+      // ① 三方合并的正例与反例。
+      const base = '# 记录\n\n- 一\n- 二\n';
+      const mainOnly = '# 记录\n\n- 一\n- 二\n- 主仓新增\n';
+      const treeOnly = '# 记录\n\n- 一\n- 二\n- 树新增\n';
+      const both = mergeThreeWay({ base, main: mainOnly, tree: treeOnly, kind: 'lines' });
+      assertTrue(both.ok === true, '两侧各加不同行应自动合并');
+      assertTrue(both.text.includes('主仓新增') && both.text.includes('树新增'), '两侧新增都应保留');
+      const treeChanged = mergeThreeWay({ base, main: base, tree: treeOnly, kind: 'lines' });
+      assertTrue(treeChanged.ok === true && treeChanged.text.includes('树新增'), '主仓未改时树侧改动应生效');
+      const mainChanged = mergeThreeWay({ base, main: mainOnly, tree: base, kind: 'lines' });
+      assertTrue(mainChanged.ok === true && mainChanged.changed === false && mainChanged.text === mainOnly, '树侧未改时应保留主仓（不算冲突）');
+      const sameLine = mergeThreeWay({
+        base: '- 一\n- 二\n',
+        main: '- 一（主仓改写）\n- 二\n',
+        tree: '- 一（树改写）\n- 二\n',
+        kind: 'lines',
+      });
+      assertTrue(sameLine.ok === false, '同一行被两边改成不同内容应停下');
+      assertTrue(sameLine.conflicts.length > 0 && sameLine.text === null, '冲突时不得给出写回文本');
+      // 记录面按「条」：同一条目被两边改 → 停在条上，而不是整文件。
+      const lessonBase = '# LESSONS\n\n### L-001 夹具教训\n\n- 原样\n\n### L-002 另一条\n\n- 原样\n';
+      const lessonConflict = mergeThreeWay({
+        base: lessonBase,
+        main: lessonBase.replace('- 原样\n\n### L-002', '- 主仓改过\n\n### L-002'),
+        tree: lessonBase.replace('### L-001 夹具教训\n\n- 原样', '### L-001 夹具教训\n\n- 树改过'),
+        kind: 'lessons',
+      });
+      assertTrue(lessonConflict.ok === false, '同一条目被两边改应停下');
+      assertTrue(String(lessonConflict.conflicts[0].keys.join(',')).includes('entry:L-001'), '冲突应点名到条目');
+      // 行尾：按主仓形态写回（主仓 CRLF 时结果保持 CRLF）。
+      const crlfBase = '# 记录\r\n\r\n- 一\r\n';
+      const crlfMerged = mergeThreeWay({ base: crlfBase, main: crlfBase + '- 主仓\r\n', tree: crlfBase + '- 树\r\n', kind: 'lines' });
+      assertTrue(crlfMerged.ok === true && crlfMerged.text.includes('主仓') && crlfMerged.text.includes('树'), 'CRLF 主仓应能合并');
+      assertTrue(crlfMerged.text.split('\n').length - 1 === crlfMerged.text.split('\r\n').length - 1, '合并结果不得混入裸 LF');
+      const roundTrip = joinUnits(splitUnits(crlfBase, 'lines'));
+      assertTrue(roundTrip === crlfBase, '按单元切分再拼回应逐字节一致（含行尾与末尾换行）');
+      assertTrue(unitKey('lessons', '### L-007 题目') === 'entry:L-007', '教训条目按编号取 key');
+      assertTrue(unitKey('context', '| 术语 | 说明 |').startsWith('row:术语'), '决策/术语表按首列取 key');
+
+      // ② 续编：树里新增条目按主仓当前最大号往后排，并留旧号到新号的映射。
+      const mainLessons = '# LESSONS\n\n### L-001 甲\n\n### L-002 乙\n\n### L-003 丙\n';
+      const treeLessons = '# LESSONS\n\n### L-001 甲\n\n### L-002 乙\n\n### L-003 丙\n\n### L-001 树里新条目\n';
+      const plan = planLessonRenumber({ mainLessons, treeLessons, baseLessons: mainLessons });
+      assertTrue(plan.ok === true, '编号连续的主仓应可续编');
+      assertTrue(plan.maxBefore === 3 && plan.maxAfter === 4, '续编应从主仓最大号往后一位');
+      assertTrue(plan.mapping.length === 1 && plan.mapping[0].old === 'L-001' && plan.mapping[0].new === 'L-004', '映射应为旧号到新号');
+      // 已经交回过的条目：种子快照里没有、主仓里已有同一条（上一趟交回的），对齐主仓号而不是再占新号。
+      const handedBack = planLessonRenumber({
+        mainLessons,
+        treeLessons: mainLessons.replace('### L-002 乙', '### L-009 乙'),
+        baseLessons: '# LESSONS\n\n### L-001 甲\n\n### L-003 丙\n',
+      });
+      assertTrue(handedBack.mapping.some((row) => row.handedBackBefore === true), '已经交回过的条目应对齐主仓号而不是重新分配');
+      const duplicated = planLessonRenumber({ mainLessons: '# LESSONS\n\n### L-001 甲\n\n### L-001 甲二号\n', treeLessons: '', baseLessons: '' });
+      assertTrue(duplicated.ok === false && String(duplicated.problems[0]).includes('重复'), '主仓编号重复应判不可续编');
+      assertTrue(rewriteLessonRefs('见 L-002 与 L-0020、XL-002。', [{ old: 'L-002', new: 'L-004' }]) === '见 L-004 与 L-0020、XL-002。', '只改写完整的 L-NNN 记号');
+      assertTrue(validateLessonsNumbering('### L-001 甲\n\n### L-003 丙\n').ok === false, '编号不连续应判不合法');
+      assertTrue(validateLessonsNumbering('### L-001 甲\n\n### L-002 乙\n').ok === true, '连续编号应判合法');
+      assertTrue(parseLessonEntries(treeLessons).entries.length === 4, '条目解析应数得清');
+
+      // ③ 改号面：树里的 .specs 记录与变更日志要改，种子快照与归档遗留清单不改。
+      assertTrue(isRenumberExcluded('.specs/demo/.seed/.specs/LESSONS.md') === true, '种子快照不得改号');
+      assertTrue(isRenumberExcluded('.specs/demo/.handback/journal.json') === true, '交接日志不得改号');
+      assertTrue(isRenumberExcluded('.specs/archive/a-b/KNOWN-ISSUES.md') === true, '归档遗留清单不得改号');
+      assertTrue(isRenumberExcluded('.specs/archive/a-b/CHANGE.md') === false, '归档正文参与改号');
+      const tree = path.join(dir, 'tree');
+      writeFile(tree, '.specs/demo/NOTES.md', '见 L-002 的处置。\n');
+      writeFile(tree, '.specs/CHANGELOG.md', '- 记 L-002 的教训\n');
+      writeFile(tree, '.specs/demo/.seed/.specs/NOTES.md', '见 L-002 的处置。\n');
+      writeFile(tree, '.specs/archive/2026-01-01-demo/KNOWN-ISSUES.md', '见 L-002 的遗留项。\n');
+      const targets = selectRenumberTargets(tree).map((file) => posix(path.relative(tree, file)));
+      assertTrue(targets.includes('.specs/demo/NOTES.md') && targets.includes('.specs/CHANGELOG.md'), '改号目标应包含记录面与变更日志');
+      assertTrue(targets.includes('.specs/archive/2026-01-01-demo/CHANGE.md') === false, '不存在的文件不应进目标');
+      const applied = await applyLessonRenumber({ treeRoot: tree, mapping: [{ old: 'L-002', new: 'L-004' }] });
+      assertTrue(applied.files === 2, '应改两个文件（种子快照与归档清单跳过），实际 ' + applied.files);
+      assertTrue(fs.readFileSync(path.join(tree, '.specs', 'demo', 'NOTES.md'), 'utf8').includes('L-004'), '树内记录引用应改写');
+      assertTrue(fs.readFileSync(path.join(tree, '.specs', 'CHANGELOG.md'), 'utf8').includes('L-004'), '变更日志里的编号应同步');
+      assertTrue(fs.readFileSync(path.join(tree, '.specs', 'demo', '.seed', '.specs', 'NOTES.md'), 'utf8').includes('L-002'), '种子快照引用不得改写');
+      assertTrue(fs.readFileSync(path.join(tree, '.specs', 'archive', '2026-01-01-demo', 'KNOWN-ISSUES.md'), 'utf8').includes('L-002'), '归档遗留清单不得改写');
+    },
+  },
+  // ---------- 交接：备份（命名 / 校验和 / 不自动删）· 清单段 · 删树前置 ----------
+
+  {
+    name: '364 交接备份与清单：命名可复原 · 校验和可复算 · 清单六段 · 删树必须先完成收尾',
+    run: async (dir) => {
+      // ① 备份命名：文件名安全（不含冒号），且能从目录名复原出 change 与时间。
+      const fixed = new Date(2026, 0, 2, 3, 4, 5);
+      assertTrue(formatBackupStamp(fixed) === '20260102-030405', '备份时间戳应是文件名安全形态');
+      const name = backupDirName('demo', fixed);
+      assertTrue(name === '20260102-030405-demo-handback', '备份目录名应可复原');
+      assertTrue(!name.includes(':'), '备份目录名不得含冒号（Windows 落盘会失败）');
+      const parsed = parseBackupDirName(name);
+      assertTrue(parsed !== null && parsed.changeId === 'demo' && parsed.stamp === '20260102-030405', '备份目录名应能解析回 change 与时刻');
+      assertTrue(parseBackupDirName('random-dir') === null, '不是本脚本写的目录不应当候选');
+
+      // ② 备份内容：主仓原件 + 树的记录面与 state + 分支/提交 + 映射 + 校验和；校验和可复算。
+      const main = path.join(dir, 'main');
+      const tree = path.join(dir, 'tree');
+      writeFile(main, '.specs/CONTEXT.md', '# CONTEXT\n');
+      writeFile(main, '.specs/LESSONS.md', '# LESSONS\n');
+      writeFile(main, '.specs/CHANGELOG.md', '# CHANGELOG\n');
+      writeFile(tree, '.specs/demo/CHANGE.md', '# CHANGE\n');
+      writeState(tree, runningState('demo', 'archive', { status: 'completed' }));
+      const mapping = [{ old: 'L-002', new: 'L-004' }];
+      const backup = await createBackup({
+        mainRoot: main,
+        treeRoot: tree,
+        changeId: 'demo',
+        mainFiles: [
+          { rel: '.specs/CONTEXT.md', file: path.join(main, '.specs', 'CONTEXT.md') },
+          { rel: '.specs/LESSONS.md', file: path.join(main, '.specs', 'LESSONS.md') },
+          { rel: '.specs/CHANGELOG.md', file: path.join(main, '.specs', 'CHANGELOG.md') },
+        ],
+        mapping,
+        branch: 'feat/demo',
+        treeHead: 'abc123',
+        mainHead: 'def456',
+      });
+      assertTrue(backup.verified === true, '备份写完应立即复算通过');
+      assertTrue(posix(backup.dir).includes('.specs/backups/'), '备份应落在主仓的备份目录下');
+      for (const rel of ['meta.json', 'mapping.json', 'branch.txt', 'README.txt', 'CHECKSUMS.txt', 'main/.specs/CONTEXT.md', 'tree/.specs/demo/CHANGE.md', 'tree/.flow-comet/flow-comet-state.json']) {
+        assertTrue(fs.existsSync(path.join(backup.dir, ...rel.split('/'))), '备份应包含 ' + rel);
+      }
+      assertTrue(JSON.parse(fs.readFileSync(path.join(backup.dir, 'mapping.json'), 'utf8'))[0].new === 'L-004', '映射应写进备份');
+      const branchText = fs.readFileSync(path.join(backup.dir, 'branch.txt'), 'utf8').split('\n');
+      assertTrue(branchText[0] === 'feat/demo' && branchText[1] === 'abc123', '分支与提交应写进备份（可据以还原）');
+      assertTrue(verifyBackup(backup.dir).ok === true, '校验和应可复算');
+      fs.appendFileSync(path.join(backup.dir, 'main', '.specs', 'CONTEXT.md'), '被改过\n');
+      const tampered = verifyBackup(backup.dir);
+      assertTrue(tampered.ok === false && String(tampered.problems[0]).includes('校验和不符'), '内容变了应判校验和不符');
+
+      // ③ 列举与用量：只认本脚本的命名；备份不自动删（同名再写一次应停下，不覆盖）。
+      const items = await listBackups(main);
+      assertTrue(items.length === 1 && items[0].changeId === 'demo', '列举应只认本脚本写的目录');
+      const usage = describeBackupUsage(items);
+      assertTrue(usage.count === 1 && usage.bytes > 0 && usage.oldest === items[0].name, '用量摘要应报份数、体积与最旧一份');
+      let backupStop = null;
+      try {
+        await createBackup({ mainRoot: main, treeRoot: tree, changeId: 'demo', dir: backup.dir, mainFiles: [] });
+      } catch (error) { backupStop = error; }
+      assertTrue(backupStop !== null && backupStop.code === HANDBACK_CODES.BACKUP_EXISTS, '同名备份已存在应停下而不是覆盖');
+
+      // ④ 清单六段：搬回 / 备份与校验和 / 树内 git status / 编号映射 / 冲突处置 / 归档遗留清单未改。
+      const checklist = buildChecklist({
+        changeId: 'demo',
+        mainRoot: main,
+        archive: { name: '2026-01-01-demo', files: [{ rel: 'CHANGE.md', sha256: 'aaa', bytes: 3 }] },
+        merge: { files: [{ action: 'created', rel: 'CONTEXT.md', sha256: 'bbb' }] },
+        backup: { dir: backup.dir, checksumsSha: 'ccc', fileCount: 2, bytes: 10, verified: true },
+        gitStatus: { tree: ['?? .specs/demo/x.md'], main: [] },
+        renumber: { mapping },
+        conflicts: [],
+        archiveKi: { unchanged: true, after: 'ki-sha' },
+        delivery: { branch: 'feat/demo', prTarget: 'dev', mergeMode: 'squash' },
+      });
+      const lines = renderChecklistLines(checklist).join('\n');
+      for (const label of ['CHECKLIST:', 'COPY:', 'BACKUP:', 'BACKUP SHA256:', 'GIT STATUS(tree):', 'MAPPING:', 'CONFLICTS:', 'ARCHIVE KI:']) {
+        assertTrue(lines.includes(label), '清单应含段 ' + label);
+      }
+      assertTrue(lines.includes('L-002 -> L-004'), '清单应给编号映射');
+      assertTrue(lines.includes('未改'), '清单应报告归档遗留清单未改');
+      assertTrue(lines.includes('不自动删除'), '清单应提示备份不自动删');
+      const changedKi = renderChecklistLines(buildChecklist({ changeId: 'demo', mainRoot: main, archiveKi: { unchanged: false, before: 'a', after: 'b' } })).join('\n');
+      assertTrue(changedKi.includes('已变'), '遗留清单被改时必须报出来（不应发生）');
+      assertTrue(checklist.removeTree.requiresConfirmation === true && checklist.removeTree.command.includes('--yes'), '清单应给出需确认的删树命令');
+      assertTrue(checklist.removeTree.branchKept === true, '删树命令应说明分支保留');
+
+      // ⑤ 删树前置：先确认、再要求收尾清单完成；完成后才删（分支保留）。
+      const unconfirmed = await removeHandbackTree({ root: main, change: 'demo' });
+      assertTrue(unconfirmed.code === HANDBACK_CODES.CONFIRMATION_REQUIRED, '删树必须先显式确认: ' + unconfirmed.code);
+      const flat = path.join(dir, 'flat');
+      fs.mkdirSync(flat, { recursive: true });
+      const noTree = await removeHandbackTree({ root: flat, change: 'demo', yes: true });
+      assertTrue(noTree.code === HANDBACK_CODES.TREE_MISSING, '没有登记的树时应停: ' + noTree.code);
+
+      const repo = path.join(dir, 'repo');
+      fs.mkdirSync(repo, { recursive: true });
+      git(['init'], repo);
+      git(['symbolic-ref', 'HEAD', 'refs/heads/dev'], repo);
+      writeFile(repo, '.gitignore', '.specs/\n');
+      writeFile(repo, 'README.md', '# fixture\n');
+      git(['add', '.gitignore', 'README.md'], repo);
+      git(['-c', 'user.email=fixture@example.com', '-c', 'user.name=fixture', 'commit', '-m', 'fixture'], repo);
+      const worktree = path.join(repo, '.claude', 'worktrees', 'demo');
+      const added = git(['worktree', 'add', '-b', 'feat/demo', worktree, 'dev'], repo);
+      assertTrue(added.status === 0, '夹具应能登记工作树: ' + added.out);
+      writeFile(worktree, '.specs/demo/.handback/journal.json', JSON.stringify({ change: 'demo', steps: [], lastCompleted: null }, null, 2));
+      const noChecklist = await removeHandbackTree({ root: repo, change: 'demo', branchPrefix: 'feat/', yes: true });
+      assertTrue(noChecklist.code === HANDBACK_CODES.JOURNAL_INCOMPLETE, '收尾清单没完成不得删树: ' + noChecklist.code);
+      assertTrue(fs.existsSync(worktree), '停下时树必须还在');
+      writeFile(worktree, '.specs/demo/.handback/journal.json', JSON.stringify({
+        change: 'demo',
+        steps: [{ id: 'checklist', status: 'completed', at: stamp(), detail: { mapping: [] } }],
+        lastCompleted: 'checklist',
+      }, null, 2));
+      const removed = await removeHandbackTree({ root: repo, change: 'demo', branchPrefix: 'feat/', yes: true });
+      assertTrue(removed.status === 'removed', '收尾完成后应删树: ' + JSON.stringify({ code: removed.code, message: removed.message }));
+      assertTrue(!fs.existsSync(worktree), '树目录应已删除');
+      assertTrue(removed.branchKept === true, '删树后分支与提交应保留');
+    },
+  },
+  // ---------- 引擎提示面：目标/根/cwd · 安装面 · 交接锁 · 备份阈值与候选 · 收尾提示 ----------
+
+  {
+    name: '365 引擎提示：目标与根同屏 · 安装面缺件点名 · 交接锁与共享集 · 备份阈值（默认/env/非法回退）· 提示不改门禁',
+    run: (dir) => {
+      writeState(dir, runningState('main-ch', 'review'));
+      writeFile(dir, '.specs/main-ch/CHANGE.md', '# CHANGE\n');
+      writeFile(dir, '.specs/main-ch/REQUIREMENT.md', '# REQUIREMENT\n');
+      writeFile(dir, '.specs/main-ch/DESIGN.md', '# DESIGN\n');
+      installSurface(dir);
+
+      // ① 目标 / 根 / cwd 同屏，安装面与交接面各一行；状态 JSON 仍可解析（提示行不破坏机器读）。
+      const status = runState(['status'], dir);
+      assertExit(status, 0);
+      const lines = status.output.split('\n');
+      const targetLine = lines.find((line) => line.startsWith('TARGET: '));
+      assertTrue(targetLine !== undefined, 'status 应打印 TARGET 行');
+      for (const token of ['main-ch', 'ROOT: ' + dir, 'CWD: ', '同根']) {
+        assertTrue(targetLine.includes(token), 'TARGET 行缺少 ' + token + '：' + targetLine);
+      }
+      const surfaceLine = lines.find((line) => line.startsWith('SURFACE: '));
+      assertTrue(surfaceLine !== undefined && surfaceLine.includes('缺'), '安装面缺件应被点名: ' + surfaceLine);
+      const handoverLine = lines.find((line) => line.startsWith('HANDOVER: '));
+      assertTrue(handoverLine !== undefined && handoverLine.includes('无交接锁') && handoverLine.includes('共享集'), '应打印交接锁与共享集: ' + handoverLine);
+      const parsed = parseStatusJson(status);
+      assertTrue(parsed !== null && parsed.change === 'main-ch', '提示行不得破坏 status 的机器可读块');
+
+      // ② 备份阈值：默认 5 份；超阈值才提示候选与删除命令（引擎只说，不删）。
+      for (let index = 1; index <= 6; index += 1) {
+        const day = String(index).padStart(2, '0');
+        writeFile(dir, '.specs/backups/202601' + day + '-000000-demo-handback/meta.json', '{}');
+      }
+      const over = runState(['status'], dir);
+      assertExit(over, 0);
+      assertOut(over, 'BACKUPS: 6 份');
+      assertOut(over, '最旧候选 1 份');
+      assertOut(over, 'backup-prune');
+      assertOut(over, '引擎不自动删');
+
+      // ③ 阈值可用环境变量覆盖；非法值回落默认并在 stderr 点名（提示不改退出码）。
+      const two = runState(['status'], dir, { FLOW_COMET_BACKUP_MAX_COUNT: '2' });
+      assertExit(two, 0);
+      assertOut(two, '最旧候选 4 份');
+      const invalid = runState(['status'], dir, { FLOW_COMET_BACKUP_MAX_COUNT: 'abc' });
+      assertExit(invalid, 0);
+      assertOut(invalid, 'FLOW_COMET_BACKUP_MAX_COUNT');
+      assertOut(invalid, '按默认 5');
+      const tiny = runState(['status'], dir, { FLOW_COMET_BACKUP_MAX_BYTES: '1' });
+      assertExit(tiny, 0);
+      assertOut(tiny, '最旧候选');
+      assertTrue(/最旧候选 [1-6] 份/.test(tiny.output), '体积超阈值应列出候选: ' + tiny.output);
+
+      // ④ 交接锁在场时点出持有者与到期时刻（读的不是自己的 claim，而是共享的锁）。
+      writeLockFile(dir, lockBody());
+      const held = runState(['status'], dir);
+      assertExit(held, 0);
+      assertOut(held, '交接锁在场');
+      assertOut(held, 'sess-b');
+      fs.rmSync(path.join(dir, '.flow-comet', 'handover.lock'));
+
+      // ⑤ 树根：提示要能说清「这是某平台的树、主仓在哪、树内命令怎么照抄」。
+      const tree = path.join(dir, '.claude', 'worktrees', 'demo');
+      writeState(tree, runningState('demo', 'archive', {
+        completedNodes: ['open', 'design', 'plan', 'execute', 'subagent-execute', 'review', 'verify'],
+        enteredNodes: ['open', 'design', 'plan', 'execute', 'subagent-execute', 'review', 'verify', 'archive'],
+      }));
+      writeFile(tree, '.specs/demo/CHANGE.md', '# CHANGE\n');
+      writeFile(tree, '.specs/demo/REVIEW.md', '# REVIEW\n');
+      writeFile(tree, '.specs/demo/TEST.md', '# TEST\n');
+      writeFile(tree, '.specs/demo/UAT.md', '# UAT\n');
+      writeFile(tree, 'reference/workflow-protocol.json', fs.readFileSync(BUILTIN_PROTOCOL_SOURCE, 'utf8'));
+      installSurface(tree);
+      const treeEnv = { FLOW_COMET_PROTOCOL: path.join(tree, 'reference', 'workflow-protocol.json') };
+      const treeStatus = runState(['status'], tree, treeEnv);
+      assertTrue(treeStatus.output.includes('TREE: ' + tree), '树根应点明自己是树: ' + treeStatus.output);
+      assertTrue(treeStatus.output.includes('主仓根 ' + dir), '树根提示应给出主仓根');
+      assertTrue(treeStatus.output.includes('树内副本 + 树内协议'), '树内命令形态应可照抄');
+      // 节点入口（归档）把收尾清单与删树确认放进同一屏；收尾在主仓执行，命令里必须写明 cwd。
+      const entryArchive = runGuard(['entry', 'archive'], tree, treeEnv);
+      assertTrue(entryArchive.output.includes('CLOSE-OUT: 收尾清单（在主仓根执行）'), '树里给的收尾命令必须写明在主仓根执行: ' + entryArchive.output.slice(-800));
+      assertTrue(entryArchive.output.includes('change-handback.mjs'), '收尾提示应给出交接脚本');
+      assertTrue(entryArchive.output.includes('删树要你确认后执行'), '收尾提示应要求删树前确认');
+      assertTrue(entryArchive.output.includes('--yes'), '删树命令应带显式确认');
+      // 提示不改门禁结论：加备份与阈值环境变量后，同一入口的退出码不变。
+      for (let index = 7; index <= 9; index += 1) {
+        writeFile(tree, '.specs/backups/2026020' + (index - 6) + '-000000-demo-handback/meta.json', '{}');
+      }
+      const entryArchiveAgain = runGuard(['entry', 'archive'], tree, { ...treeEnv, FLOW_COMET_BACKUP_MAX_COUNT: '1' });
+      assertTrue(entryArchiveAgain.status === entryArchive.status, '提示面的事实不得改变入口门禁的退出码');
+    },
+  },
+  // ---------- 备份删除面：默认只列候选、确认后才删、交接期间一律不删 ----------
+
+  {
+    name: '366 备份清理：默认只列候选 · 确认后只删候选 · 交接锁在场拒删 · 参数误用不被静默接受',
+    run: (dir) => {
+      const backups = [];
+      for (let index = 1; index <= 6; index += 1) {
+        const day = String(index).padStart(2, '0');
+        const name = '202601' + day + '-000000-demo-handback';
+        writeFile(dir, '.specs/backups/' + name + '/meta.json', '{"pad":"' + 'x'.repeat(20) + '"}');
+        backups.push(path.join(dir, '.specs', 'backups', name));
+      }
+      const alive = () => backups.filter((item) => fs.existsSync(item)).length;
+
+      // ① 没有确认：只列候选，一个目录都不删（删除不可逆，默认不删是判据不是建议）。
+      const listed = runState(['backup-prune'], dir);
+      assertExit(listed, 2);
+      assertOut(listed, 'CANDIDATE: 20260101-000000-demo-handback');
+      assertOut(listed, '未删任何目录');
+      assertTrue(alive() === 6, '没有确认时不得删除任何备份，实际剩 ' + alive());
+
+      // ② 确认后只删列出的候选（默认阈值 5 份 → 只删最旧一份），其余原样。
+      const pruned = runState(['backup-prune', '--yes'], dir);
+      assertExit(pruned, 0);
+      assertOut(pruned, 'PRUNED: 20260101-000000-demo-handback');
+      assertOut(pruned, 'BACKUPS: 剩余 5 份');
+      assertTrue(!fs.existsSync(backups[0]), '最旧一份应被删除');
+      assertTrue(alive() === 5, '只删候选，实际剩 ' + alive());
+
+      // ③ 阈值可由环境变量收紧：候选数随阈值变化，默认设置下不删。
+      const tightened = runState(['backup-prune'], dir, { FLOW_COMET_BACKUP_MAX_COUNT: '2' });
+      assertExit(tightened, 2);
+      assertTrue((tightened.output.match(/^CANDIDATE: /gm) ?? []).length === 3, '收紧阈值后候选应为 3 份');
+      assertTrue(alive() === 5, '列候选阶段不得删除');
+
+      // ④ 交接锁在场：一律拒删（交接期间的备份要留着供重跑复用），且不删任何目录。
+      writeLockFile(dir, lockBody());
+      const blocked = runState(['backup-prune', '--yes'], dir, { FLOW_COMET_BACKUP_MAX_COUNT: '1' });
+      assertExit(blocked, 2);
+      assertOut(blocked, '交接锁');
+      assertOut(blocked, '未删任何目录');
+      assertTrue(alive() === 5, '交接期间不得删除任何备份，实际剩 ' + alive());
+      fs.rmSync(path.join(dir, '.flow-comet', 'handover.lock'));
+
+      // ⑤ 参数误用：拒绝而不是静默当成确认。
+      const misuse = runState(['backup-prune', '--force'], dir);
+      assertExit(misuse, 1);
+      assertOut(misuse, 'backup-prune');
+    },
+  },
+
+  // ---------- 归档分支门：默认分支探测 + 实际分支（不再硬编码集成分支） ----------
+
+  {
+    name: '367 归档分支门：默认分支按远端与项目约定探测 · 本地/远端引用择优 · 判不出不猜',
+    run: async () => {
+      const repoShape = resolveArchiveMergeBase({
+        originHead: 'refs/remotes/origin/main',
+        localBranches: ['dev', 'main'],
+        remoteBranches: ['origin/dev', 'origin/main'],
+        currentBranch: 'feat/demo',
+      });
+      assertTrue(repoShape.base === 'dev' && repoShape.ref === 'origin/dev', '集成分支优先取 dev，且用远端引用判合并');
+      const noDev = resolveArchiveMergeBase({ originHead: 'refs/remotes/origin/main', localBranches: ['main'], remoteBranches: ['origin/main'] });
+      assertTrue(noDev.base === 'main' && noDev.ref === 'origin/main', '没有 dev 时用远端默认分支');
+      const noRemote = resolveArchiveMergeBase({ localBranches: ['dev'], remoteBranches: [] });
+      assertTrue(noRemote.base === 'dev' && noRemote.ref === 'dev', '没有远端时用本地同名分支');
+      const master = resolveArchiveMergeBase({ localBranches: ['master'], remoteBranches: [] });
+      assertTrue(master.base === 'master', '老仓库的 master 也应被认成默认分支');
+      const develop = resolveArchiveMergeBase({ originHead: 'origin/develop', localBranches: [], remoteBranches: ['origin/develop'] });
+      assertTrue(develop.base === 'develop', '远端默认分支不是 main/dev 时按它判');
+      const arbitrary = resolveArchiveMergeBase({ localBranches: ['feat/x'], currentBranch: 'feat/x' });
+      assertTrue(arbitrary.base === 'feat/x', '判不出标准分支时退回当前分支（不误报）');
+      assertTrue(resolveArchiveMergeBase({}) === null, '完全没有分支信息时不猜');
+      assertTrue(resolveArchiveMergeBase({ currentBranch: 'HEAD' }) === null, 'detached 且无分支信息时应跳过');
+
+      // 门只在归档节点且分支模式开启时介入：其余形态直接返回（不产生 WARN、不阻断）。
+      const before = process.exitCode;
+      const result = await runArchiveBranchMergeGate({ node: { id: 'open' }, state: { branchMode: true, activeChange: 'demo' } });
+      const result2 = await runArchiveBranchMergeGate({ node: { id: 'archive' }, state: { branchMode: false, activeChange: 'demo' } });
+      assertTrue(result === undefined && result2 === undefined, '非归档节点 / 未开分支模式时门应直接返回');
+      assertTrue(process.exitCode === before, '分支门的 WARN 语义不得改退出码');
+    },
+  },
+  // ---------- 平台事实与技能册：版本 / surface 三态 / cwd 语义对照 / 节点纪律 ----------
+
+  {
+    name: '368 平台事实双锚：三平台版本与 surface 三态 · 载荷 cwd 语义对照表 · 未覆盖显式标注',
+    run: () => {
+      const file = path.join(SCRIPTS_DIR, '..', 'reference', 'platform-facts.md');
+      const text = fs.readFileSync(file, 'utf8');
+      for (const version of ['2.1.177', '0.173.0', '0.3.0-rc.1', '26.1123.92249']) {
+        assertTrue(text.includes(version), '平台事实应写明实测版本 ' + version);
+      }
+      // 工具根证据面：dsh 的工作目录与盘符根形态是「为什么必须归一」的事实地基。
+      for (const token of ['args.workdir', 'session.header.id', '/d/...', 'ENOENT', '未覆盖']) {
+        assertTrue(text.includes(token), '平台事实应包含 ' + token);
+      }
+      const lines = text.split('\n');
+      for (const [label, expected] of [
+        ['Codex 桌面端', '未覆盖'],
+        ['dsh 实验 worktree', '未覆盖'],
+        ['Claude Code 主仓交互会话', '载荷 `cwd` 是会话/事件 cwd'],
+      ]) {
+        const row = lines.find((line) => line.includes(label));
+        assertTrue(row !== undefined, '平台事实应有一行描述 ' + label);
+        assertTrue(row.includes(expected), label + ' 的判级/事实应含 ' + expected + '：' + row);
+      }
+      // cwd 语义对照：三行各自独立（正确 / 恒错 / 无），缺一行口径就残缺。
+      const ccRow = lines.find((line) => line.startsWith('| **Claude Code** |') && line.includes('子代理的工作目录'));
+      const codexRow = lines.find((line) => line.startsWith('| **Codex** |') && line.includes('恒等于会话根'));
+      const dshRow = lines.find((line) => line.startsWith('| **dsh** |') && line.includes('无'));
+      assertTrue(ccRow !== undefined && ccRow.includes('正确'), 'Claude Code 的 cwd 语义应判「路径判定正确」');
+      assertTrue(codexRow !== undefined && codexRow.includes('必错'), 'Codex 的 cwd 语义应判「路径判定必错」');
+      assertTrue(dshRow !== undefined, 'dsh 的 cwd 语义行应在场');
+      assertTrue(text.includes('身份先于路径') || text.includes('身份判据'), '应保留「身份先于路径」的口径');
+      // 未覆盖项不得以「已支持」的措辞出现（三态口径的实质）。
+      const desktopRow = lines.find((line) => line.includes('Codex 桌面端'));
+      assertTrue(!desktopRow.includes('已支持'), '未探测的 surface 不得写成已支持');
+    },
+  },
+
+  {
+    name: '369 技能册口径：入口三分支与 claim 标记 · 执行册的绝对路径与共享集 · 归档册的交接边界',
+    run: () => {
+      const entry = fs.readFileSync(path.join(SCRIPTS_DIR, '..', 'SKILL.md'), 'utf8');
+      for (const token of ['使用worktree', 'claim <change', '--root', '.claude/worktrees/<change-id>', 'handover', 'handover end']) {
+        assertTrue(entry.includes(token), '入口册应写明 ' + token);
+      }
+      assertTrue(entry.includes('建树用脚本') || entry.includes('change-tree.mjs'), '入口册应要求用脚本建树而不是手工 git worktree add');
+      assertTrue(entry.includes('先定根') || entry.includes('根'), '入口册应把定根放在执行之前');
+
+      const execute = fs.readFileSync(path.join(SCRIPTS_DIR, '..', '..', 'flow-comet-execute', 'SKILL.md'), 'utf8');
+      for (const token of ['绝对路径', '树内引擎副本', 'write_files', '不扩节点白名单']) {
+        assertTrue(execute.includes(token), '执行册应写明 ' + token);
+      }
+      assertTrue(execute.includes('多根与工作树'), '执行册应有「多根与工作树」一节');
+
+      const subagent = fs.readFileSync(path.join(SCRIPTS_DIR, '..', '..', 'flow-comet-subagent-execute', 'SKILL.md'), 'utf8');
+      for (const token of ['workdir', '树内引擎副本', 'write_files']) {
+        assertTrue(subagent.includes(token), '并行执行册应写明 ' + token);
+      }
+      assertTrue(subagent.includes('多根与工作树'), '并行执行册应有「多根与工作树」一节');
+
+      const archive = fs.readFileSync(path.join(SCRIPTS_DIR, '..', '..', 'flow-comet-archive', 'SKILL.md'), 'utf8');
+      for (const token of ['handback', '.seed/', 'KNOWN-ISSUES.md', 'change-handback.mjs', 'remove-tree']) {
+        assertTrue(archive.includes(token), '归档册应写明 ' + token);
+      }
+      assertTrue(archive.includes('排除 .seed') || archive.includes('排除 `.seed/`'), '归档册应写明交接复制排除种子快照');
+    },
+  },
+
+  {
+    name: '370 公开文档双语锚：根/树/交接在行为页、排障页、节点页与首页两侧同源',
+    run: () => {
+      const pairs = [
+        ['docs/USAGE.md', 'Change roots and worktrees'],
+        ['docs/USAGE-zh.md', 'change 根与工作树'],
+        ['docs/MECHANISM.md', 'Change roots and worktrees'],
+        ['docs/MECHANISM-zh.md', 'change 根与工作树'],
+        ['docs/TROUBLESHOOTING.md', 'Worktrees and handover'],
+        ['docs/TROUBLESHOOTING-zh.md', '工作树与交接'],
+        ['docs/NODES.md', 'The change root'],
+        ['docs/NODES-zh.md', 'change 根'],
+      ];
+      for (const [rel, heading] of pairs) {
+        const file = path.join(REPO_ROOT, ...rel.split('/'));
+        assertTrue(fs.existsSync(file), '公开文档应在场: ' + rel);
+        const text = fs.readFileSync(file, 'utf8');
+        assertTrue(text.includes(heading), rel + ' 应含小节「' + heading + '」');
+      }
+      const zhTrouble = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'TROUBLESHOOTING-zh.md'), 'utf8');
+      for (const token of ['claim <change> --root <root>', 'backup-prune', 'FLOW_COMET_BACKUP_MAX_COUNT', 'change-tree.mjs']) {
+        assertTrue(zhTrouble.includes(token), '排障页应可照着处理：缺 ' + token);
+      }
+      const enTrouble = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'TROUBLESHOOTING.md'), 'utf8');
+      for (const token of ['claim <change> --root <root>', 'backup-prune', 'change-tree.mjs']) {
+        assertTrue(enTrouble.includes(token), '英文排障页应与中文同源：缺 ' + token);
+      }
+      for (const rel of ['README.md', 'README-zh.md']) {
+        const text = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+        assertTrue(text.includes('使用worktree'), rel + ' 应给出用树的入口写法');
+      }
+    },
+  },
+
+  {
+    name: '371 维护记录面：多根形态与「每根单活动」的边界在维护文档里可查（维护者检出）',
+    run: () => {
+      const files = ['docs/internal/WORKING-METHOD.md', 'docs/internal/ARCHITECTURE.md'];
+      const present = files.filter((rel) => fs.existsSync(path.join(REPO_ROOT, ...rel.split('/'))));
+      if (present.length === 0) {
+        console.error('SKIP: 维护者文档整组缺席（CI 全新检出 / 安装副本形态）——未覆盖，不是通过');
+        return;
+      }
+      for (const rel of present) {
+        const text = fs.readFileSync(path.join(REPO_ROOT, ...rel.split('/')), 'utf8');
+        assertTrue(text.includes('每根单活动'), rel + ' 应写清单活动的作用域是每个根');
+        assertTrue(text.includes('#123'), rel + ' 应把并行 change 政策指回待定项');
+      }
+    },
+  },
+  // ---------- 入口 marker 的写出口：声明才落盘，声明不了就停（claim 的键是会话 id） ----------
+
+  {
+    name: '372 入口 marker 写出口：声明才落盘 · 无声明零写入 · 缺会话 id 与相对根拦 · 换 change 与交接相位拦',
+    run: (dir) => {
+      const tree = makeWorld(dir);
+      const claimsDir = path.join(dir, '.flow-comet', 'claims');
+      const claimFileFor = (id) => path.join(claimsDir, id + '.json');
+      const bash = (command, sessionId) => runHook(['before_tool'], dir, {
+        ...(sessionId === null || sessionId === undefined ? {} : { session_id: sessionId }),
+        tool_name: 'Bash',
+        tool_input: { command },
+      });
+
+      // ① 声明在场：claim 落到会话根的运行时目录，内容是本会话的目标 change 与允许写根。
+      const declared = bash('claim tree-ch --root "' + tree + '"', 'sess-new');
+      assertExit(declared, 0);
+      assertOut(declared, 'CLAIM:');
+      assertTrue(fs.existsSync(claimFileFor('sess-new')), '声明之后应有 claim 文件');
+      const stored = JSON.parse(fs.readFileSync(claimFileFor('sess-new'), 'utf8'));
+      assertTrue(stored.change === 'tree-ch', 'claim 应记下目标 change');
+      assertTrue(sameRootPath(stored.root, tree), 'claim 应记下允许写根');
+      assertTrue(stored.phase === 'tree', '入口声明写的是阶段 1 的相位');
+
+      // ② 没有声明：零写入、零输出（说明书里出现 marker 字样不等于声明）。
+      const plain = bash('printf x > "' + posix(path.join(dir, 'notes.md')) + '"', 'sess-plain');
+      assertTrue(!fs.existsSync(claimFileFor('sess-plain')), '没有 marker 的调用不得写 claim');
+      assertNotOut(plain, 'CLAIM:');
+      const looked = bash('grep -n claim .specs/LESSONS.md', 'sess-look');
+      assertTrue(!fs.existsSync(claimFileFor('sess-look')), '只读命令里的字样不得被当成声明');
+
+      // ③ 拿不到会话 id：claim 以它作文件名，写不出来就停并点名。
+      const noSession = bash('claim tree-ch --root "' + tree + '"', null);
+      assertExit(noSession, 2);
+      assertOut(noSession, 'BLOCKED');
+      assertOut(noSession, '会话 id');
+
+      // ④ 根不是绝对路径：不允许按会话根或 cwd 猜。
+      const relativeRoot = bash('claim tree-ch --root ./here', 'sess-rel');
+      assertExit(relativeRoot, 2);
+      assertOut(relativeRoot, '绝对路径');
+
+      // ⑤ 一个会话只做一个 change：已绑定别的 change 时停下并给出继续用哪个。
+      const otherChange = bash('claim other-ch --root "' + tree + '"', 'sess-new');
+      assertExit(otherChange, 2);
+      assertOut(otherChange, '已绑定 change');
+      assertOut(otherChange, 'tree-ch');
+
+      // ⑥ 交接相位不得被入口声明退回阶段 1：先结束交接，再重新声明。
+      writeClaimFile(dir, 'sess-hand', claimBody('tree-ch', dir, { phase: 'handover' }));
+      const phaseBack = bash('claim tree-ch --root "' + tree + '"', 'sess-hand');
+      assertExit(phaseBack, 2);
+      assertOut(phaseBack, '交接相位');
+      assertOut(phaseBack, 'handover end');
+    },
+  },
+
+  {
+    name: '373 交接 marker 端到端：begin 抢锁并切相位 · 持有者共享集放行/非共享拦 · 他人被拦 · 过期锁可接管 · end 清锁清 claim',
+    run: (dir) => {
+      const tree = makeWorld(dir);
+      const lockFile = path.join(dir, '.flow-comet', 'handover.lock');
+      const claimFile = path.join(dir, '.flow-comet', 'claims', 'sess-b.json');
+      const write = (sessionId, target) => runHook(['before_tool'], dir, { session_id: sessionId, tool_name: 'Write', tool_input: { file_path: target } });
+      const bash = (command, sessionId) => runHook(['before_tool'], dir, { session_id: sessionId, tool_name: 'Bash', tool_input: { command } });
+
+      // ① 交接未开始时：共享文件仍按节点白名单判（交接口不是常开放行）。
+      writeClaimFile(dir, 'sess-b', claimBody('tree-ch', tree));
+      const aBefore = write('sess-a', path.join(dir, 'CONTEXT.md'));
+      assertExit(aBefore, 2);
+      assertOut(aBefore, '不允许写入');
+      assertNotOut(aBefore, '交接进行中');
+      // 阶段 1 的会话写主仓是根外（与共享集无关）：交接口只在交接模式里存在。
+      const bBefore = write('sess-b', path.join(dir, 'CONTEXT.md'));
+      assertExit(bBefore, 2);
+      assertOut(bBefore, '允许写根');
+
+      // ② begin：锁落交接目标根、claim 相位切到 handover；两项事实都要在输出里可见。
+      const begun = bash('handover begin --root "' + dir + '"', 'sess-b');
+      assertExit(begun, 0);
+      assertOut(begun, '已开始交接');
+      assertTrue(fs.existsSync(lockFile), '交接锁应落在交接目标根');
+      const lock = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+      assertTrue(lock.sessionId === 'sess-b' && lock.change === 'tree-ch', '锁应记下持有者与 change');
+      const claim = JSON.parse(fs.readFileSync(claimFile, 'utf8'));
+      assertTrue(claim.phase === 'handover', '交接中 claim 的相位应切换');
+      assertTrue(sameRootPath(claim.root, dir), '交接中允许写根应是交接目标根');
+
+      // ③ 锁在场：持有者写共享集放行（这是交接模式判据的放行面，不是白名单放宽），非共享写仍按节点白名单拦；
+      // 归属由会话 id 判，别的会话写共享集被拦且报文点名持有者与到期时刻。
+      const holderShared = write('sess-b', path.join(dir, '.specs', 'LESSONS.md'));
+      assertExit(holderShared, 0);
+      assertOut(holderShared, 'workflow-hook-guard-ok');
+      const holderSource = write('sess-b', path.join(dir, 'src', 'z.mjs'));
+      assertExit(holderSource, 2);
+      assertOut(holderSource, '不允许写入');
+      const otherShared = write('sess-a', path.join(dir, '.specs', 'LESSONS.md'));
+      assertExit(otherShared, 2);
+      assertOut(otherShared, '交接进行中');
+      assertOut(otherShared, 'sess-b');
+      assertOut(otherShared, 'expiresAt');
+      assertOut(otherShared, '接管');
+      // 持有者命中共享写之后锁仍有效（活动窗口按命中续期），没有被自己判成死锁。
+      const renewed = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+      assertTrue(renewed.sessionId === 'sess-b', '持有人自己的共享写不得改变锁的归属');
+
+      // ④ 过期锁可被接管：另一个会话 begin 后锁记新持有者（不静默丢归属、也不并发覆盖）。
+      writeLockFile(dir, { ...JSON.parse(fs.readFileSync(lockFile, 'utf8')), expiresAt: stamp(-1000) });
+      writeClaimFile(dir, 'sess-c', claimBody('other-ch', dir));
+      const contend = bash('handover begin --root "' + dir + '"', 'sess-c');
+      assertExit(contend, 0);
+      assertOut(contend, '已开始交接');
+      const takenOver = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+      assertTrue(takenOver.sessionId === 'sess-c', '接管后锁应记新持有者，实际 ' + takenOver.sessionId);
+      assertTrue(takenOver.change === 'other-ch', '接管后锁应记新持有者的 change');
+
+      // ⑤ end：清锁清 claim；之后共享写回到节点白名单判（不再有人独占）。
+      const ended = bash('handover end --root "' + dir + '"', 'sess-c');
+      assertExit(ended, 0);
+      assertOut(ended, '已结束交接');
+      assertTrue(!fs.existsSync(lockFile), '结束时锁应被清掉');
+      assertTrue(!fs.existsSync(path.join(dir, '.flow-comet', 'claims', 'sess-c.json')), '结束时本会话的 claim 应被清掉');
+      assertTrue(fs.existsSync(claimFile), '别的会话的 claim 不归本会话清理（各清各的）');
+      const afterEnd = write('sess-a', path.join(dir, 'CONTEXT.md'));
+      assertExit(afterEnd, 2);
+      assertOut(afterEnd, '不允许写入');
+      assertNotOut(afterEnd, '交接进行中');
+
+      // ⑥ 没有 claim 的会话不能开始交接（归属无从谈起）。
+      const noClaim = bash('handover begin --root "' + dir + '"', 'sess-z');
+      assertExit(noClaim, 2);
+      assertOut(noClaim, 'claim');
+      assertTrue(!fs.existsSync(path.join(dir, '.flow-comet', 'claims', 'sess-z.json')), '交接 marker 不得替会话创建 claim');
+    },
+  },
+];
