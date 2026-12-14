@@ -81,11 +81,13 @@ import {
 import {
   HANDBACK_CODES,
   applyLessonRenumber,
+  applyMergePlan,
   backupDirName,
   buildChecklist,
   createBackup,
   describeBackupUsage,
   formatBackupStamp,
+  formatStopLines,
   isRenumberExcluded,
   joinUnits,
   listBackups,
@@ -96,11 +98,13 @@ import {
   removeHandbackTree,
   renderChecklistLines,
   rewriteLessonRefs,
+  runHandback,
   selectRenumberTargets,
   splitUnits,
   unitKey,
   validateLessonsNumbering,
   verifyBackup,
+  writeGuardedFile,
 } from '../change-handback.mjs';
 import { resolveArchiveMergeBase, runArchiveBranchMergeGate } from '../lib/guard-gates.mjs';
 
@@ -920,10 +924,10 @@ export const ENTRIES = [
     },
   },
 
-  // ---------- 交接：三方增量合并 / 续编与引用改写（同一条才停、归档清单与种子快照不改） ----------
+  // ---------- 交接：三方增量合并 / 续编与引用改写（同一条才停、归档清单与种子快照不改）/ 写前护栏（被改重算、反复被改即停） ----------
 
   {
-    name: '363 交接三方合并与编号：增量自动合 · 同条冲突停 · 续编映射 · 改号后重跑复用映射 · 跳过种子快照与归档清单',
+    name: '363 交接三方合并与编号：增量自动合 · 同条冲突停 · 续编映射 · 改号后重跑复用映射 · 写前被改重算 / 反复被改即停 · 跳过种子快照与归档清单',
     run: async (dir) => {
       // ① 三方合并的正例与反例。
       const base = '# 记录\n\n- 一\n- 二\n';
@@ -1059,6 +1063,151 @@ export const ENTRIES = [
       assertTrue(JSON.stringify(reusedLabelPlan.mapping) === JSON.stringify([
         { old: 'L-044', new: 'L-046', title: '· [proc] 别的新条目' },
       ]), '旧号换了主人时只认本轮那条（不能接出错链）：' + JSON.stringify(reusedLabelPlan.mapping));
+      // ⑤ 写前护栏（AC-11「不丢更新」）：每个项目级文件写之前，先确认主仓这份仍是读到的版本——
+      //    没变才写；变了就重读、重算、再写（有限次）；反复被改就停、不写坏、给恢复指引。
+      //    L1 直接 import 模块，用 beforeWrite 接缝扮演「另一个写者」：形态确定，不与真实进程竞速，
+      //    也不需要动生产代码。断言落在最终文件内容上，不只看返回码。
+      const guardRoot = path.join(dir, 'guard');
+      const guardBase = '# 记录\n\n- 一\n- 二\n';
+      const guardTree = guardBase + '- 树新增\n';
+      // 被改一次：重读重算后落盘，外部改动与收尾改动都在。
+      const oneShot = path.join(guardRoot, 'one-shot', 'NOTES.md');
+      writeFile(path.join(guardRoot, 'one-shot'), 'NOTES.md', guardBase + '- 主仓原有\n');
+      const recomputed = await writeGuardedFile({
+        file: oneShot,
+        compute: (current) => mergeThreeWay({ base: guardBase, main: current, tree: guardTree, kind: 'lines' }),
+        beforeWrite: ({ file, attempt }) => {
+          if (attempt !== 1) return;
+          fs.appendFileSync(file, '- 外部写者\n');
+        },
+      });
+      assertTrue(recomputed.ok === true && recomputed.written === true, '写前被改一次应重算后写入：' + JSON.stringify(recomputed));
+      assertTrue(recomputed.recomputed === 1, '「已变 → 重读重算」应发生一次，实际 ' + String(recomputed.recomputed));
+      assertTrue(recomputed.attempts === 2, '应在第二次尝试写成功（第一次被挡下），实际第 ' + String(recomputed.attempts) + ' 次');
+      const oneShotText = fs.readFileSync(oneShot, 'utf8');
+      assertTrue(oneShotText.includes('- 主仓原有') && oneShotText.includes('- 外部写者') && oneShotText.includes('- 树新增'),
+        '主仓原有 / 外部写者的改动 / 收尾的改动都要在文件里：\n' + oneShotText);
+      // 同一个接缝在收尾真正走的入口上：applyMergePlan 把 hooks.beforeWrite 透传给写前护栏。
+      const planRoot = path.join(guardRoot, 'plan');
+      const planMain = path.join(planRoot, 'NOTES.md');
+      const planTree = path.join(planRoot, 'tree-NOTES.md');
+      const planBase = path.join(planRoot, 'seed-NOTES.md');
+      writeFile(planRoot, 'NOTES.md', guardBase + '- 主仓原有\n');
+      writeFile(planRoot, 'tree-NOTES.md', guardTree);
+      writeFile(planRoot, 'seed-NOTES.md', guardBase);
+      const planned = await applyMergePlan({
+        plan: { mergePlan: [{ rel: '.specs/NOTES.md', kind: 'lines', action: 'merge', mainFile: planMain, treeFile: planTree, baseFile: planBase }] },
+        hooks: {
+          beforeWrite: ({ file, attempt }) => {
+            if (attempt !== 1) return;
+            fs.appendFileSync(file, '- 外部写者\n');
+          },
+        },
+      });
+      assertTrue(planned.ok === true && JSON.stringify(planned.written) === JSON.stringify(['.specs/NOTES.md']),
+        '合并计划应经写前护栏写入：' + JSON.stringify(planned));
+      const plannedText = fs.readFileSync(planMain, 'utf8');
+      assertTrue(plannedText.includes('- 主仓原有') && plannedText.includes('- 外部写者') && plannedText.includes('- 树新增'),
+        '经合并计划写入时也要保住外部写者的改动：\n' + plannedText);
+      // 每次尝试前都被改：停下、点名文件、主仓文件不被写坏（负例：只保留外部写者的追加）。
+      // 「有限次」的重试预算由写前护栏自己报（applyMergePlan 只负责把它映射成停因，不透传 attempts）。
+      const churnMain = path.join(planRoot, 'CHURN.md');
+      writeFile(planRoot, 'CHURN.md', guardBase);
+      let churnTicks = 0;
+      const churned = await writeGuardedFile({
+        file: churnMain,
+        compute: (current) => mergeThreeWay({ base: guardBase, main: current, tree: guardTree, kind: 'lines' }),
+        beforeWrite: ({ file }) => {
+          churnTicks += 1;
+          fs.appendFileSync(file, '- 写入前又被改 ' + String(churnTicks) + '\n');
+        },
+      });
+      assertTrue(churned.ok === false && churned.code === HANDBACK_CODES.MAIN_CHANGING,
+        '反复被改应停在 main-file-churning：' + JSON.stringify(churned));
+      assertTrue(String(churned.message).includes('CHURN.md'), '停下时应点名被反复改的文件：' + String(churned.message));
+      assertTrue(churned.attempts === churnTicks && churnTicks >= 2,
+        '有限次重试后必须停下（尝试 ' + String(churned.attempts) + ' 次 / 被改 ' + String(churnTicks) + ' 次）');
+      const churnText = fs.readFileSync(churnMain, 'utf8');
+      const churnExpected = guardBase + Array.from({ length: churnTicks }, (_, index) => '- 写入前又被改 ' + String(index + 1) + '\n').join('');
+      assertTrue(churnText === churnExpected, '停下时不得写坏主仓文件（只应有外部写者的追加）：\n' + churnText);
+      // 运行级（真收尾入口）：停因点名文件、命令行报文打出恢复指引；停下时主仓项目级文件一个都没坏，
+      // 树与备份也都还在。随后「另一个写者停下来」再重跑——恢复指引给的那一步真能收口，两边改动同时在。
+      const hbMain = path.join(dir, 'hb', 'main');
+      const hbTree = path.join(dir, 'hb', 'tree');
+      const hbContext = path.join(hbMain, '.specs', 'CONTEXT.md');
+      const hbContextBase = [
+        '# CONTEXT', '', '## 域语言（术语表）', '', '| 术语 | 定义 |', '|---|---|', '| alpha | one |', '',
+        '## 已锁决策', '', '- [2026-01-01] **基线决策**: 旧内容', '',
+      ].join('\n');
+      const hbLessonsBase = [
+        '# LESSONS', '', '### L-001 · [proc] 第一条', '第一条正文', '',
+        '### L-002 · [proc] 第二条', '第二条正文', '',
+        '### L-003 · [proc] 第三条', '第三条正文', '',
+      ].join('\n');
+      const hbChangelogBase = [
+        '# CHANGELOG', '', '| 日期 | 变更 | 摘要 | PR | L-NNN |', '|---|---|---|---|---|',
+        '| 2026-01-01 | 基线 | 基线行 | — | — |', '',
+      ].join('\n');
+      writeFile(hbMain, '.gitignore', '.specs/\n.flow-comet/\n');
+      writeFile(hbMain, '.specs/CONTEXT.md', hbContextBase);
+      writeFile(hbMain, '.specs/LESSONS.md', hbLessonsBase + '### L-004 · [proc] 主仓条目\n主仓正文\n\n');
+      writeFile(hbMain, '.specs/CHANGELOG.md', hbChangelogBase);
+      writeFile(hbMain, '.flow-comet/change-seed-list.json', JSON.stringify({ 'only-in': [], 'in-and-back': [] }, null, 2) + '\n');
+      assertTrue(git(['init', '-q'], hbMain).status === 0, '交接夹具应能初始化仓库');
+      git(['symbolic-ref', 'HEAD', 'refs/heads/dev'], hbMain);
+      git(['add', '.gitignore'], hbMain);
+      assertTrue(git(['-c', 'user.email=fixture@example.com', '-c', 'user.name=fixture', 'commit', '-q', '-m', 'fixture'], hbMain).status === 0, '交接夹具应能提交');
+      const hbAdded = git(['worktree', 'add', '-q', '-b', 'change/demo', hbTree, 'dev'], hbMain);
+      assertTrue(hbAdded.status === 0, '交接夹具应能登记工作树：' + hbAdded.out);
+      writeFile(hbTree, '.flow-comet/flow-comet-state.json', JSON.stringify({ activeChange: 'demo', status: 'completed' }, null, 2) + '\n');
+      writeFile(hbTree, '.specs/archive/2026-12-14-demo/SUMMARY.md', '# SUMMARY\n\n树内交接\n');
+      writeFile(hbTree, '.specs/archive/2026-12-14-demo/.seed/.specs/CONTEXT.md', hbContextBase);
+      writeFile(hbTree, '.specs/archive/2026-12-14-demo/.seed/.specs/LESSONS.md', hbLessonsBase);
+      writeFile(hbTree, '.specs/archive/2026-12-14-demo/.seed/.specs/CHANGELOG.md', hbChangelogBase);
+      writeFile(hbTree, '.specs/CONTEXT.md', hbContextBase + '| treeterm | 树术语 |\n');
+      writeFile(hbTree, '.specs/LESSONS.md', hbLessonsBase + '### L-004 · [proc] 树条目\n树正文\n\n');
+      writeFile(hbTree, '.specs/CHANGELOG.md', hbChangelogBase.replace('|---|---|---|---|---|\n',
+        '|---|---|---|---|---|\n| 2026-12-14 | demo | 树行 | — | L-004 |\n'));
+      // 写者 A（外部）：只改主仓 CONTEXT，每次写尝试前改一次；limit 用来模拟「A 停下来」。
+      // 计数跨两趟单调递增——同一行文本在合并里按 key 去重，重复行会被当成同一条。
+      let writerTick = 0;
+      const contextWriter = (limit) => {
+        let ticks = 0;
+        const hooks = {
+          beforeWrite: ({ file }) => {
+            if (path.resolve(file) !== hbContext) return;
+            if (limit !== null && ticks >= limit) return;
+            ticks += 1;
+            writerTick += 1;
+            fs.appendFileSync(file, '- 外部写者 ' + String(writerTick) + '\n');
+          },
+        };
+        return { hooks, count: () => ticks };
+      };
+      const firstWriter = contextWriter(null);
+      const runChurned = await runHandback({ root: hbMain, change: 'demo', hooks: firstWriter.hooks });
+      assertTrue(runChurned.status === 'stopped' && runChurned.code === HANDBACK_CODES.MAIN_CHANGING,
+        '反复被改时整趟收尾应停：' + JSON.stringify({ code: runChurned.code, message: runChurned.message }));
+      assertTrue(String(runChurned.message).includes('.specs/CONTEXT.md'), '停因应点名被反复改的文件：' + String(runChurned.message));
+      assertTrue(Array.isArray(runChurned.recovery) && runChurned.recovery.some((line) => String(line).includes('重跑')),
+        '应给恢复指引（重跑）：' + JSON.stringify(runChurned.recovery));
+      const printedStop = formatStopLines(runChurned).join('\n');
+      assertTrue(printedStop.includes('STOP: ' + HANDBACK_CODES.MAIN_CHANGING), '命令行报文应给停因码：\n' + printedStop);
+      assertTrue(printedStop.split('\n').some((line) => line.startsWith('RECOVERY:')), '命令行报文应打出恢复指引：\n' + printedStop);
+      assertTrue(runChurned.lastCompleted === 'archive-copy', '停手应报告最后完成步，实际 ' + String(runChurned.lastCompleted));
+      const stoppedContext = fs.readFileSync(hbContext, 'utf8');
+      assertTrue(stoppedContext.startsWith(hbContextBase) && stoppedContext.split('- 外部写者 ').length - 1 === firstWriter.count(),
+        '停下时主仓 CONTEXT 只应有外部写者的追加（未被写坏）：\n' + stoppedContext);
+      assertTrue(!stoppedContext.includes('treeterm'), '停下时不得把树里的内容写进主仓 CONTEXT');
+      assertTrue(fs.existsSync(hbTree), '停下时不删树');
+      const secondWriter = contextWriter(1);
+      const runRecovered = await runHandback({ root: hbMain, change: 'demo', hooks: secondWriter.hooks });
+      assertTrue(runRecovered.status === 'completed' && runRecovered.exitCode === 0,
+        '另一个写者停下来后重跑应完成收尾：' + JSON.stringify({ status: runRecovered.status, code: runRecovered.code, message: runRecovered.message }));
+      const recoveredContext = fs.readFileSync(hbContext, 'utf8');
+      assertTrue(recoveredContext.includes('| treeterm | 树术语 |'), '重跑应写入树侧改动：\n' + recoveredContext);
+      assertTrue(recoveredContext.split('- 外部写者 ').length - 1 === firstWriter.count() + secondWriter.count(),
+        '重跑应保住外部写者的全部改动（首跑 ' + String(firstWriter.count()) + ' 次 + 重跑前 ' + String(secondWriter.count()) + ' 次）：\n' + recoveredContext);
     },
   },
   // ---------- 交接：备份（命名 / 校验和 / 不自动删）· 清单段 · 删树前置 ----------

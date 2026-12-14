@@ -314,6 +314,32 @@ const RAW_ENTRIES = [
       assertOut(removed, 'REMOVED: ' + fixture.change);
       assertOut(removed, '（保留：true）');
       assertTrue(!fs.existsSync(fixture.tree), '确认后树目录仍在');
+
+      // AC-11 并发不丢更新（命令行可见面）：另一个写者 A 在 B 合并之前改了主仓的三份项目级文件。
+      // 收尾必须把主仓侧当成三方合并的一侧，不能拿树的版本整文件覆盖——A 的术语行 / 教训条目 /
+      // 变更行都要留在合并结果里，同时树的改动也要进主仓（编号按主仓当前最大号续编）。
+      // 注：A 的这次写在收尾进程启动之前落盘。收尾命令没有「合并中途」的接缝（run 只接 --root /
+      // --tree / --branch-prefix / --json），写前护栏的「读到写之间被改」分支由 L1 场景 363 ⑤ 用模块
+      // 接缝覆盖；这里覆盖的是命令行层面「A 的更新不被覆盖」这一半。
+      const concurrent = writeHandbackScenario(path.join(dir, 'concurrent'));
+      const concurrentContext = path.join(concurrent.main, '.specs', 'CONTEXT.md');
+      fs.appendFileSync(concurrentContext, '| aterm | 外部写者术语 |\n- [2026-12-14] **外部决策**: A 的更新\n');
+      fs.appendFileSync(path.join(concurrent.main, '.specs', 'LESSONS.md'), '### L-005 · [proc] 外部写者条目\n外部正文\n\n');
+      fs.appendFileSync(path.join(concurrent.main, '.specs', 'CHANGELOG.md'), '| 2026-12-14 | 外部 | 外部行 | — | — |\n');
+      const concurrentRun = runCli(HANDBACK_SCRIPT, ['run', concurrent.change, '--root', concurrent.main], concurrent.main);
+      assertExit(concurrentRun, 0);
+      assertOut(concurrentRun, 'RENUMBER: L-004->L-006（主仓最大号 5）');
+      const concurrentContextText = readText(concurrentContext);
+      assertTrue(concurrentContextText.includes('| aterm | 外部写者术语 |'), '外部写者的术语行被收尾覆盖（丢更新）：\n' + concurrentContextText);
+      assertTrue(concurrentContextText.includes('**外部决策**: A 的更新'), '外部写者的决策条目被收尾覆盖（丢更新）：\n' + concurrentContextText);
+      assertTrue(concurrentContextText.includes('| treeterm | 树术语 |') && concurrentContextText.includes('**树决策**: 树内容'),
+        '树侧改动应写入主仓：\n' + concurrentContextText);
+      const concurrentLessonsText = readText(path.join(concurrent.main, '.specs', 'LESSONS.md'));
+      assertTrue(concurrentLessonsText.includes('### L-005 · [proc] 外部写者条目'), '外部写者的教训条目被收尾覆盖（丢更新）：\n' + concurrentLessonsText);
+      assertTrue(concurrentLessonsText.includes('### L-006 · [proc] 树条目'), '树的条目应按主仓当前最大号续编成 L-006：\n' + concurrentLessonsText);
+      const concurrentChangelogText = readText(path.join(concurrent.main, '.specs', 'CHANGELOG.md'));
+      assertTrue(concurrentChangelogText.includes('| 2026-12-14 | 外部 | 外部行 | — | — |'), '外部写者的变更行被收尾覆盖（丢更新）：\n' + concurrentChangelogText);
+      assertTrue(concurrentChangelogText.includes('| 树行 |'), '树的变更行未并入主仓：\n' + concurrentChangelogText);
     },
   },
 
