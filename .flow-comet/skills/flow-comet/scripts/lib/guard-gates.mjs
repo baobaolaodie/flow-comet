@@ -855,19 +855,71 @@ export function runEntryRecordGate({ node, state }) {
   }
 }
 
-// exit archive 分支合并检查（WARN 不 BLOCK）——分支未合并到 main 允许"归档先行、合并后补"
+// 归档合并基线选择（D9 · 纯函数）：判定「该分支应当合并到哪个项目默认分支」，优先级固定为
+// 集成分支 dev（本仓 feat/ + dev 流程）→ origin/HEAD 指向的远端默认分支 → main → master；都判不出时
+// 退回当前分支（自身永远「已合并」，检查因此退化为不告警——宁可不说，也不误报）。
+// 取值全部由调用方观测后传入，本函数不做 I/O：返回 { base, ref } | null。base = 报文用的分支名；
+// ref = 传给 git 的引用——远端跟踪分支在场时取远端（PR 流程的合并事实在远端，本地集成分支经常
+// 落后于 origin）；null = 判不出默认分支，调用方跳过检查、不猜。
+function originHeadBranchName(originHead) {
+  const ref = String(originHead ?? '').trim().replace(/^refs\/remotes\//u, '');
+  if (!ref) return null;
+  const slash = ref.indexOf('/');
+  return slash === -1 ? ref : ref.slice(slash + 1);
+}
+
+// 候选名 → 可用引用：远端跟踪分支（优先 origin/<name>）→ 本地分支 → 判不出
+function matchDefaultBranch(name, localBranches, remoteBranches) {
+  if (!name) return null;
+  const remoteMatches = remoteBranches
+    .map((entry) => String(entry))
+    .filter((entry) => entry.indexOf('/') !== -1 && entry.slice(entry.indexOf('/') + 1) === name);
+  const remote = remoteMatches.find((entry) => entry.startsWith('origin/')) ?? remoteMatches[0];
+  if (remote !== undefined) return { base: name, ref: remote };
+  if (localBranches.includes(name)) return { base: name, ref: name };
+  return null;
+}
+
+export function resolveArchiveMergeBase({ originHead, localBranches, remoteBranches, currentBranch } = {}) {
+  const locals = Array.isArray(localBranches) ? localBranches : [];
+  const remotes = Array.isArray(remoteBranches) ? remoteBranches : [];
+  for (const candidate of ['dev', originHeadBranchName(originHead), 'main', 'master']) {
+    const matched = matchDefaultBranch(candidate, locals, remotes);
+    if (matched) return matched;
+  }
+  const current = typeof currentBranch === 'string' ? currentBranch.trim() : '';
+  return current && current !== 'HEAD' ? { base: current, ref: current } : null;
+}
+
+// exit archive 分支合并检查（WARN 不 BLOCK）——分支未合并到**项目默认分支**允许「归档先行、合并后补」；
+// 默认分支按 resolveArchiveMergeBase 探测（不再硬编码 main），报文打印实际分支与该探测结果。
 export async function runArchiveBranchMergeGate({ node, state }) {
   if (node.id !== 'archive' || state.branchMode !== true || !state.activeChange) return;
   const { execFileSync } = await import('child_process');
   try {
-    const branch = String(execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: runRoot, stdio: 'pipe', encoding: 'utf8' })).trim();
-    const mergedOut = String(execFileSync('git', ['branch', '--merged', 'main'], { cwd: runRoot, stdio: 'pipe', encoding: 'utf8' }));
-    const mergedBranches = mergedOut.split('\n').map(l => l.trim().replace(/^\*\s*/, ''));
+    const git = (args) => String(execFileSync('git', args, { cwd: runRoot, stdio: 'pipe', encoding: 'utf8' }));
+    const gitOrEmpty = (args) => {
+      try { return git(args); } catch { return ''; }
+    };
+    const branchLines = (text) => String(text).split('\n').map((line) => line.trim()).filter(Boolean);
+    const headBranch = git(['rev-parse', '--abbrev-ref', 'HEAD']).trim();
+    // 归档分支前缀取 state（缺省 change/，适配仓库自身规范）；detached HEAD 读不出名字时退回 state
+    // 推导的期望分支——报文因此始终打印可核对的分支名。
+    const expectedBranch = (state.branchPrefix ?? 'change/') + state.activeChange;
+    const branch = headBranch === 'HEAD' || headBranch === '' ? expectedBranch : headBranch;
+    const base = resolveArchiveMergeBase({
+      originHead: gitOrEmpty(['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD']),
+      localBranches: branchLines(gitOrEmpty(['branch', '--format=%(refname:short)'])),
+      remoteBranches: branchLines(gitOrEmpty(['branch', '-r', '--format=%(refname:short)'])),
+      currentBranch: branch,
+    });
+    if (base === null) return; // 判不出项目默认分支 → 跳过合并检查（不猜、不误报）
+    const mergedBranches = branchLines(git(['branch', '--merged', base.ref, '--format=%(refname:short)']));
     if (!mergedBranches.includes(branch)) {
-      console.error('WARN: 分支 change/' + state.activeChange + ' 未合并到 main——归档后请完成 merge + 删除分支');
+      console.error('WARN: 分支 ' + branch + ' 未合并到 ' + base.base + '——归档后请完成 merge + 删除分支');
     }
   } catch {
-    // git 不可用 / main 不存在 → 跳过合并检查
+    // git 不可用 / 默认分支引用不存在 → 跳过合并检查（WARN 语义：不 BLOCK）
   }
 }
 
