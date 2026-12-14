@@ -39,6 +39,7 @@ import {
   readSeedList,
   seedListFilePath,
 } from './lib/change-claim.mjs';
+import { copyTreePortable } from './lib/test-helpers.mjs';
 import { RUNTIME_STATE_PATH, writeJsonAtomic } from './state-schema.mjs';
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
@@ -607,6 +608,32 @@ export function renderInitCommand(options = {}) {
 
 // ---------- 种子复制与清单写入 ----------
 
+// 复制一律走共享的便携实现（lib/test-helpers 的 copyTreePortable）：平台的目录复制原语在 Windows +
+// 源路径含非 ASCII 字符时会让进程静默退出（实测），而种子复制必须能断言完整性。「缺失才补」的判据
+// 由本函数自己判——便携实现是整棵写入，直接用在已存在的目录上会覆盖树里已演化的记录。
+function copyMissingPath(source, destination) {
+  const stats = fs.lstatSync(source);
+  if (stats.isDirectory()) {
+    if (!pathExists(destination)) {
+      fs.mkdirSync(path.dirname(destination), { recursive: true });
+      copyTreePortable(source, destination);
+      return;
+    }
+    for (const entry of fs.readdirSync(source, { withFileTypes: true })) {
+      copyMissingPath(path.join(source, entry.name), path.join(destination, entry.name));
+    }
+    return;
+  }
+  if (pathExists(destination)) return;
+  fs.mkdirSync(path.dirname(destination), { recursive: true });
+  if (stats.isSymbolicLink()) fs.symlinkSync(fs.readlinkSync(source), destination);
+  else fs.copyFileSync(source, destination);
+}
+
+function pathExists(value) {
+  try { fs.lstatSync(value); return true; } catch { return false; }
+}
+
 function copySeedIntoTree(options = {}) {
   const projectRoot = path.resolve(String(options.projectRoot ?? ''));
   const treeRoot = path.resolve(String(options.treeRoot ?? ''));
@@ -626,16 +653,15 @@ function copySeedIntoTree(options = {}) {
         continue;
       }
       // 目录条目按「补缺」合并：目标已存在时仍把里面**缺失**的条项补进去（主仓后来新增的 ADR /
-      // 记录文件不该因为「目录已存在」就永远进不了树），已存在的文件一律不覆盖（force: false）。
-      const destinationExisted = fs.existsSync(destination);
-      fs.mkdirSync(path.dirname(destination), { recursive: true });
-      fs.cpSync(source, destination, { recursive: true, force: false, errorOnExist: false });
+      // 记录文件不该因为「目录已存在」就永远进不了树），已存在的文件一律不覆盖。快照是交接合并的
+      // base，建一次就不再动（已存在即跳过）。
+      const destinationExisted = pathExists(destination);
+      copyMissingPath(source, destination);
       item.tree = destinationExisted ? 'kept-existing' : 'copied';
-      if (fs.existsSync(snapshot)) {
+      if (pathExists(snapshot)) {
         item.snapshot = 'kept-existing';
       } else {
-        fs.mkdirSync(path.dirname(snapshot), { recursive: true });
-        fs.cpSync(source, snapshot, { recursive: true });
+        copyMissingPath(source, snapshot);
         item.snapshot = 'copied';
       }
       results.push(item);
