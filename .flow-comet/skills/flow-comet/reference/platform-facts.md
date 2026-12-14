@@ -3,7 +3,24 @@
 > **读者对象**：在任一节点上引用平台结论、构造委派 prompt、或要写「某平台支持 / 不支持」措辞的执行者与协调者。
 > **何时读**：要判定平台能力（能否并行委派 / 谁建树 / 写通道是什么）或引用平台判级口径时读。
 >
-> 本文件内容**逐字搬运**自 `flow-comet-subagent-execute` 与 `flow-comet` 两册的原有段落（搬运，不重写）；各节点册只留要点句与条件句。
+> 本文件内容**逐字搬运**自 `flow-comet-subagent-execute` 与 `flow-comet` 两册的原有段落（搬运，不重写）；各节点册只留要点句与条件句。**「版本与 surface 事实」段**按本机取证单独维护（2026-12），不属搬运面。
+
+## 版本与 surface 事实（本机取证 · 2026-12）
+
+> **口径**：每条只取三态（**证实 / 推翻 / 未覆盖**）；**未覆盖 ≠ 已验证**，不得写成已支持；结论绑定 surface（平台形态：交互式会话 / 树内会话 / 子代理 / 桌面端等）+ 版本，换 surface 或换版本必须重测，不得互相外推。证据来源 = 本机 2026-12-14 复验的 `claude --version` / `codex --version` / `codex --help` / `dsh --version` + `ADR-028` 的取证记录 + 归档 `cwd` 探针（2026-10-07）。
+>
+> | surface | 本机实测版本 | 实测事实 | 判级 |
+> |---|---|---|---|
+> | Claude Code 主仓交互会话 | **2.1.177** | hook 载荷有 `session_id`、`cwd` 与文件目标；**载荷 `cwd` 是会话/事件 cwd，不是工具 cwd**（工具 cwd 只能从文件目标或命令内绝对路径取）；`.claude/worktrees/**` 是写入放行通道（仅此一个前缀），不是根切换；命令里的 `cd` 不改变 hook 的 `cwd`（按 `ADR-028` 记录引用，原始探针日志缺席——见下方未覆盖清单） | **证实**（`cwd` 语义与放行通道） |
+> | Claude Code 树内会话 | **2.1.177** | 装了安装面时 `CLAUDE_PROJECT_DIR` = 树；裸树无 `.claude` → hook 不触发；只搬 settings 不搬技能树 → `MODULE_NOT_FOUND` 被宿主降级为非阻塞（静默 fail-open） | **证实**（headless 探针形态；交互式树内会话随验证批次取证） |
+> | Codex CLI 会话 | **0.173.0** | 载荷有 `session_id`；**`cwd` 恒等于会话根，不是工具 cwd**；**`tool_input` 无 `workdir`**，只有文件目标与命令；**会话级 `--worktree` 有**（`codex --help`：Run the session in a new managed Git worktree） | **证实** |
+> | Codex 原生子代理 | **0.173.0** | **子代理级没有 worktree 参数**（委派工具不提供隔离树）；建树只能由协调者显式 `git worktree add` 并在委派 prompt 指定工作目录 | **证实**（参数面；该树内的载荷形态按下方「已知边界」的限定形态理解） |
+> | Codex 桌面端 | **26.1123.92249** | 与 CLI 是另一个 surface；**未探测** | **未覆盖** |
+> | dsh 主仓会话 | **0.3.0-rc.1** | 载荷**无** `cwd`；桥接读 `session.header.cwd`（会话根，切不了）；Bash 类工具 `args.workdir` 可用；`session.header.id` 可用；`cd` 不跨调用持久（每条命令新 shell） | **证实** |
+> | dsh 工具 `workdir` 形态 | **0.3.0-rc.1** | **POSIX 形态 `/d/...` 直接传 → `spawn ... ENOENT`，命令根本没跑**；必须先归一为 `D:/...` 再用（桥接与守卫对接受路径的接口统一归一） | **证实** |
+> | dsh 实验 worktree | **0.3.0-rc.1** | 实验包存在，**未跑真实会话** | **未覆盖** |
+>
+> **未覆盖清单（显式标注，不得写成已支持）**：判级列为 **未覆盖** 的两项（Codex 桌面端 `26.1123.92249` 未探测 · dsh 实验 worktree 未跑真实会话）之外，Claude Code 主会话「`cd` 后 hook `cwd` 不变」只按 `ADR-028` 记录引用——仓库没有原始探针日志，不写成已实测；非 Windows 环境 / 非 `bypassPermissions` 权限模式等限定形态见下方「已知边界」段。
 
 ## Codex 平台事实与当前支持面
 
