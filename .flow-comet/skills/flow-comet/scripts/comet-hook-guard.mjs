@@ -189,6 +189,8 @@ function heredocBodyAt(command, operatorStart) {
 //   masked[i]     = 该位置不是 shell 结构（引号与转义字符本身、注释整行、heredoc 正文）；
 //   ignoredText[i]= 该位置是**注释或 heredoc 正文**——整段不是 shell 语法，重定向判定里恒为字面量；
 //                   普通引号只进 masked（是否字面量由重定向规则按掩码段行界判）；
+//   heredocBody[i]= ignoredText 的**子集**：只标 heredoc 正文（不含注释）。入口 marker 扫描用它做视图——
+//                   heredoc 正文是数据（文档内容），注释却正是推荐的声明形态，两者必须能分开；
 //   starts        = 候选命令位置（行首，以及未加引号的 `; & | ( ) { }` 或换行之后的首个非空白位置）。
 // 引号状态分三种：普通单引号（反斜杠不转义）、普通双引号（反斜杠 / PowerShell 反引号转义下一字符）、ANSI-C 的 `$'...'`
 // （反斜杠转义下一字符，只有未转义的 `'` 才闭合——`$'it\'s'` 的撇号属于参数，不闭合引号）。
@@ -201,6 +203,7 @@ function scanCommandStructure(command) {
   const len = command.length;
   const masked = new Array(len).fill(false);
   const ignoredText = new Array(len).fill(false);
+  const heredocBody = new Array(len).fill(false);
   let inSingle = false;
   let inDouble = false;
   let inAnsiC = false;
@@ -259,6 +262,7 @@ function scanCommandStructure(command) {
         for (let k = heredoc.bodyStart; k < heredoc.bodyEnd; k++) {
           masked[k] = true;
           ignoredText[k] = true;
+          heredocBody[k] = true;
         }
         i = heredoc.tokenEnd - 1;
         continue;
@@ -303,7 +307,7 @@ function scanCommandStructure(command) {
       pending = false;
     }
   }
-  return { masked, starts, ignoredText };
+  return { masked, starts, ignoredText, heredocBody };
 }
 
 // 参数段结束位置（引号感知）：自 from 起第一个未在引号内的段边界（`;` / `|` / `&` 或换行/回车）。
@@ -1029,6 +1033,21 @@ function noteEntryWrite(line) {
   else console.log(line);
 }
 
+// marker 扫描视图：把 **heredoc 正文**掩成空白（换行原样保留），命令与注释保持可见。
+// 为什么：`cat > doc <<EOF` 的正文是**数据**（文档内容），不是命令——文档里举例的 marker 被当成声明，
+// 会给会话绑错 change（后续写全按错误的允许写根判），甚至凭空占一把交接锁妨碍别人收尾。视图复用
+// 写目标提取的同一份命令结构扫描（`scanCommandStructure` 的 `heredocBody`），本文件不另写 shell 语法判定；
+// 注释行**不**掩——入口声明的推荐形态就是命令里的注释行。
+function markerScanText(command) {
+  const { heredocBody } = scanCommandStructure(command);
+  if (!heredocBody.includes(true)) return command;
+  const characters = command.split('');
+  for (let index = 0; index < characters.length; index += 1) {
+    if (heredocBody[index] && characters[index] !== '\n' && characters[index] !== '\r') characters[index] = ' ';
+  }
+  return characters.join('');
+}
+
 async function applyEntryMarkers(hookInput) {
   // ① 载荷：只有命令承载字段可能带 marker（非命令工具在这里就返回，内容载荷永不参与扫描）
   const command = commandTextFromHookInput(hookInput);
@@ -1036,9 +1055,11 @@ async function applyEntryMarkers(hookInput) {
   // ② 会话 id 与会话根：claim 的文件名、锁的持有者、claim 的落点都以它们为键
   const sessionId = sessionIdFromHook(hookInput);
   const sessionRoot = resolveSessionRoot(hookInput).root;
-  // ③ marker 扫描（纯词法；词法与绝对根判据的单源在 lib/change-claim.mjs，本文件不写第二份 token 化）
-  const claimMarker = parseClaimMarker(command);
-  const handoverMarker = parseHandoverMarker(command);
+  // ③ marker 扫描（纯词法；词法与绝对根判据的单源在 lib/change-claim.mjs，本文件不写第二份 token 化）。
+  //    扫描视图先掩掉 heredoc 正文：那是数据载荷（文档正文），不是命令。
+  const scanText = markerScanText(command);
+  const claimMarker = parseClaimMarker(scanText);
+  const handoverMarker = parseHandoverMarker(scanText);
   // 没有 marker：零写入、零输出，下方判定链与既有行为逐字节一致
   if (!claimMarker.found && !handoverMarker.found) return;
   // ④ 写：先声明、后交接（交接的 change 取自刚声明 / 已有的 claim）
