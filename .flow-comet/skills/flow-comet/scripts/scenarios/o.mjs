@@ -1624,6 +1624,13 @@ export const ENTRIES = [
         ['docs/NODES.md', 'The change root'],
         ['docs/NODES-zh.md', 'change 根'],
       ];
+      // 公开文档面整组缺席（安装副本形态：副本只带技能树，不带仓库的 docs/ 页）——与 371 同口径：
+      // 跳过并把「未覆盖」说清楚，不把缺席判成失败，也不静默通过。
+      const present = pairs.filter(([rel]) => fs.existsSync(path.join(REPO_ROOT, ...rel.split('/'))));
+      if (present.length === 0) {
+        console.error('SKIP: 公开文档整组缺席（安装副本形态：本检出无 docs/ 页）——未覆盖，不是通过');
+        return;
+      }
       for (const [rel, heading] of pairs) {
         const file = path.join(REPO_ROOT, ...rel.split('/'));
         assertTrue(fs.existsSync(file), '公开文档应在场: ' + rel);
@@ -1637,6 +1644,25 @@ export const ENTRIES = [
       const enTrouble = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'TROUBLESHOOTING.md'), 'utf8');
       for (const token of ['claim <change> --root', 'backup-prune', 'change-tree.mjs']) {
         assertTrue(enTrouble.includes(token), '英文排障页应与中文同源：缺 ' + token);
+      }
+      // marker 的教法语义锚（两侧同源取同一判据）：声明是「随真实 Bash 调用携带的一行注释」，
+      // 不是写进回复文本——正面写法必须在场，且凡把 claim 与「回复」写在同一行的表述都必须带着
+      // 否定判据（抽掉「不算」/「does not count」，或改教成写进回复即声明，这里就红）。
+      const claimTeaching = [
+        ['docs/TROUBLESHOOTING-zh.md', zhTrouble, ['Bash 调用里的一行注释', '随真实工具调用携带'], '写进回复文本不算'],
+        ['docs/TROUBLESHOOTING.md', enTrouble, ['as a comment line inside a Bash call', 'carried by a real tool call'], 'writing it into the reply does not count'],
+      ];
+      for (const [rel, text, carriedByBash, replyDisavowal] of claimTeaching) {
+        for (const token of carriedByBash) {
+          assertTrue(text.includes(token), rel + ' 应教「声明是随真实 Bash 调用携带的一行注释」：缺「' + token + '」');
+        }
+        const replyLines = text.split('\n').filter(
+          (line) => line.includes('claim <change>') && (line.includes('回复') || line.includes('reply')),
+        );
+        assertTrue(replyLines.length > 0, rel + ' 的 claim 说明应点明「写进回复不算」这一反例');
+        for (const line of replyLines) {
+          assertTrue(line.includes(replyDisavowal), rel + ' 不得把 claim 教成写进回复即声明：涉及回复的那句应写明「' + replyDisavowal + '」');
+        }
       }
       for (const rel of ['README.md', 'README-zh.md']) {
         const text = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
