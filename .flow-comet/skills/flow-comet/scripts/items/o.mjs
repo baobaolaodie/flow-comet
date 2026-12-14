@@ -14,7 +14,7 @@
 import fs from 'fs';
 import path from 'path';
 import { pathToFileURL } from 'url';
-import { assertExit, assertNotOut, assertOut, assertTrue, writeFile, writeState } from '../lib/test-helpers.mjs';
+import { assertExit, assertNotOut, assertOut, assertTrue, copyTreePortable, writeFile, writeState } from '../lib/test-helpers.mjs';
 import {
   CHANGE_ID,
   CHANGE_TREE_SCRIPT,
@@ -515,7 +515,7 @@ const RAW_ENTRIES = [
       const sourceProtocol = path.join(REPO_ROOT, '.flow-comet', 'skills', 'flow-comet', 'reference', 'workflow-protocol.json');
       const installRoot = (root) => {
         writeFile(root, '.dsh/skills/flow-comet/SKILL.md', '# entry\n');
-        fs.cpSync(sourceScripts, path.join(root, '.dsh/skills/flow-comet/scripts'), { recursive: true });
+        copyTreePortable(sourceScripts, path.join(root, '.dsh/skills/flow-comet/scripts'));
         fs.mkdirSync(path.join(root, '.dsh/skills/flow-comet/reference'), { recursive: true });
         fs.copyFileSync(sourceProtocol, path.join(root, '.dsh/skills/flow-comet/reference/workflow-protocol.json'));
       };

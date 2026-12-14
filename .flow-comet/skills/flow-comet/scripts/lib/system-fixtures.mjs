@@ -19,7 +19,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { execFileSync, spawnSync } from 'child_process';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import { assertExit, assertOut, copyTreePortable, runGuard, runHook, runState, writeFile, writeState } from './test-helpers.mjs';
 import { NODE_ARTIFACT_TEMPLATES } from '../protocol-utils.mjs';
 // 变更级夹具复用的生产规则（树落点 / 平台根 / 备份命名各只有一处实现，夹具不自拼第二份）
@@ -1569,6 +1569,8 @@ export const FAKE_INSTALLER_SOURCE = [
   '// 夹具安装器：把技能树 / 模板 / 托管 hook 条目 / rules 铺进目标根。',
   "import fs from 'node:fs';",
   "import path from 'node:path';",
+  // 便携复制的单一实现：夹具安装器 import 共享助手（生成时注入其 file URL）
+  "import { copyTreePortable } from '__PORTABLE_HELPER_URL__';",
   'const args = process.argv.slice(2);',
   'const value = (name) => { const at = args.indexOf(name); return at < 0 ? null : args[at + 1]; };',
   "const target = value('--target');",
@@ -1579,7 +1581,7 @@ export const FAKE_INSTALLER_SOURCE = [
   "if (platform !== 'claude-code') { console.error('夹具安装器只支持 claude-code，收到 ' + String(platform)); process.exit(1); }",
   "const skillDir = path.join(target, '.claude', 'skills', 'flow-comet');",
   "fs.mkdirSync(path.dirname(skillDir), { recursive: true });",
-  'fs.cpSync(source, skillDir, { recursive: true });',
+  'copyTreePortable(source, skillDir);',
   'for (const name of fs.readdirSync(templates)) {',
   "  const out = path.join(target, 'flow-kit', 'templates', name);",
   "  fs.mkdirSync(path.dirname(out), { recursive: true });",
@@ -1590,7 +1592,10 @@ export const FAKE_INSTALLER_SOURCE = [
   "fs.mkdirSync(path.join(target, '.claude', 'rules'), { recursive: true });",
   "fs.writeFileSync(path.join(target, '.claude', 'rules', 'flow-comet-orchestration.md'), '# flow-comet orchestration（夹具）\\n');",
   "console.log('夹具安装器: ' + target + ' · ' + platform);",
-].join('\n').split('__HOOK_DIR_NAME__').join('$' + '{CLAUDE_PROJECT_DIR}');
+].join('\n')
+  .split('__HOOK_DIR_NAME__').join('$' + '{CLAUDE_PROJECT_DIR}')
+  // 便携复制的单一实现经 file URL 注入（生成文本里不写死本机绝对路径）
+  .split('__PORTABLE_HELPER_URL__').join(pathToFileURL(path.join(SCRIPTS_DIR, 'lib', 'test-helpers.mjs')).href);
 
 export function fakeInstallerEnv() {
   return { FLOW_COMET_FAKE_SKILL_SOURCE: SKILL_PACKAGE_ROOT, FLOW_COMET_FAKE_TEMPLATES: FLOW_KIT_TEMPLATE_DIR };
