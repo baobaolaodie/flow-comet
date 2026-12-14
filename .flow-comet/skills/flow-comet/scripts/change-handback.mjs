@@ -216,6 +216,36 @@ function isRepositoryRoot(projectRoot) {
   return samePath(result.stdout.trim(), projectRoot);
 }
 
+// 种子快照缺某一面时的三方基点：主仓 HEAD 与树 HEAD 的分叉提交（树是从主仓分叉出来的检出，
+// 这个提交就是树开始时主仓的那一份，与种子快照同义）。树不是仓库、或两侧没有共同祖先时给 null。
+function mergeBaseCommit({ mainRoot, treeRoot, mainHead, treeHead }) {
+  if (mainHead === '' || treeHead === '' || !isRepositoryRoot(treeRoot)) return null;
+  const result = callGit(['merge-base', mainHead, treeHead], { cwd: mainRoot, allowFail: true });
+  if (!result.ok) return null;
+  const commit = result.stdout.trim();
+  return commit === '' ? null : commit;
+}
+
+// 按「检出形态」读分叉提交里的一个文件：cat-file --filters 会把 blob 过一遍与检出相同的换行 /
+// 过滤转换，字节与工作区那份一致。不能用 git show——它给的是仓库里的 blob（自动换行的仓库里是
+// LF，检出是 CRLF），拿它当 base 与两侧不是同一种形态。文件不在该提交里时给 null（不猜）。
+export function readGitMergeBaseBytes(options = {}) {
+  const repoRoot = path.resolve(String(options.repoRoot ?? ''));
+  const commit = String(options.commit ?? '').trim();
+  const rel = String(options.rel ?? '').trim().replaceAll('\\', '/');
+  if (commit === '' || rel === '') return null;
+  try {
+    return execFileSync('git', ['cat-file', '--filters', commit + ':' + rel], {
+      cwd: repoRoot,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 120000,
+      maxBuffer: 64 * 1024 * 1024,
+    });
+  } catch {
+    return null;
+  }
+}
+
 function listWorktrees(projectRoot) {
   return parseWorktreeList(gitText(['worktree', 'list', '--porcelain'], projectRoot));
 }
@@ -1508,19 +1538,43 @@ export async function buildHandbackPlan(options = {}) {
       baseFile: resolved.baseRel === null ? null : path.join(seedDir, ...resolved.baseRel.split('/')),
     });
   }
+  const treeHead = gitText(['rev-parse', 'HEAD'], treeRoot).trim();
+  const mainHead = gitText(['rev-parse', 'HEAD'], mainRoot).trim();
   const mergePlan = buildMergePlan({ mainRoot, treeRoot, seedDir, seedList: seedRead.list, faces });
-  const baseMissing = mergePlan.filter((file) => file.action === 'base-missing').map((file) => file.rel);
+  // 种子快照只收主仓被忽略的面：项目跟踪 .specs 时，共享面文件根本不进种子。缺一面时退到 git 的三方
+  // 基点（主仓 HEAD 与树 HEAD 的分叉提交）——它就是树开始时主仓的那一份；两者都取不到才停手。
+  let gitBase = null;
+  const baseMissing = mergePlan.filter((file) => file.action === 'base-missing');
   if (baseMissing.length > 0) {
-    throw stop(HANDBACK_CODES.MERGE_BASE_MISSING, '这些文件主仓与树都有、但种子快照里没有，无法判断谁改了什么：' + baseMissing.join('、'), [
-      '把建树时主仓的该文件版本放进树的种子快照（' + path.join(seedDir, '<相对路径>') + '）后重跑',
-      '或人工合并后把主仓文件对齐，再重跑',
-    ]);
+    const commit = mergeBaseCommit({ mainRoot, treeRoot, mainHead, treeHead });
+    const unresolved = [];
+    for (const file of baseMissing) {
+      const bytes = commit === null ? null : readGitMergeBaseBytes({ repoRoot: mainRoot, commit, rel: file.rel });
+      if (bytes === null) { unresolved.push(file.rel); continue; }
+      file.action = 'merge';
+      file.baseBytes = bytes;
+    }
+    if (unresolved.length > 0) {
+      throw stop(HANDBACK_CODES.MERGE_BASE_MISSING, '这些文件主仓与树都有、但种子快照里没有，无法判断谁改了什么：' + unresolved.join('、') + '；git 的三方基点也取不到（主仓与树不在同一个仓库，或分叉提交里没有这些文件）', [
+        '把建树时主仓的该文件版本放进树的种子快照（' + path.join(seedDir, '<相对路径>') + '）后重跑',
+        '或人工合并后把主仓文件对齐，再重跑',
+      ]);
+    }
+    gitBase = { commit, files: baseMissing.map((file) => file.rel) };
+    for (const face of faces) {
+      const resolved = mergePlan.find((entry) => entry.rel === face.rel);
+      if (resolved !== undefined && Buffer.isBuffer(resolved.baseBytes)) face.baseBytes = resolved.baseBytes;
+    }
   }
   const lessonsFace = faces.find((face) => face.kind === 'lessons') ?? null;
   const renumber = planLessonRenumber({
     mainLessons: lessonsFace === null ? '' : (readTextIfExists(lessonsFace.file) ?? ''),
     treeLessons: lessonsFace === null ? '' : (readTextIfExists(path.join(treeRoot, ...lessonsFace.rel.split('/'))) ?? ''),
-    baseLessons: lessonsFace === null || lessonsFace.baseFile === null ? '' : (readTextIfExists(lessonsFace.baseFile) ?? ''),
+    // 续编与合共用同一份 base：种子优先，缺面时用上面的 git 基点（两者不同会让「哪些条目是新的」与
+    // 三方合并各按一套判据）。
+    baseLessons: lessonsFace === null ? ''
+      : lessonsFace.baseFile !== null ? (readTextIfExists(lessonsFace.baseFile) ?? '')
+        : (Buffer.isBuffer(lessonsFace.baseBytes) ? lessonsFace.baseBytes.toString('utf8') : ''),
     priorMapping: Array.isArray(priorMapping) ? priorMapping : null,
   });
   if (!renumber.ok) {
@@ -1529,8 +1583,6 @@ export async function buildHandbackPlan(options = {}) {
       '本脚本不手改编号，也不接受编号重复',
     ]);
   }
-  const treeHead = gitText(['rev-parse', 'HEAD'], treeRoot).trim();
-  const mainHead = gitText(['rev-parse', 'HEAD'], mainRoot).trim();
   return {
     changeId,
     mainRoot,
@@ -1548,6 +1600,7 @@ export async function buildHandbackPlan(options = {}) {
     faces,
     mergePlan,
     renumber,
+    gitBase,
   };
 }
 
@@ -1651,7 +1704,8 @@ export async function applyMergePlan(options = {}) {
     }
     const mainBytes = fs.readFileSync(file.mainFile);
     const treeBytes = fs.readFileSync(file.treeFile);
-    const baseBytes = fs.readFileSync(file.baseFile);
+    // base 的两条来路：种子快照里的那份文件，或计划阶段从 git 分叉提交取到的字节（种子缺这一面时）。
+    const baseBytes = Buffer.isBuffer(file.baseBytes) ? file.baseBytes : fs.readFileSync(file.baseFile);
     if (isBinaryBuffer(mainBytes) || isBinaryBuffer(treeBytes) || isBinaryBuffer(baseBytes)) {
       if (Buffer.compare(mainBytes, treeBytes) === 0) { results.push({ rel: file.rel, action: 'unchanged', binary: true }); continue; }
       if (Buffer.compare(mainBytes, baseBytes) === 0) { pending.push({ file, action: 'binary-write', bytes: treeBytes, expectedSha: sha256Buffer(mainBytes) }); continue; }
@@ -1871,6 +1925,7 @@ export async function runHandback(options = {}) {
     merge: null,
     renumber: null,
     lessons: null,
+    gitBase: null,
     archiveKi: null,
     gitStatus: null,
     delivery: null,
@@ -1913,6 +1968,7 @@ export async function runHandback(options = {}) {
     result.branch = plan.branch;
     result.branchPrefix = plan.branchPrefix;
     result.treeHead = plan.treeHead;
+    result.gitBase = plan.gitBase;
     const existing = await readJournal({ treeRoot, mainRoot, change: changeId });
     if (existing.problems.length > 0) {
       throw stop(HANDBACK_CODES.JOURNAL_INCOMPLETE, '交接日志读不出来：' + existing.problems[0], ['把它修成合法 JSON，或删掉后重跑（journal 只是进度锚）']);
@@ -2206,6 +2262,9 @@ function printRun(result) {
   if (result.archive !== null) {
     console.log('ARCHIVE: ' + String(result.archive.source) + ' -> ' + String(result.archive.target));
     console.log('ARCHIVE FILES: ' + String(result.archive.fileCount) + ' 个 / ' + String(result.archive.bytes) + ' 字节（已排除 .seed ' + String(result.archive.skippedSeed) + ' 处）');
+  }
+  if (result.gitBase !== null && result.gitBase !== undefined) {
+    console.log('BASE: 种子快照缺 ' + result.gitBase.files.length + ' 面，改用 git 分叉提交 ' + String(result.gitBase.commit).slice(0, 12) + '：' + result.gitBase.files.join('、'));
   }
   if (result.merge !== null) {
     const files = Array.isArray(result.merge.files) ? result.merge.files : [];

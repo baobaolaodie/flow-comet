@@ -392,6 +392,50 @@ const RAW_ENTRIES = [
       assertTrue(kiShaAfter === kiShaBefore, '交接不得改动归档遗留清单：' + kiShaBefore + ' -> ' + kiShaAfter);
       assertTrue(sha256Of(path.join(archived.main, '.specs', 'archive', archived.archiveName, 'KNOWN-ISSUES.md')) === kiShaBefore,
         '交回主仓的归档遗留清单应与树里的冻结件逐字节一致（sha256）');
+
+      // 跟踪 .specs 的项目：种子快照只收「被忽略」的面，CONTEXT / LESSONS / CHANGELOG 被跟踪 ⇒ 不在种子里。
+      // 这类项目首跑交接必须能退到 git 的分叉提交取 base（否则停 merge-base-missing），且主仓与树两侧
+      // 在分叉后各自的改动都要合进来（主仓那一行由另一个会话写、树侧是本次 change 的记录）。
+      const trackedRoot = path.join(dir, 'tracked-specs');
+      const trackedMain = path.join(trackedRoot, 'main');
+      const trackedTree = path.join(trackedRoot, 'tree');
+      const trackedChange = 'tracked-demo';
+      const trackedArchive = '2026-12-14-' + trackedChange;
+      const trackedContextBase = '# CONTEXT\n\n| 术语 | 定义 |\n|---|---|\n| alpha | one |\n';
+      const trackedLessonsBase = '# LESSONS\n\n### L-001 · [proc] 第一条\n第一条正文\n\n### L-002 · [proc] 第二条\n第二条正文\n\n';
+      const trackedChangelogBase = '# CHANGELOG\n\n| 日期 | 变更 | 摘要 | PR | L-NNN |\n|---|---|---|---|---|\n| 2026-01-01 | 基线 | 基线行 | — | — |\n';
+      writeFile(trackedMain, '.gitignore', '.flow-comet/\n');
+      writeFile(trackedMain, '.specs/CONTEXT.md', trackedContextBase);
+      writeFile(trackedMain, '.specs/LESSONS.md', trackedLessonsBase);
+      writeFile(trackedMain, '.specs/CHANGELOG.md', trackedChangelogBase);
+      writeFile(trackedMain, '.flow-comet/change-seed-list.json', JSON.stringify({ 'only-in': [], 'in-and-back': [] }, null, 2) + '\n');
+      initRepo(trackedMain, 'dev');
+      commitAll(trackedMain, 'base');
+      gitRun(trackedMain, ['worktree', 'add', '-q', '-b', 'change/' + trackedChange, trackedTree]);
+      // 主仓在树分叉之后前进了一步：git base 是分叉提交，这一行不能被树侧覆盖丢掉。
+      writeFile(trackedMain, '.specs/CONTEXT.md', trackedContextBase + '| mainterm | 主仓后来加的术语 |\n');
+      writeFile(trackedMain, '.specs/LESSONS.md', trackedLessonsBase + '### L-003 · [proc] 主仓后来加的条目\n主仓正文\n\n');
+      writeFile(trackedMain, '.specs/CHANGELOG.md', trackedChangelogBase + '| 2026-12-13 | ahead | 主仓行 | — | — |\n');
+      commitAll(trackedMain, 'main-ahead');
+      writeTreeState(trackedTree, { activeChange: null, status: 'completed' });
+      writeFile(trackedTree, '.specs/archive/' + trackedArchive + '/SUMMARY.md', '# SUMMARY\n\n树内交接\n');
+      writeFile(trackedTree, '.specs/archive/' + trackedArchive + '/.seed/docs/local-note.md', '只带进的种子条目\n');
+      writeFile(trackedTree, '.specs/CONTEXT.md', trackedContextBase + '| treeterm | 树术语 |\n');
+      writeFile(trackedTree, '.specs/LESSONS.md', trackedLessonsBase + '### L-003 · [proc] 树条目\n树正文\n\n');
+      writeFile(trackedTree, '.specs/CHANGELOG.md', trackedChangelogBase + '| 2026-12-14 | demo | 树行 | — | — |\n');
+      const trackedRun = runCli(HANDBACK_SCRIPT, ['run', trackedChange, '--root', trackedMain], trackedMain);
+      assertExit(trackedRun, 0);
+      assertOut(trackedRun, 'HANDBACK: ' + trackedChange + '（completed）');
+      assertOut(trackedRun, 'BASE: 种子快照缺 3 面，改用 git 分叉提交');
+      assertOut(trackedRun, 'CONFLICTS: 无');
+      const trackedContextText = readText(path.join(trackedMain, '.specs', 'CONTEXT.md'));
+      assertTrue(trackedContextText.includes('| mainterm | 主仓后来加的术语 |') && trackedContextText.includes('| treeterm | 树术语 |'),
+        '种子缺面时两侧改动都要由 git base 合进主仓：\n' + trackedContextText);
+      const trackedLessonsText = readText(path.join(trackedMain, '.specs', 'LESSONS.md'));
+      assertTrue(trackedLessonsText.includes('### L-003 · [proc] 主仓后来加的条目'), '主仓侧条目应保留：\n' + trackedLessonsText);
+      assertTrue(trackedLessonsText.includes('### L-004 · [proc] 树条目'), '树侧条目应按主仓最大号续编成 L-004：\n' + trackedLessonsText);
+      const trackedChangelogText = readText(path.join(trackedMain, '.specs', 'CHANGELOG.md'));
+      assertTrue(trackedChangelogText.includes('| 主仓行 |') && trackedChangelogText.includes('| 树行 |'), '两侧的变更行都要在：\n' + trackedChangelogText);
     },
   },
 

@@ -96,6 +96,7 @@ import {
   parseBackupDirName,
   parseLessonEntries,
   planLessonRenumber,
+  readGitMergeBaseBytes,
   removeHandbackTree,
   renderChecklistLines,
   rewriteLessonRefs,
@@ -1231,6 +1232,114 @@ export const ENTRIES = [
       assertTrue(recoveredContext.includes('| treeterm | 树术语 |'), '重跑应写入树侧改动：\n' + recoveredContext);
       assertTrue(recoveredContext.split('- 外部写者 ').length - 1 === firstWriter.count() + secondWriter.count(),
         '重跑应保住外部写者的全部改动（首跑 ' + String(firstWriter.count()) + ' 次 + 重跑前 ' + String(secondWriter.count()) + ' 次）：\n' + recoveredContext);
+      // ⑥ 种子快照只收主仓「被忽略」的面：项目跟踪 .specs 时，归档里的种子没有共享面文件（CONTEXT /
+      //    LESSONS / CHANGELOG 被跟踪，不进种子）。这类项目首跑交接不能因此停手——三方基点退到 git 的
+      //    分叉提交（主仓 HEAD 与树 HEAD 的 merge-base），并按检出形态取字节（仓库里是 LF blob，检出是
+      //    CRLF；git show 给的是前者，与两侧不是同一种形态）。
+      const gbEol = '\r\n';
+      const gbText = (items) => items.join(gbEol) + gbEol;
+      const gbMain = path.join(dir, 'gitbase', 'main');
+      const gbTree = path.join(dir, 'gitbase', 'tree');
+      const gbContextBase = gbText(['# CONTEXT', '', '| 术语 | 定义 |', '|---|---|', '| alpha | one |']);
+      const gbLessonsBase = gbText(['# LESSONS', '', '### L-001 · [proc] 第一条', '第一条正文', '', '### L-002 · [proc] 第二条', '第二条正文', '']);
+      const gbChangelogBase = gbText(['# CHANGELOG', '', '| 日期 | 变更 | 摘要 | PR | L-NNN |', '|---|---|---|---|---|', '| 2026-01-01 | 基线 | 基线行 | — | — |']);
+      writeFile(gbMain, '.gitignore', gbText(['.flow-comet/']));
+      writeFile(gbMain, '.specs/CONTEXT.md', gbContextBase);
+      writeFile(gbMain, '.specs/LESSONS.md', gbLessonsBase);
+      writeFile(gbMain, '.specs/CHANGELOG.md', gbChangelogBase);
+      writeFile(gbMain, '.flow-comet/change-seed-list.json', JSON.stringify({ 'only-in': [], 'in-and-back': [] }, null, 2) + '\n');
+      assertTrue(git(['init', '-q'], gbMain).status === 0, 'git 基点夹具应能初始化仓库');
+      // 基点形态：仓库开着自动换行 → blob 存 LF、检出是 CRLF。base 取错形态时与两侧不是同一种形态。
+      git(['config', 'core.autocrlf', 'true'], gbMain);
+      git(['symbolic-ref', 'HEAD', 'refs/heads/dev'], gbMain);
+      git(['add', '-A'], gbMain);
+      const gbCommit = (root, message) => git(['-c', 'user.email=fixture@example.com', '-c', 'user.name=fixture', 'commit', '-q', '-m', message], root);
+      assertTrue(gbCommit(gbMain, 'base').status === 0, 'git 基点夹具应能提交');
+      const gbBaseCommit = git(['rev-parse', 'HEAD'], gbMain).out.trim();
+      const gbCheckoutBytes = fs.readFileSync(path.join(gbMain, '.specs', 'CONTEXT.md'));
+      const gbAdded = git(['worktree', 'add', '-q', '-b', 'change/demo', gbTree, 'dev'], gbMain);
+      assertTrue(gbAdded.status === 0, 'git 基点夹具应能登记工作树：' + gbAdded.out);
+      // 树分叉之后主仓又前进了一步（另一个会话写的）：三方基点是分叉提交，不是主仓 HEAD。
+      writeFile(gbMain, '.specs/CONTEXT.md', gbContextBase + '| mainterm | 主仓后来加的术语 |' + gbEol);
+      writeFile(gbMain, '.specs/LESSONS.md', gbLessonsBase + '### L-003 · [proc] 主仓后来加的条目' + gbEol + '主仓正文' + gbEol + gbEol);
+      writeFile(gbMain, '.specs/CHANGELOG.md', gbChangelogBase + '| 2026-12-13 | ahead | 主仓行 | — | — |' + gbEol);
+      git(['add', '-A'], gbMain);
+      assertTrue(gbCommit(gbMain, 'main-ahead').status === 0, 'git 基点夹具应能在主仓前进');
+      // 树的在途形态：已归档（activeChange 清空）+ 种子只含「只带进」条目（共享面不在种子）。
+      writeFile(gbTree, '.flow-comet/flow-comet-state.json', JSON.stringify({ activeChange: null, status: 'completed' }, null, 2) + '\n');
+      writeFile(gbTree, '.specs/archive/2026-12-14-demo/SUMMARY.md', '# SUMMARY\n\n树内交接\n');
+      writeFile(gbTree, '.specs/archive/2026-12-14-demo/.seed/docs/local-note.md', '只带进的种子条目\n');
+      writeFile(gbTree, '.specs/CONTEXT.md', gbContextBase + '| treeterm | 树术语 |' + gbEol);
+      writeFile(gbTree, '.specs/LESSONS.md', gbLessonsBase + '### L-003 · [proc] 树条目' + gbEol + '树正文' + gbEol + gbEol);
+      writeFile(gbTree, '.specs/CHANGELOG.md', gbChangelogBase + '| 2026-12-14 | demo | 树行 | — | — |' + gbEol);
+      const gbRun = await runHandback({ root: gbMain, change: 'demo' });
+      assertTrue(gbRun.status === 'completed' && gbRun.exitCode === 0,
+        '跟踪 .specs 的项目种子缺共享面时，交接应改用 git 分叉提交的 base 完成：' + JSON.stringify({ code: gbRun.code, message: gbRun.message }));
+      assertTrue(gbRun.gitBase !== null && gbRun.gitBase.commit === gbBaseCommit && gbRun.gitBase.files.length === 3,
+        '交接应记下 git 基点与用到它的面：' + JSON.stringify(gbRun.gitBase));
+      const gbContextMerged = fs.readFileSync(path.join(gbMain, '.specs', 'CONTEXT.md'), 'utf8');
+      assertTrue(gbContextMerged.includes('| mainterm | 主仓后来加的术语 |') && gbContextMerged.includes('| treeterm | 树术语 |'),
+        '主仓前进的那一行与树侧术语都要在：\n' + gbContextMerged);
+      assertTrue((gbContextMerged.match(/\r\n/g) ?? []).length === (gbContextMerged.match(/\n/g) ?? []).length,
+        '合并结果应保持主仓的 CRLF 行尾（不得混入裸 LF）：\n' + gbContextMerged);
+      const gbLessonsMerged = fs.readFileSync(path.join(gbMain, '.specs', 'LESSONS.md'), 'utf8');
+      assertTrue(gbLessonsMerged.includes('### L-003 · [proc] 主仓后来加的条目') && gbLessonsMerged.includes('### L-004 · [proc] 树条目'),
+        '主仓条目保留、树条目按主仓最大号续编：\n' + gbLessonsMerged);
+      const gbChangelogMerged = fs.readFileSync(path.join(gbMain, '.specs', 'CHANGELOG.md'), 'utf8');
+      assertTrue(gbChangelogMerged.includes('| 主仓行 |') && gbChangelogMerged.includes('| 树行 |'), '两侧的变更行都要在：\n' + gbChangelogMerged);
+      // 形态判据（抽掉目标行为必红）：分叉提交里的 blob 是 LF、检出是 CRLF——两者确实不同，才测得出取错。
+      const gbBlob = git(['show', gbBaseCommit + ':.specs/CONTEXT.md'], gbMain).out;
+      assertTrue(gbBlob.includes('\r') === false && gbCheckoutBytes.includes('\r') === true, '夹具应让仓库形态（LF）与检出形态（CRLF）不同');
+      const gbBaseBytes = readGitMergeBaseBytes({ repoRoot: gbMain, commit: gbBaseCommit, rel: '.specs/CONTEXT.md' });
+      assertTrue(Buffer.isBuffer(gbBaseBytes) && gbBaseBytes.equals(gbCheckoutBytes),
+        'git 基点应取检出形态的字节（cat-file --filters），与分叉提交的检出逐字节一致');
+      // ⑦ 反向：种子缺面 + 树不是 git 仓库（回退也不可用）时，照旧停 merge-base-missing（同一个码）。
+      const gbPlainMain = path.join(dir, 'gitbase-absent', 'main');
+      const gbPlainTree = path.join(dir, 'gitbase-absent', 'tree');
+      writeFile(gbPlainMain, '.specs/CONTEXT.md', gbContextBase);
+      writeFile(gbPlainMain, '.specs/LESSONS.md', gbLessonsBase);
+      writeFile(gbPlainMain, '.specs/CHANGELOG.md', gbChangelogBase);
+      writeFile(gbPlainMain, '.flow-comet/change-seed-list.json', JSON.stringify({ 'only-in': [], 'in-and-back': [] }, null, 2) + '\n');
+      assertTrue(git(['init', '-q'], gbPlainMain).status === 0, '反向夹具应能初始化主仓仓库');
+      git(['symbolic-ref', 'HEAD', 'refs/heads/dev'], gbPlainMain);
+      git(['add', '-A'], gbPlainMain);
+      assertTrue(gbCommit(gbPlainMain, 'base').status === 0, '反向夹具应能提交');
+      writeFile(gbPlainTree, '.flow-comet/flow-comet-state.json', JSON.stringify({ activeChange: null, status: 'completed' }, null, 2) + '\n');
+      writeFile(gbPlainTree, '.specs/archive/2026-12-14-demo/SUMMARY.md', '# SUMMARY\n\n树内交接\n');
+      writeFile(gbPlainTree, '.specs/archive/2026-12-14-demo/.seed/docs/local-note.md', '只带进的种子条目\n');
+      writeFile(gbPlainTree, '.specs/CONTEXT.md', gbContextBase + '| treeterm | 树术语 |' + gbEol);
+      writeFile(gbPlainTree, '.specs/LESSONS.md', gbLessonsBase);
+      writeFile(gbPlainTree, '.specs/CHANGELOG.md', gbChangelogBase);
+      const gbNoRepo = await runHandback({ root: gbPlainMain, change: 'demo', tree: gbPlainTree });
+      assertTrue(gbNoRepo.status === 'stopped' && gbNoRepo.code === HANDBACK_CODES.MERGE_BASE_MISSING,
+        '种子缺面且树不是仓库时应照旧停 merge-base-missing：' + JSON.stringify({ code: gbNoRepo.code, message: gbNoRepo.message }));
+      assertTrue(String(gbNoRepo.message).includes('git 的三方基点'), '停因应指出 git 回退也不可用：' + String(gbNoRepo.message));
+      // ⑧ 反向：两侧都有这一面、但分叉提交里没有（分叉之后才建的）时取不到 base——照旧停回同一个码，
+      //    并只点名取不到的那一面（能取到的面不误报；停在计划阶段，一个文件都还没写）。
+      const gbLateMain = path.join(dir, 'gitbase-late', 'main');
+      const gbLateTree = path.join(dir, 'gitbase-late', 'tree');
+      writeFile(gbLateMain, '.specs/LESSONS.md', gbLessonsBase);
+      writeFile(gbLateMain, '.specs/CHANGELOG.md', gbChangelogBase);
+      writeFile(gbLateMain, '.flow-comet/change-seed-list.json', JSON.stringify({ 'only-in': [], 'in-and-back': [] }, null, 2) + '\n');
+      assertTrue(git(['init', '-q'], gbLateMain).status === 0, '分叉后新建面的夹具应能初始化仓库');
+      git(['symbolic-ref', 'HEAD', 'refs/heads/dev'], gbLateMain);
+      git(['add', '-A'], gbLateMain);
+      assertTrue(gbCommit(gbLateMain, 'base').status === 0, '分叉后新建面的夹具应能提交');
+      assertTrue(git(['worktree', 'add', '-q', '-b', 'change/late', gbLateTree, 'dev'], gbLateMain).status === 0, '分叉后新建面的夹具应能登记工作树');
+      // 分叉之后两侧都新建了 CONTEXT（主仓提交一份、树里一份）——分叉提交里没有它。
+      writeFile(gbLateMain, '.specs/CONTEXT.md', gbContextBase);
+      git(['add', '-A'], gbLateMain);
+      assertTrue(gbCommit(gbLateMain, 'context-after-fork').status === 0, '分叉后新建面的夹具应能提交主仓那一份');
+      writeFile(gbLateTree, '.flow-comet/flow-comet-state.json', JSON.stringify({ activeChange: null, status: 'completed' }, null, 2) + '\n');
+      writeFile(gbLateTree, '.specs/archive/2026-12-14-late/SUMMARY.md', '# SUMMARY\n\n树内交接\n');
+      writeFile(gbLateTree, '.specs/archive/2026-12-14-late/.seed/docs/local-note.md', '只带进的种子条目\n');
+      writeFile(gbLateTree, '.specs/CONTEXT.md', gbContextBase + '| treeterm | 树术语 |' + gbEol);
+      const gbLate = await runHandback({ root: gbLateMain, change: 'late' });
+      assertTrue(gbLate.status === 'stopped' && gbLate.code === HANDBACK_CODES.MERGE_BASE_MISSING,
+        '分叉提交里没有这一面时应照旧停 merge-base-missing：' + JSON.stringify({ code: gbLate.code, message: gbLate.message }));
+      assertTrue(String(gbLate.message).includes('.specs/CONTEXT.md') && !String(gbLate.message).includes('.specs/LESSONS.md'),
+        '停因只点名取不到 base 的那一面（能取到的面不误报）：' + String(gbLate.message));
+      assertTrue(!fs.existsSync(path.join(gbLateMain, '.specs', 'backups')), '停在计划阶段时还不该开始备份');
     },
   },
   // ---------- 交接：备份（命名 / 校验和 / 不自动删）· 清单段 · 删树前置 ----------
