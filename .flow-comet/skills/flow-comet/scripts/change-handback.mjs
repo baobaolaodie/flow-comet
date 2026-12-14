@@ -1442,13 +1442,17 @@ export async function buildHandbackPlan(options = {}) {
     throw stop(HANDBACK_CODES.TREE_STATE_MISSING, '树里没有 state：' + stateFilePath(treeRoot), ['这棵树还没有 init 过；建树后先在树里 init，再跑完整个流程']);
   }
   const activeChange = isNonEmptyString(treeState.state.activeChange) ? treeState.state.activeChange.trim() : null;
-  if (activeChange !== changeId) {
-    throw stop(HANDBACK_CODES.TREE_STATE_MISMATCH, '树里 state 的 change 是 ' + String(activeChange) + '，与本次 ' + changeId + ' 不一致', ['核对这棵树属于哪个 change：node <技能副本>/scripts/workflow-state.mjs status']);
+  // 树根已由分支 + 前缀 + 路径定位，state 只用来核对「这棵树确实是这个 change」。归档出口按设计清空
+  // activeChange（flow-comet 回到无活跃状态），所以已跑完并归档的树没有名字可对：认领条件收成
+  // 「activeChange 为空 + status=completed + 恰好一份本次 change 的归档目录」三者同时成立——后两项
+  // 在下面就位（CHANGE_NOT_FINISHED / ARCHIVE_MISSING / ARCHIVE_AMBIGUOUS），不另造停因。
+  const archives = treeArchiveCandidates(treeRoot, changeId);
+  if (activeChange !== null && activeChange !== changeId) {
+    throw stop(HANDBACK_CODES.TREE_STATE_MISMATCH, '树里 state 的 change 是 ' + String(activeChange) + '，与本次 ' + changeId + ' 不一致——只有 activeChange 为空、status 为 completed 且恰好一份归档目录的树才按同一 change 认领', ['核对这棵树属于哪个 change：node <技能副本>/scripts/workflow-state.mjs status']);
   }
   if (treeState.state.status !== 'completed') {
     throw stop(HANDBACK_CODES.CHANGE_NOT_FINISHED, '树里的 change 还没跑完（status=' + String(treeState.state.status) + '）——先完成归档再交接', ['继续在树里跑到 archive 出口', '归档通过、档案已搬进树的归档目录后再跑交接']);
   }
-  const archives = treeArchiveCandidates(treeRoot, changeId);
   if (archives.length === 0) {
     throw stop(HANDBACK_CODES.ARCHIVE_MISSING, '树里找不到归档目录（.specs/archive/<日期>-' + changeId + '）', ['先在树里完成 archive 的搬目录步骤', '归档目录名按日期前缀 + change id']);
   }

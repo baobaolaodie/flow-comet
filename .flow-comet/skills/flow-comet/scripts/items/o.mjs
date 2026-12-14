@@ -14,6 +14,7 @@
 
 import fs from 'fs';
 import path from 'path';
+import { createHash } from 'crypto';
 import { pathToFileURL } from 'url';
 import { assertExit, assertNotOut, assertOut, assertTrue, copyTreePortable, writeFile, writeState } from '../lib/test-helpers.mjs';
 import {
@@ -340,6 +341,57 @@ const RAW_ENTRIES = [
       const concurrentChangelogText = readText(path.join(concurrent.main, '.specs', 'CHANGELOG.md'));
       assertTrue(concurrentChangelogText.includes('| 2026-12-14 | 外部 | 外部行 | — | — |'), '外部写者的变更行被收尾覆盖（丢更新）：\n' + concurrentChangelogText);
       assertTrue(concurrentChangelogText.includes('| 树行 |'), '树的变更行未并入主仓：\n' + concurrentChangelogText);
+
+      // 真实归档路径的端到端：树里先真跑 archive 出口（归档出口按设计清空 activeChange——这正是交接在
+      // 真实运行里拿到的树形态），再跑交接。夹具只铺「八个节点跑完、change 目录已搬进归档」的在途前提；
+      // 完成态、声明标记与归档形态都由真实命令产生，不手写 state 假装归完。
+      const archived = writeHandbackScenario(path.join(dir, 'post-archive'));
+      const archivedDir = path.join(archived.tree, '.specs', 'archive', archived.archiveName);
+      writeTreeState(archived.tree, {
+        activeChange: archived.change,
+        currentNode: 'archive',
+        completedNodes: ['open', 'design', 'plan', 'execute', 'subagent-execute', 'review', 'verify'],
+        enteredNodes: ['open', 'design', 'plan', 'execute', 'subagent-execute', 'review', 'verify', 'archive'],
+        evidence: { archive: { summary: '归档完成', lessonsNomination: { scanned: 0, nominated: [], reasonIfNone: '无候选条目' } } },
+        status: 'running',
+        executionMode: 'subagent',
+        directOverride: false,
+        verifyFailures: 0,
+      });
+      // 归档出口的核对面：遗留清单要合规形状，归档 REVIEW 要在场（每条来源都要对得回发现）。
+      writeFile(archived.tree, '.specs/archive/' + archived.archiveName + '/KNOWN-ISSUES.md', '# KNOWN-ISSUES\n\n无遗留问题\n');
+      writeFile(archived.tree, '.specs/archive/' + archived.archiveName + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n- 无\n');
+      const archivedEnv = { FLOW_COMET_RUN_ROOT: archived.tree, FLOW_COMET_PROTOCOL: writeGuardProtocol(archived.tree) };
+      const declared = runCli(STATE_SCRIPT, ['skill-load', 'archive', 'flow-comet-integration', '--prompt', 'flow-kit/prompts/7-integration.md'], archived.tree, archivedEnv);
+      assertExit(declared, 0);
+      const guardScript = path.join(REPO_ROOT, '.flow-comet', 'skills', 'flow-comet', 'scripts', 'workflow-guard.mjs');
+      const archiveExit = runCli(guardScript, ['exit', 'archive', '--apply'], archived.tree, archivedEnv);
+      assertExit(archiveExit, 0);
+      assertOut(archiveExit, 'ALL CHECKS PASSED');
+      assertOut(archiveExit, 'POST-ARCHIVE: 归档路径 .specs/archive/' + archived.archiveName);
+      const archivedState = readStateFile(archived.tree);
+      assertTrue(archivedState.activeChange === null && archivedState.status === 'completed',
+        '归档出口 --apply 后树里的 state 应是真实归档形态（activeChange 清空 + completed）：'
+        + JSON.stringify({ activeChange: archivedState.activeChange, status: archivedState.status }));
+      const sha256Of = (file) => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+      const kiShaBefore = sha256Of(path.join(archivedDir, 'KNOWN-ISSUES.md'));
+      const postArchiveRun = runCli(HANDBACK_SCRIPT, ['run', archived.change, '--root', archived.main], archived.main);
+      assertExit(postArchiveRun, 0);
+      assertOut(postArchiveRun, 'HANDBACK: ' + archived.change + '（completed）');
+      assertOut(postArchiveRun, 'CHECKLIST:');
+      assertOut(postArchiveRun, 'BACKUP SHA256:');
+      assertOut(postArchiveRun, 'ARCHIVE KI: 未改');
+      const archivedJournal = path.join(archived.tree, '.specs', archived.change, '.handback', 'journal.json');
+      assertTrue(fs.existsSync(archivedJournal), '真实归档路径的交接应写 journal（进度锚）：' + archivedJournal);
+      const archivedJournalData = JSON.parse(readText(archivedJournal));
+      assertTrue(archivedJournalData.lastCompleted === 'checklist', 'journal 应记到清单步：' + String(archivedJournalData.lastCompleted));
+      const archivedBackups = fs.readdirSync(path.join(archived.main, '.specs', 'backups'));
+      if (archivedBackups.length !== 1) throw new Error('真实归档路径的交接应恰好留一份备份：' + archivedBackups.join(', '));
+      assertTrue(fs.existsSync(path.join(archived.main, '.specs', 'backups', archivedBackups[0], 'CHECKSUMS.txt')), '交接备份缺校验和清单');
+      const kiShaAfter = sha256Of(path.join(archivedDir, 'KNOWN-ISSUES.md'));
+      assertTrue(kiShaAfter === kiShaBefore, '交接不得改动归档遗留清单：' + kiShaBefore + ' -> ' + kiShaAfter);
+      assertTrue(sha256Of(path.join(archived.main, '.specs', 'archive', archived.archiveName, 'KNOWN-ISSUES.md')) === kiShaBefore,
+        '交回主仓的归档遗留清单应与树里的冻结件逐字节一致（sha256）');
     },
   },
 

@@ -1164,7 +1164,10 @@ export const ENTRIES = [
       assertTrue(git(['-c', 'user.email=fixture@example.com', '-c', 'user.name=fixture', 'commit', '-q', '-m', 'fixture'], hbMain).status === 0, '交接夹具应能提交');
       const hbAdded = git(['worktree', 'add', '-q', '-b', 'change/demo', hbTree, 'dev'], hbMain);
       assertTrue(hbAdded.status === 0, '交接夹具应能登记工作树：' + hbAdded.out);
-      writeFile(hbTree, '.flow-comet/flow-comet-state.json', JSON.stringify({ activeChange: 'demo', status: 'completed' }, null, 2) + '\n');
+      // 真实归档后的树形态：archive 出口会清空 activeChange（设计如此），树靠「已完成 + 恰好一份归档目录」
+      // 认领自己。夹具照搬这一形态——否则交接只在夹具的便利形态上被测，真实路径根本没走。
+      const archivedTreeState = { activeChange: null, status: 'completed' };
+      writeFile(hbTree, '.flow-comet/flow-comet-state.json', JSON.stringify(archivedTreeState, null, 2) + '\n');
       writeFile(hbTree, '.specs/archive/2026-12-14-demo/SUMMARY.md', '# SUMMARY\n\n树内交接\n');
       writeFile(hbTree, '.specs/archive/2026-12-14-demo/.seed/.specs/CONTEXT.md', hbContextBase);
       writeFile(hbTree, '.specs/archive/2026-12-14-demo/.seed/.specs/LESSONS.md', hbLessonsBase);
@@ -1173,6 +1176,21 @@ export const ENTRIES = [
       writeFile(hbTree, '.specs/LESSONS.md', hbLessonsBase + '### L-004 · [proc] 树条目\n树正文\n\n');
       writeFile(hbTree, '.specs/CHANGELOG.md', hbChangelogBase.replace('|---|---|---|---|---|\n',
         '|---|---|---|---|---|\n| 2026-12-14 | demo | 树行 | — | L-004 |\n'));
+      // 反向约束：activeChange 仍是别的 change 时照旧停 tree-state-mismatch——放宽只针对「空 + 已完成 +
+      // 恰好一份归档」这一种已归档形态，不是把变更核对整体删掉。
+      writeFile(hbTree, '.flow-comet/flow-comet-state.json', JSON.stringify({ activeChange: 'other', status: 'completed' }, null, 2) + '\n');
+      const mismatched = await runHandback({ root: hbMain, change: 'demo' });
+      assertTrue(mismatched.status === 'stopped' && mismatched.code === HANDBACK_CODES.TREE_STATE_MISMATCH,
+        '树里登记的是别的 change 时应停 tree-state-mismatch：' + JSON.stringify({ code: mismatched.code, message: mismatched.message }));
+      writeFile(hbTree, '.flow-comet/flow-comet-state.json', JSON.stringify(archivedTreeState, null, 2) + '\n');
+      // 反向约束②：activeChange 为空但归档目录不在场时不算「已归档」——必须停在 archive-missing，
+      // 而不是让计划拿着空归档往下走（那一步会在拼路径时抛异常，给不出停因与恢复指引）。
+      const treeArchiveDir = path.join(hbTree, '.specs', 'archive', '2026-12-14-demo');
+      fs.renameSync(treeArchiveDir, path.join(hbTree, '.specs', 'held-archive'));
+      const noArchive = await runHandback({ root: hbMain, change: 'demo' });
+      assertTrue(noArchive.status === 'stopped' && noArchive.code === HANDBACK_CODES.ARCHIVE_MISSING,
+        '归档目录不在场时应停 archive-missing：' + JSON.stringify({ code: noArchive.code, message: noArchive.message }));
+      fs.renameSync(path.join(hbTree, '.specs', 'held-archive'), treeArchiveDir);
       // 写者 A（外部）：只改主仓 CONTEXT，每次写尝试前改一次；limit 用来模拟「A 停下来」。
       // 计数跨两趟单调递增——同一行文本在合并里按 key 去重，重复行会被当成同一条。
       let writerTick = 0;
