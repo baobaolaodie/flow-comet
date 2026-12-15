@@ -1284,6 +1284,22 @@ export async function writeGuardedFile(options = {}) {
   return { ok: false, code: HANDBACK_CODES.MAIN_CHANGING, attempts, message: '主仓文件反复被改，停下不写：' + file };
 }
 
+// 测试钩子（仅测试用途，不是用户功能）：FLOW_COMET_HANDBACK_TEST_MUTATE=once|always 时，让写前护栏的
+// beforeWrite 接缝像外部写者一样改主仓目标文件——once 只在每个文件的首次尝试前改一次，always 每次
+// 尝试前都改（触发重算耗尽 → main-file-churning）。环境变量未设或取值不是这两个时返回 null，默认行为不变。
+function testOnlyMutationHook() {
+  const mode = process.env.FLOW_COMET_HANDBACK_TEST_MUTATE;
+  if (mode !== 'once' && mode !== 'always') return null;
+  let mutations = 0;
+  return {
+    beforeWrite: ({ file, attempt }) => {
+      if (mode === 'once' && attempt !== 1) return;
+      mutations += 1;
+      fs.appendFileSync(file, '- 外部写者（测试接缝） ' + String(mutations) + '\n');
+    },
+  };
+}
+
 // ---------- 计划：交接前把输入与判据读齐（只读，不写任何文件） ----------
 
 const DEFAULT_BRANCH_PREFIX = 'change/';
@@ -2084,7 +2100,9 @@ export async function runHandback(options = {}) {
     // 合并：先全部算完再写；有冲突一个文件都不写。
     const priorMerge = completedStep(journal, 'merge');
     if (priorMerge === null) {
-      const merged = await applyMergePlan({ plan, hooks: options.hooks });
+      // 显式传入的 hooks 优先；未传时只有测试专用环境变量会提供 beforeWrite（默认 null）。
+      const mergeHooks = options.hooks ?? testOnlyMutationHook();
+      const merged = await applyMergePlan({ plan, hooks: mergeHooks });
       if (!merged.ok) {
         result.conflicts = merged.conflicts;
         await saveJournal('merge', 'failed', { conflicts: merged.conflicts });

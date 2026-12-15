@@ -20,6 +20,7 @@ import { assertExit, assertNotOut, assertOut, assertTrue, copyTreePortable, runH
 import {
   CHANGE_ID,
   CHANGE_TREE_SCRIPT,
+  HANDBACK_CONTEXT_BASE,
   HANDBACK_SCRIPT,
   REPO_ROOT,
   STATE_SCRIPT,
@@ -347,6 +348,8 @@ const RAW_ENTRIES = [
       const mergedContext = readText(path.join(fixture.main, '.specs', 'CONTEXT.md'));
       assertTrue(mergedContext.includes('| treeterm | 树术语 |'), '树的新增术语未并入主仓 CONTEXT');
       assertTrue(mergedContext.includes('**树决策**: 树内容'), '树的新增决策条目未并入主仓 CONTEXT');
+      assertTrue(!mergedContext.includes('- 外部写者（测试接缝）'),
+        '默认（未设测试环境变量）不应触发测试接缝写入：\n' + mergedContext);
       const mergedChangelog = readText(path.join(fixture.main, '.specs', 'CHANGELOG.md'));
       assertTrue(mergedChangelog.includes('| 树行 |'), '树的变更行未并入主仓 CHANGELOG');
 
@@ -387,9 +390,8 @@ const RAW_ENTRIES = [
       // AC-11 并发不丢更新（命令行可见面）：另一个写者 A 在 B 合并之前改了主仓的三份项目级文件。
       // 收尾必须把主仓侧当成三方合并的一侧，不能拿树的版本整文件覆盖——A 的术语行 / 教训条目 /
       // 变更行都要留在合并结果里，同时树的改动也要进主仓（编号按主仓当前最大号续编）。
-      // 注：A 的这次写在收尾进程启动之前落盘。收尾命令没有「合并中途」的接缝（run 只接 --root /
-      // --tree / --branch-prefix / --json），写前护栏的「读到写之间被改」分支由 L1 场景 363 ⑤ 用模块
-      // 接缝覆盖；这里覆盖的是命令行层面「A 的更新不被覆盖」这一半。
+      // 注：A 的这次写在收尾进程启动之前落盘；这里覆盖的是命令行层面「A 的更新不被覆盖」这一半。
+      // 写前护栏的「读到写之间被改」窗口由下方测试专用环境接缝在真实命令行序列里覆盖。
       const concurrent = writeHandbackScenario(path.join(dir, 'concurrent'));
       const concurrentContext = path.join(concurrent.main, '.specs', 'CONTEXT.md');
       fs.appendFileSync(concurrentContext, '| aterm | 外部写者术语 |\n- [2026-12-14] **外部决策**: A 的更新\n');
@@ -409,6 +411,69 @@ const RAW_ENTRIES = [
       const concurrentChangelogText = readText(path.join(concurrent.main, '.specs', 'CHANGELOG.md'));
       assertTrue(concurrentChangelogText.includes('| 2026-12-14 | 外部 | 外部行 | — | — |'), '外部写者的变更行被收尾覆盖（丢更新）：\n' + concurrentChangelogText);
       assertTrue(concurrentChangelogText.includes('| 树行 |'), '树的变更行未并入主仓：\n' + concurrentChangelogText);
+
+      // 合并中途的写前窗口（真实命令行序列）：测试专用环境接缝 FLOW_COMET_HANDBACK_TEST_MUTATE
+      // 让写前护栏的 beforeWrite 接缝像外部写者一样改主仓目标文件，默认不设置时零行为变化。
+      // ① once：首次尝试前被改一次 → 重读重算，外部改动与收尾改动都在最终文件里。
+      const churnOnce = writeHandbackScenario(path.join(dir, 'churn-once'));
+      const churnOnceRun = runCli(HANDBACK_SCRIPT, ['run', churnOnce.change, '--root', churnOnce.main], churnOnce.main, {
+        FLOW_COMET_HANDBACK_TEST_MUTATE: 'once',
+      });
+      assertExit(churnOnceRun, 0);
+      assertOut(churnOnceRun, 'HANDBACK: ' + churnOnce.change + '（completed）');
+      const churnOnceContext = readText(path.join(churnOnce.main, '.specs', 'CONTEXT.md'));
+      assertTrue(churnOnceContext.split('- 外部写者（测试接缝）').length - 1 === 1,
+        '写前被改一次应只留下一次外部追加：\n' + churnOnceContext);
+      assertTrue(churnOnceContext.includes('- 外部写者（测试接缝）')
+        && churnOnceContext.includes('| treeterm | 树术语 |')
+        && churnOnceContext.includes('**树决策**: 树内容'),
+      '写前被改一次应重算，外部改动与收尾改动都落盘：\n' + churnOnceContext);
+
+      // ② always：每次尝试前都被改 → 停在 main-file-churning，报文点名被反复改的文件并给恢复指引；
+      // 主仓文件只保留外部写者的追加，不得被收尾写坏或半写。
+      const churnAlways = writeHandbackScenario(path.join(dir, 'churn-always'));
+      const churnAlwaysContextFile = path.join(churnAlways.main, '.specs', 'CONTEXT.md');
+      const churnAlwaysRun = runCli(HANDBACK_SCRIPT, ['run', churnAlways.change, '--root', churnAlways.main], churnAlways.main, {
+        FLOW_COMET_HANDBACK_TEST_MUTATE: 'always',
+      });
+      assertExit(churnAlwaysRun, 2);
+      assertOut(churnAlwaysRun, 'STOP: main-file-churning');
+      assertOut(churnAlwaysRun, '.specs/CONTEXT.md');
+      assertOut(churnAlwaysRun, 'RECOVERY: 等另一个写者停下来');
+      assertOut(churnAlwaysRun, 'RECOVERY: 重跑会复用已完成的备份与归档复制');
+      const churnAlwaysContext = readText(churnAlwaysContextFile);
+      assertTrue(churnAlwaysContext.startsWith(HANDBACK_CONTEXT_BASE),
+        '停手时主仓 CONTEXT 应保留原始内容（未被写坏）：\n' + churnAlwaysContext);
+      assertTrue(churnAlwaysContext.split('- 外部写者（测试接缝）').length - 1 === 3,
+        '反复被改停手时应只留下外部写者每次尝试的追加（3 条）：\n' + churnAlwaysContext);
+      assertTrue(!churnAlwaysContext.includes('treeterm') && !churnAlwaysContext.includes('树决策'),
+        '停手时不得把树里的内容写进主仓 CONTEXT：\n' + churnAlwaysContext);
+
+      // ③ 清掉环境变量（写者停下来）后重跑：复用已完成的备份与归档复制，完成收尾且两边改动都在。
+      const churnRecoveredRun = runCli(HANDBACK_SCRIPT, ['run', churnAlways.change, '--root', churnAlways.main], churnAlways.main, {
+        FLOW_COMET_HANDBACK_TEST_MUTATE: '',
+      });
+      assertExit(churnRecoveredRun, 0);
+      assertOut(churnRecoveredRun, 'HANDBACK: ' + churnAlways.change + '（completed）');
+      const churnRecoveredContext = readText(churnAlwaysContextFile);
+      assertTrue(churnRecoveredContext.split('- 外部写者（测试接缝）').length - 1 === 3,
+        '清掉环境变量后重跑不应再追加外部写者内容：\n' + churnRecoveredContext);
+      assertTrue(churnRecoveredContext.includes('| treeterm | 树术语 |') && churnRecoveredContext.includes('**树决策**: 树内容'),
+        '重跑应把树侧改动写入主仓：\n' + churnRecoveredContext);
+      const churnRecoveredLessons = readText(path.join(churnAlways.main, '.specs', 'LESSONS.md'));
+      assertTrue(churnRecoveredLessons.includes('### L-004 · [proc] 主仓条目') && churnRecoveredLessons.includes('### L-005 · [proc] 树条目'),
+        '重跑应保住主仓条目并按主仓最大号续编树条目：\n' + churnRecoveredLessons);
+
+      // 环境接缝只在取值为 once / always 时生效，其它取值等同未设置。
+      const churnInvalid = writeHandbackScenario(path.join(dir, 'churn-invalid'));
+      const churnInvalidRun = runCli(HANDBACK_SCRIPT, ['run', churnInvalid.change, '--root', churnInvalid.main], churnInvalid.main, {
+        FLOW_COMET_HANDBACK_TEST_MUTATE: 'bogus',
+      });
+      assertExit(churnInvalidRun, 0);
+      assertOut(churnInvalidRun, 'HANDBACK: ' + churnInvalid.change + '（completed）');
+      const churnInvalidContext = readText(path.join(churnInvalid.main, '.specs', 'CONTEXT.md'));
+      assertTrue(!churnInvalidContext.includes('- 外部写者（测试接缝）'),
+        '未识别的 FLOW_COMET_HANDBACK_TEST_MUTATE 取值不应激活测试接缝：\n' + churnInvalidContext);
 
       // 真实归档路径的端到端：树里先真跑 archive 出口（归档出口按设计清空 activeChange——这正是交接在
       // 真实运行里拿到的树形态），再跑交接。夹具只铺「八个节点跑完、change 目录已搬进归档」的在途前提；
