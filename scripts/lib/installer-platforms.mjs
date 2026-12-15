@@ -29,6 +29,7 @@ import {
 } from './installer-hooks.mjs';
 import {
   injectDshCordisPatch,
+  isDshCordisPatchManaged,
   removeDshCordisPatch,
   reportLoaderVersionTransition,
   stripManagedBlock,
@@ -175,33 +176,60 @@ export const PLATFORMS = {
         );
         return;
       }
-      // 覆盖前版本/内容比对：已装 loader 与权威源同版本（或内容一致）→ 零写入跳过
-      // （不 mkdir、不 copy、不注入 cordis.patch.yml；同版仍写会在受限会话的 $DSH_HOME 撞 EPERM）
+      // 跳过判据 = loader 内容逐字一致 且 cordis.patch.yml 托管块已在场并指向该 loader：
+      // 两者都满足才零写入跳过（不 mkdir、不 copy、不注入）；任一缺失都只跳过已就绪的那一步。
       const loaderInfo = reportLoaderVersionTransition(loaderSrc, loaderDst);
-      if (loaderInfo.upToDate) {
+      const patchManaged = isDshCordisPatchManaged(dshHome, loaderDst);
+      if (loaderInfo.upToDate && patchManaged) {
         console.log(
           '[flow-comet] $DSH_HOME 桥接 loader 已是最新——跳过写入（不创建目录、不复制 loader、不注入 cordis.patch.yml；项目级安装照常完成）'
         );
         return;
       }
-      try {
-        fs.mkdirSync(pluginsDir, { recursive: true });
-        fs.copyFileSync(loaderSrc, loaderDst);
-        stats.files++;
-        console.log('[flow-comet] 桥接 loader 已复制到 $DSH_HOME/plugins/dsh-flow-comet-bridge.mjs');
-        injectDshCordisPatch(dshHome, loaderDst);
-        stats.files++;
-        console.log('[flow-comet] $DSH_HOME/cordis.patch.yml 托管块注入完成（读-合并-写,保留既有块）');
-      } catch (err) {
-        if (!isDshHomeWriteDenied(err)) throw err;
-        console.warn(
-          `[flow-comet] 警告: $DSH_HOME 不可写（${err.code}: ${String(err.message || err).split('\n')[0]}）——` +
-            '跳过桥接 loader 复制与 cordis.patch.yml 注入，项目级安装照常完成'
-        );
-        console.warn(
-          '[flow-comet] 提示: 请在宿主机上运行 prepare-env --platform dsh 更新全局桥接，' +
-            '或为当前会话放行 $DSH_HOME（--add-dir $DSH_HOME）后重试'
-        );
+      const dshHomeHint =
+        '[flow-comet] 提示: 请在宿主机上运行 prepare-env --platform dsh 更新全局桥接，' +
+        '或为当前会话放行 $DSH_HOME（--add-dir $DSH_HOME）后重试';
+      let loaderReady = loaderInfo.upToDate;
+      if (!loaderInfo.upToDate) {
+        try {
+          fs.mkdirSync(pluginsDir, { recursive: true });
+          fs.copyFileSync(loaderSrc, loaderDst);
+          stats.files++;
+          loaderReady = true;
+          console.log('[flow-comet] 桥接 loader 已复制到 $DSH_HOME/plugins/dsh-flow-comet-bridge.mjs');
+        } catch (err) {
+          if (!isDshHomeWriteDenied(err)) throw err;
+          loaderReady = fs.existsSync(loaderDst);
+          console.warn(
+            `[flow-comet] 警告: $DSH_HOME 不可写（${err.code}: ${String(err.message || err).split('\n')[0]}）——` +
+              '跳过桥接 loader 复制，项目级安装照常完成'
+          );
+          console.warn(dshHomeHint);
+        }
+      } else {
+        console.log('[flow-comet] 桥接 loader 已与权威源内容一致——跳过复制，但 cordis.patch.yml 托管块缺失，补注入');
+      }
+      if (!patchManaged) {
+        if (!loaderReady) {
+          // loader 未就位（复制被权限拒绝且无旧 loader）→ 不注入指向不存在文件的 file:// 引用
+          console.warn(
+            '[flow-comet] 警告: 桥接 loader 未就位——跳过 cordis.patch.yml 托管块注入' +
+              '（避免注入指向不存在文件的 file:// 引用）；项目级安装照常完成'
+          );
+          return;
+        }
+        try {
+          injectDshCordisPatch(dshHome, loaderDst);
+          stats.files++;
+          console.log('[flow-comet] $DSH_HOME/cordis.patch.yml 托管块注入完成（读-合并-写,保留既有块）');
+        } catch (err) {
+          if (!isDshHomeWriteDenied(err)) throw err;
+          console.warn(
+            `[flow-comet] 警告: $DSH_HOME/cordis.patch.yml 写入被拒（${err.code}: ${String(err.message || err).split('\n')[0]}）——` +
+              '跳过 cordis.patch.yml 托管块注入（桥接 loader 已就位），项目级安装照常完成'
+          );
+          console.warn(dshHomeHint);
+        }
       }
     },
     // rules 注入：AGENTS.md 托管区（与 codex 共用注入函数与托管区标记——任一平台卸载可清）

@@ -22,7 +22,7 @@ import { runGitCapture } from '../../.flow-comet/skills/flow-comet/scripts/lib/g
 // 升级锁定点 = 显式修改此常量并记 CHANGELOG,不做自动跟随（2026-08-23 ls-remote 实测 == 上游 HEAD）。
 const FLOW_KIT_UPSTREAM_URL = 'https://github.com/rihebty/flow-kit.git';
 const FLOW_KIT_LOCKED_COMMIT = '9b5dda7206ae841230f118348d660ad8d0ae2830';
-// git 网络调用统一超时（D5——沿用 resolveInstalledVersion 的 execFileSync timeout 先例风格）
+// git 网络调用统一超时（沿用 resolveInstalledVersion 的 60s 超时先例风格）
 const FLOW_KIT_GIT_TIMEOUT_MS = 60000;
 // 摘要展示用短 sha 长度（git 短哈希惯例——单一来源,clone 成功/已有/指引三处引用）
 const FLOW_KIT_SHORT_SHA_LEN = 7;
@@ -101,7 +101,8 @@ function flowKitOriginStatus(flowKitDir) {
 
 /**
  * 确保 <target>/flow-kit/ 就位（ADR-008 / DESIGN D1~D6——L-008 非破坏哲学:已存在路径一律只读不动）：
- *   路径 1 目标不存在 → execFileSync('git',…) 数组参数形态 clone 上游后 detached checkout 到锁定 commit;
+ *   路径 1 目标不存在 → 经共享捕获 runGitCapture（普通环境 pipe；受限会话管道 EPERM 时回退文件型
+ *          stdio）clone 上游后 detached checkout 到锁定 commit;
  *   路径 2 已存在且 .git 存在且 origin 匹配上游 → 只读 rev-parse HEAD 并输出与锁定点差异影响,绝不改动;
  *   路径 3 已存在但不满足归属判定 → 摘要"非上游克隆,已跳过"+ 手动指引,不改动;
  *   路径 4 clone/checkout 任一失败 → 警告 + 手动获取指引,**不抛错**（D5——外网故障不得绑架安装器
