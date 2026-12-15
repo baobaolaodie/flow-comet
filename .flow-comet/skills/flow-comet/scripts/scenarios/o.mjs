@@ -97,6 +97,7 @@ import {
   parseLessonEntries,
   planLessonRenumber,
   readGitMergeBaseBytes,
+  readJournal,
   removeHandbackTree,
   renderChecklistLines,
   rewriteLessonRefs,
@@ -1376,6 +1377,116 @@ export const ENTRIES = [
       assertTrue(String(gbLate.message).includes('.specs/CONTEXT.md') && !String(gbLate.message).includes('.specs/LESSONS.md'),
         '停因只点名取不到 base 的那一面（能取到的面不误报）：' + String(gbLate.message));
       assertTrue(!fs.existsSync(path.join(gbLateMain, '.specs', 'backups')), '停在计划阶段时还不该开始备份');
+      // ⑨ 非空编号映射的真实交接路径：树里提名的 LESSONS 新条目与主仓当前编号撞车（主仓在树分叉后
+      //    又加了同号的另一批条目）。首跑要产出非空 old→new 映射、改写树归档产物里的引用、清单给
+      //    MAPPING 行、journal 存下映射；改号落盘后重跑必须复用同一份映射（reused），不覆盖 journal。
+      const rnRoot = path.join(dir, 'renumber-flow', 'main');
+      const rnTree = path.join(dir, 'renumber-flow', 'tree');
+      const rnChange = 'demo';
+      const rnArchive = '2026-12-14-demo';
+      const rnContextBase = [
+        '# CONTEXT', '', '## 域语言（术语表）', '', '| 术语 | 定义 |', '|---|---|', '| alpha | one |', '',
+        '## 已锁决策', '', '- [2026-01-01] **基线决策**: 旧内容', '',
+      ].join('\n');
+      const rnLessonsBase = [
+        '# LESSONS', '', '### L-001 · [proc] 第一条', '第一条正文', '',
+        '### L-002 · [proc] 第二条', '第二条正文', '',
+        '### L-003 · [proc] 第三条', '第三条正文', '',
+      ].join('\n');
+      const rnChangelogBase = [
+        '# CHANGELOG', '', '| 日期 | 变更 | 摘要 | PR | L-NNN |', '|---|---|---|---|---|',
+        '| 2026-01-01 | 基线 | 基线行 | — | — |', '',
+      ].join('\n');
+      writeFile(rnRoot, '.gitignore', '.specs/\n.flow-comet/\n');
+      writeFile(rnRoot, '.specs/CONTEXT.md', rnContextBase);
+      writeFile(rnRoot, '.specs/LESSONS.md', rnLessonsBase
+        + '### L-004 · [proc] 主仓条目甲\n主仓甲正文\n\n### L-005 · [proc] 主仓条目乙\n主仓乙正文\n\n');
+      writeFile(rnRoot, '.specs/CHANGELOG.md', rnChangelogBase);
+      writeFile(rnRoot, '.flow-comet/change-seed-list.json', JSON.stringify({ 'only-in': [], 'in-and-back': [] }, null, 2) + '\n');
+      assertTrue(git(['init', '-q'], rnRoot).status === 0, '编号映射夹具应能初始化仓库');
+      git(['symbolic-ref', 'HEAD', 'refs/heads/dev'], rnRoot);
+      git(['add', '.gitignore'], rnRoot);
+      assertTrue(git(['-c', 'user.email=fixture@example.com', '-c', 'user.name=fixture', 'commit', '-q', '-m', 'fixture'], rnRoot).status === 0, '编号映射夹具应能提交');
+      assertTrue(git(['worktree', 'add', '-q', '-b', 'change/' + rnChange, rnTree, 'dev'], rnRoot).status === 0, '编号映射夹具应能登记工作树');
+      writeFile(rnTree, '.flow-comet/flow-comet-state.json', JSON.stringify({
+        activeChange: null,
+        status: 'completed',
+        currentNode: null,
+        completedNodes: ['open', 'design', 'plan', 'execute', 'subagent-execute', 'review', 'verify', 'archive'],
+        enteredNodes: ['open', 'design', 'plan', 'execute', 'subagent-execute', 'review', 'verify', 'archive'],
+        evidence: { archive: { summary: '归档完成', lessonsNomination: { scanned: 2, nominated: ['L-004', 'L-005'], reasonIfNone: '' } } },
+      }, null, 2) + '\n');
+      writeFile(rnTree, '.specs/archive/' + rnArchive + '/SUMMARY.md', '# SUMMARY\n\n归档回顾：树里新增 L-004 与 L-005 两条教训。\n');
+      writeFile(rnTree, '.specs/archive/' + rnArchive + '/KNOWN-ISSUES.md', '# KNOWN-ISSUES\n\n遗留项引用 L-004。\n');
+      writeFile(rnTree, '.specs/archive/' + rnArchive + '/.seed/.specs/CONTEXT.md', rnContextBase);
+      writeFile(rnTree, '.specs/archive/' + rnArchive + '/.seed/.specs/LESSONS.md', rnLessonsBase);
+      writeFile(rnTree, '.specs/archive/' + rnArchive + '/.seed/.specs/CHANGELOG.md', rnChangelogBase);
+      writeFile(rnTree, '.specs/archive/' + rnArchive + '/.seed/docs/seed-note.md', '种子里的引用 L-004\n');
+      writeFile(rnTree, '.specs/CONTEXT.md', rnContextBase + '| treeterm | 树术语 |\n');
+      writeFile(rnTree, '.specs/LESSONS.md', rnLessonsBase
+        + '### L-004 · [proc] 树条目甲\n树甲正文\n\n### L-005 · [proc] 树条目乙\n树乙正文\n\n');
+      writeFile(rnTree, '.specs/CHANGELOG.md', rnChangelogBase.replace('|---|---|---|---|---|\n',
+        '|---|---|---|---|---|\n| 2026-12-14 | ' + rnChange + ' | 树行 | — | L-004、L-005 |\n'));
+      // 夹具前置判据：树里提名的新条目与主仓当前编号确实撞车（同号不同条目）。
+      assertTrue(fs.readFileSync(path.join(rnRoot, '.specs', 'LESSONS.md'), 'utf8').includes('### L-004 · [proc] 主仓条目甲')
+        && fs.readFileSync(path.join(rnTree, '.specs', 'LESSONS.md'), 'utf8').includes('### L-004 · [proc] 树条目甲'),
+        '夹具应让树里提名的条目与主仓当前编号撞车');
+      const rnFirst = await runHandback({ root: rnRoot, change: rnChange });
+      assertTrue(rnFirst.status === 'completed' && rnFirst.exitCode === 0,
+        '非空编号映射的真实交接应完成：' + JSON.stringify({ status: rnFirst.status, code: rnFirst.code, message: rnFirst.message }));
+      const rnExpectedMapping = [
+        { old: 'L-004', new: 'L-006', title: '· [proc] 树条目甲' },
+        { old: 'L-005', new: 'L-007', title: '· [proc] 树条目乙' },
+      ];
+      assertTrue(rnFirst.renumber !== null && Array.isArray(rnFirst.renumber.mapping) && rnFirst.renumber.mapping.length === 2,
+        '首跑应产出非空编号映射：' + JSON.stringify(rnFirst.renumber && rnFirst.renumber.mapping));
+      assertTrue(JSON.stringify(rnFirst.renumber.mapping) === JSON.stringify(rnExpectedMapping),
+        '映射应为旧号→新号（按主仓当前最大号续编）：' + JSON.stringify(rnFirst.renumber.mapping));
+      // 树里归档产物与记录面的引用都要改成新号；种子快照与归档遗留清单是冻结面，保持旧号。
+      const rnTreeSummary = fs.readFileSync(path.join(rnTree, '.specs', 'archive', rnArchive, 'SUMMARY.md'), 'utf8');
+      assertTrue(rnTreeSummary.includes('L-006') && rnTreeSummary.includes('L-007') && !/(?<![A-Za-z0-9])L-00[45](?!\d)/.test(rnTreeSummary),
+        '树归档产物里的旧号引用应改写为新号：\n' + rnTreeSummary);
+      const rnMainSummary = fs.readFileSync(path.join(rnRoot, '.specs', 'archive', rnArchive, 'SUMMARY.md'), 'utf8');
+      assertTrue(rnMainSummary.includes('L-006') && rnMainSummary.includes('L-007'), '复制回主仓的归档应带新号：\n' + rnMainSummary);
+      const rnTreeLessons = fs.readFileSync(path.join(rnTree, '.specs', 'LESSONS.md'), 'utf8');
+      assertTrue(rnTreeLessons.includes('### L-006 · [proc] 树条目甲') && rnTreeLessons.includes('### L-007 · [proc] 树条目乙'),
+        '树 LESSONS 条目编号应续编到新号：\n' + rnTreeLessons);
+      const rnTreeChangelog = fs.readFileSync(path.join(rnTree, '.specs', 'CHANGELOG.md'), 'utf8');
+      assertTrue(rnTreeChangelog.includes('L-006') && rnTreeChangelog.includes('L-007'), '树变更日志引用应同步新号：\n' + rnTreeChangelog);
+      assertTrue(fs.readFileSync(path.join(rnTree, '.specs', 'archive', rnArchive, 'KNOWN-ISSUES.md'), 'utf8').includes('L-004'),
+        '归档遗留清单不应被改号');
+      assertTrue(fs.readFileSync(path.join(rnTree, '.specs', 'archive', rnArchive, '.seed/docs/seed-note.md'), 'utf8').includes('L-004'),
+        '种子快照不应被改号');
+      const rnMainLessons = fs.readFileSync(path.join(rnRoot, '.specs', 'LESSONS.md'), 'utf8');
+      assertTrue(rnMainLessons.includes('### L-004 · [proc] 主仓条目甲') && rnMainLessons.includes('### L-005 · [proc] 主仓条目乙')
+        && rnMainLessons.includes('### L-006 · [proc] 树条目甲') && rnMainLessons.includes('### L-007 · [proc] 树条目乙'),
+        '主仓既有条目保留、树条目按新号并入：\n' + rnMainLessons);
+      const rnMappingLine = renderChecklistLines(rnFirst.checklist).find((line) => line.trim().startsWith('MAPPING:')) ?? '';
+      assertTrue(rnMappingLine.includes('L-004 -> L-006') && rnMappingLine.includes('L-005 -> L-007'),
+        '清单 MAPPING 行应打印 old->new 映射：' + rnMappingLine);
+      const rnJournalRead = await readJournal({ treeRoot: rnTree, mainRoot: rnRoot, change: rnChange });
+      assertTrue(rnJournalRead.problems.length === 0 && rnJournalRead.journal !== null, '交接应写出可读 journal');
+      const rnRenumberStep = rnJournalRead.journal.steps.find((step) => step.id === 'renumber');
+      assertTrue(rnRenumberStep !== undefined && rnRenumberStep.status === 'completed'
+        && JSON.stringify(rnRenumberStep.detail.mapping) === JSON.stringify(rnFirst.renumber.mapping),
+        'journal 的续编步骤应存下完整映射：' + JSON.stringify(rnRenumberStep));
+      const rnRenumberBefore = JSON.stringify(rnRenumberStep);
+      const rnRerun = await runHandback({ root: rnRoot, change: rnChange });
+      assertTrue(rnRerun.status === 'completed' && rnRerun.exitCode === 0,
+        '改号后重跑应完成：' + JSON.stringify({ status: rnRerun.status, code: rnRerun.code, message: rnRerun.message }));
+      assertTrue(rnRerun.renumber !== null && rnRerun.renumber.reused === true,
+        '改号后重跑应复用 journal 映射（reused）：' + JSON.stringify(rnRerun.renumber));
+      assertTrue(JSON.stringify(rnRerun.renumber.mapping) === JSON.stringify(rnFirst.renumber.mapping),
+        '重跑应保留首跑映射：' + JSON.stringify(rnRerun.renumber.mapping));
+      assertTrue(Array.isArray(rnRerun.renumber.freshMapping) && rnRerun.renumber.freshMapping.length === 0,
+        '复用时不产生本轮增量映射：' + JSON.stringify(rnRerun.renumber.freshMapping));
+      const rnRerunMappingLine = renderChecklistLines(rnRerun.checklist).find((line) => line.trim().startsWith('MAPPING:')) ?? '';
+      assertTrue(rnRerunMappingLine.includes('L-004 -> L-006') && rnRerunMappingLine.includes('L-005 -> L-007'),
+        '重跑清单 MAPPING 行应保留首跑映射：' + rnRerunMappingLine);
+      const rnJournalAfter = await readJournal({ treeRoot: rnTree, mainRoot: rnRoot, change: rnChange });
+      const rnRenumberAfter = rnJournalAfter.journal.steps.find((step) => step.id === 'renumber');
+      assertTrue(JSON.stringify(rnRenumberAfter) === rnRenumberBefore,
+        '重跑不应改写 journal 里的续编步骤（映射不得被覆盖）：\n前 ' + rnRenumberBefore + '\n后 ' + JSON.stringify(rnRenumberAfter));
     },
   },
   // ---------- 交接：备份（命名 / 校验和 / 不自动删）· 清单段 · 删树前置 ----------

@@ -293,6 +293,15 @@ const RAW_ENTRIES = [
     name: 'O4 收尾交接：归档复制排除种子 / 续编改号 / 备份与清单 / 删树确认与分支保留',
     run: (dir) => {
       const fixture = writeHandbackScenario(path.join(dir, 'handback'));
+      // 真实 post-archive 形态：归档出口清空 activeChange；树里提名了新条目 L-004（与主仓当前最大号撞车），归档证据留痕。
+      writeTreeState(fixture.tree, {
+        activeChange: null,
+        currentNode: null,
+        status: 'completed',
+        completedNodes: ['open', 'design', 'plan', 'execute', 'subagent-execute', 'review', 'verify', 'archive'],
+        enteredNodes: ['open', 'design', 'plan', 'execute', 'subagent-execute', 'review', 'verify', 'archive'],
+        evidence: { archive: { summary: '归档完成', lessonsNomination: { scanned: 1, nominated: ['L-004'], reasonIfNone: '' } } },
+      });
       const run = runCli(HANDBACK_SCRIPT, ['run', fixture.change, '--root', fixture.main], fixture.main);
       assertExit(run, 0);
       assertOut(run, 'HANDBACK: ' + fixture.change + '（completed）');
@@ -327,6 +336,30 @@ const RAW_ENTRIES = [
       assertTrue(mergedContext.includes('**树决策**: 树内容'), '树的新增决策条目未并入主仓 CONTEXT');
       const mergedChangelog = readText(path.join(fixture.main, '.specs', 'CHANGELOG.md'));
       assertTrue(mergedChangelog.includes('| 树行 |'), '树的变更行未并入主仓 CHANGELOG');
+
+      // 改号落盘后重跑（真实 CLI）：计划本身算不出映射，必须复用 journal 里已完成的续编步骤；
+      // 非空映射保持 L-004 -> L-005，清单 MAPPING 仍非空，journal 不被覆盖，备份也不重复写。
+      const nominatedJournal = path.join(fixture.tree, '.specs', fixture.change, '.handback', 'journal.json');
+      const nominatedRenumberBefore = JSON.parse(readText(nominatedJournal)).steps.find((step) => step.id === 'renumber');
+      assertTrue(nominatedRenumberBefore !== undefined && nominatedRenumberBefore.status === 'completed'
+        && Array.isArray(nominatedRenumberBefore.detail.mapping) && nominatedRenumberBefore.detail.mapping.length === 1
+        && nominatedRenumberBefore.detail.mapping[0].old === 'L-004' && nominatedRenumberBefore.detail.mapping[0].new === 'L-005',
+        '收尾首跑应把非空映射写进 journal：' + JSON.stringify(nominatedRenumberBefore));
+      const renumberRerun = runCli(HANDBACK_SCRIPT, ['run', fixture.change, '--root', fixture.main, '--json'], fixture.main);
+      assertExit(renumberRerun, 0);
+      const renumberRerunResult = parseCommandJson(renumberRerun);
+      assertTrue(renumberRerunResult.status === 'completed', '重跑应完成：' + String(renumberRerunResult.status));
+      assertTrue(renumberRerunResult.renumber !== null && renumberRerunResult.renumber.reused === true,
+        '重跑应复用 journal 里的映射并标 reused：' + JSON.stringify(renumberRerunResult.renumber));
+      assertTrue(JSON.stringify(renumberRerunResult.renumber.mapping) === JSON.stringify(nominatedRenumberBefore.detail.mapping),
+        '重跑丢了首跑的非空映射：' + JSON.stringify(renumberRerunResult.renumber.mapping));
+      assertTrue(Array.isArray(renumberRerunResult.checklist.mapping) && renumberRerunResult.checklist.mapping.length === 1
+        && renumberRerunResult.checklist.mapping[0].old === 'L-004' && renumberRerunResult.checklist.mapping[0].new === 'L-005',
+        '重跑清单 MAPPING 应为非空且保持 L-004 -> L-005：' + JSON.stringify(renumberRerunResult.checklist.mapping));
+      const nominatedRenumberAfter = JSON.parse(readText(nominatedJournal)).steps.find((step) => step.id === 'renumber');
+      assertTrue(JSON.stringify(nominatedRenumberAfter) === JSON.stringify(nominatedRenumberBefore),
+        '重跑改写了 journal 的续编步骤（映射被覆盖）');
+      if (fs.readdirSync(path.join(fixture.main, '.specs', 'backups')).length !== 1) throw new Error('重跑不应重复写备份');
 
       const unconfirmed = runCli(HANDBACK_SCRIPT, ['remove-tree', fixture.change, '--root', fixture.main], fixture.main);
       assertExit(unconfirmed, 2);
