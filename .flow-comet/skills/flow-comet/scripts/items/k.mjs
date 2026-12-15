@@ -1612,6 +1612,86 @@ const RAW_ENTRIES = [
       const cxAfter = collectManagedHookCommands(JSON.parse(fs.readFileSync(cxHooksPath, 'utf8')));
       if (cxAfter.length !== 1) throw new Error('codex 升级后应恰余 1 条托管条目(旧条目被替换): ' + JSON.stringify(cxAfter));
       assertManagedHookEntry(cxAfter[0], 'codex 升级后托管命令');
+      // ⑥ 含空格项目根：Codex 绝对路径命令须加引号，否则 cmd.exe /C 在空格处分词切断（静默 fail-open）；
+      //    经 cmd.exe /C 真实执行到守卫输出可解析 JSON 判定，且重复安装/旧无引号条目升级都恰保留 1 条托管条目。
+      const cxSpaceTarget = path.join(dir, 'k13 codex flow com et space');
+      fs.mkdirSync(cxSpaceTarget, { recursive: true });
+      const runSpaceInstall = () => spawnSync(process.execPath, [installer, '--target', cxSpaceTarget, '--platform', 'codex'], { cwd: repoRoot, encoding: 'utf8', timeout: 120000 });
+      const rcxSpace = runSpaceInstall();
+      if (rcxSpace.status !== 0) throw new Error('codex 含空格路径安装失败: ' + (rcxSpace.stderr || JSON.stringify(rcxSpace.output)));
+      const cxSpaceHooksPath = path.join(cxSpaceTarget, '.codex', 'hooks.json');
+      const spaceGuardPath = path.join(cxSpaceTarget, '.agents', 'skills', 'flow-comet', 'scripts', 'comet-hook-guard.mjs');
+      const quotedSpaceCmd = `node "${spaceGuardPath}" before_tool --platform codex`;
+      const oldUnquotedSpaceCmd = `node ${spaceGuardPath} before_tool --platform codex`;
+      const spaceManaged = collectManagedHookCommands(JSON.parse(fs.readFileSync(cxSpaceHooksPath, 'utf8')));
+      if (spaceManaged.length !== 1) throw new Error('含空格项目根安装后应恰有 1 条托管条目: ' + JSON.stringify(spaceManaged));
+      // 真实执行：cwd = 含空格项目根，载荷走 Codex PreToolUse JSON（stdin 管道）；清掉 FLOW_COMET_*/
+      // CLAUDE_PROJECT_DIR 环境变量让根按载荷 cwd/安装面锚定（与 Codex 宿主调用同形）。
+      writeState(cxSpaceTarget, { ...baseState('review'), status: 'running' });
+      const spacePayload = {
+        session_id: 'sess-k13-space',
+        cwd: cxSpaceTarget,
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Bash',
+        tool_input: {
+          command: 'Set-Content -LiteralPath "' + path.join(cxSpaceTarget, 'src', 'evil.mjs') + '" -Value "x=1"',
+        },
+      };
+      const spaceHookEnv = { ...process.env };
+      for (const key of ['FLOW_COMET_RUN_ROOT', 'FLOW_COMET_PROTOCOL', 'FLOW_COMET_SESSION_ROOT', 'FLOW_COMET_SESSION_ID', 'FLOW_COMET_AGENT_DEPTH', 'FLOW_COMET_AGENT_DEPTH_SOURCE', 'CLAUDE_PROJECT_DIR']) {
+        delete spaceHookEnv[key];
+      }
+      const isWindows = process.platform === 'win32';
+      const spaceExec = spawnSync(
+        isWindows ? (process.env.ComSpec || 'cmd.exe') : '/bin/sh',
+        isWindows ? ['/C', spaceManaged[0]] : ['-c', spaceManaged[0]],
+        {
+          cwd: cxSpaceTarget,
+          input: JSON.stringify(spacePayload),
+          encoding: 'utf8',
+          timeout: 60000,
+          env: spaceHookEnv,
+          ...(isWindows ? { windowsVerbatimArguments: true } : {}),
+        }
+      );
+      const spaceExecErr = String(spaceExec.stderr || '');
+      if (spaceExec.status !== 0 || /Cannot find module/.test(spaceExecErr)) {
+        throw new Error(
+          '含空格项目根 Codex 托管命令经 ' + (isWindows ? 'cmd.exe /C' : 'sh -c') + ' 执行失败: ' + spaceManaged[0] +
+            ' —— ' + spaceExecErr.split('\n').slice(0, 3).join(' | ')
+        );
+      }
+      let spaceDecision;
+      try {
+        spaceDecision = JSON.parse(String(spaceExec.stdout || '').trim());
+      } catch {
+        throw new Error('含空格项目根 Codex 托管命令输出不是合法 JSON: ' + JSON.stringify(String(spaceExec.stdout || '')) + ' stderr=' + spaceExecErr);
+      }
+      if (spaceDecision.decision !== 'block') throw new Error('含空格项目根 Codex 托管命令应输出 decision:"block": ' + JSON.stringify(spaceDecision));
+      if (spaceManaged[0] !== quotedSpaceCmd) {
+        throw new Error('codex 含空格项目根托管命令应为带引号绝对路径形态: ' + JSON.stringify(spaceManaged[0]) + '，期望 ' + JSON.stringify(quotedSpaceCmd));
+      }
+      // 重复安装：识别新带引号形态并保持恰 1 条。
+      const rcxSpaceAgain = runSpaceInstall();
+      if (rcxSpaceAgain.status !== 0) throw new Error('codex 含空格路径重复安装失败: ' + (rcxSpaceAgain.stderr || JSON.stringify(rcxSpaceAgain.output)));
+      const spaceAgain = collectManagedHookCommands(JSON.parse(fs.readFileSync(cxSpaceHooksPath, 'utf8')));
+      if (spaceAgain.length !== 1 || spaceAgain[0] !== quotedSpaceCmd) {
+        throw new Error('含空格项目根重复安装应保持 1 条带引号托管条目: ' + JSON.stringify(spaceAgain));
+      }
+      // 旧无引号形态（旧安装器在含空格根生成）：被识别并替换成带引号形态，不产生重复条目。
+      const spaceHooks = JSON.parse(fs.readFileSync(cxSpaceHooksPath, 'utf8'));
+      for (const g of spaceHooks.hooks.PreToolUse) {
+        for (const h of (Array.isArray(g.hooks) ? g.hooks : [])) {
+          if (isManagedHookCommand(h.command)) h.command = oldUnquotedSpaceCmd;
+        }
+      }
+      fs.writeFileSync(cxSpaceHooksPath, JSON.stringify(spaceHooks, null, 2) + '\n', 'utf8');
+      const rcxSpaceUp = runSpaceInstall();
+      if (rcxSpaceUp.status !== 0) throw new Error('codex 含空格路径旧条目升级失败: ' + (rcxSpaceUp.stderr || JSON.stringify(rcxSpaceUp.output)));
+      const spaceUp = collectManagedHookCommands(JSON.parse(fs.readFileSync(cxSpaceHooksPath, 'utf8')));
+      if (spaceUp.length !== 1 || spaceUp[0] !== quotedSpaceCmd) {
+        throw new Error('含空格项目根旧无引号托管条目应被识别替换为 1 条带引号条目: ' + JSON.stringify(spaceUp));
+      }
       console.log('  hook 注入形态无关断言(basename+项目根引用特征)+ 新旧幂等升级 ✓');
     },
   },
