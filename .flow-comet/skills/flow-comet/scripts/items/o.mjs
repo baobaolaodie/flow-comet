@@ -16,7 +16,7 @@ import fs from 'fs';
 import path from 'path';
 import { createHash } from 'crypto';
 import { pathToFileURL } from 'url';
-import { assertExit, assertNotOut, assertOut, assertTrue, copyTreePortable, writeFile, writeState } from '../lib/test-helpers.mjs';
+import { assertExit, assertNotOut, assertOut, assertTrue, copyTreePortable, runHook, writeFile, writeState } from '../lib/test-helpers.mjs';
 import {
   CHANGE_ID,
   CHANGE_TREE_SCRIPT,
@@ -175,6 +175,28 @@ const RAW_ENTRIES = [
       assertExit(foreignTree, 2);
       assertOut(foreignTree, '允许写根 ' + project);
       assertOut(foreignTree, '跨根写先在入口声明目标 change 的 claim');
+
+      // Codex 分支（--platform codex）：Bash 载荷里经 PowerShell 字面量变量传入的目标
+      // 同样按当前节点白名单判——主仓源码越权 → decision:"block"；.specs/ 工件 → 放行 JSON
+      // （变量展开不是见变量就拦）。
+      const codexSource = path.join(project, 'src', 'x.mjs').split(path.sep).join('/');
+      const codexBlocked = runHook(['before_tool', '--platform', 'codex'], project, {
+        session_id: 'session-codex',
+        tool_name: 'Bash',
+        tool_input: { command: "$probe = '" + codexSource + "'\nNew-Item -Path $probe -ItemType File -Value 'x'" },
+      });
+      assertExit(codexBlocked, 0);
+      assertOut(codexBlocked, '"decision":"block"');
+      assertOut(codexBlocked, 'src/x.mjs');
+      assertOut(codexBlocked, '允许范围: .specs/');
+      const codexSpecs = path.join(project, '.specs', 'codex-ok.md').split(path.sep).join('/');
+      const codexAllowed = runHook(['before_tool', '--platform', 'codex'], project, {
+        session_id: 'session-codex',
+        tool_name: 'Bash',
+        tool_input: { command: "$target = '" + codexSpecs + "'\nNew-Item -Path $target -ItemType File -Value 'x'" },
+      });
+      assertExit(codexAllowed, 0);
+      assertNotOut(codexAllowed, '"decision":"block"');
 
       declare('session-b', claimRecord({ root: tree, phase: 'tree', expiresAt: new Date(Date.now() - 60000).toISOString() }));
       const expired = runHookGuard(project, { tool_name: 'Write', tool_input: { file_path: treeWrite }, session_id: 'session-b' });

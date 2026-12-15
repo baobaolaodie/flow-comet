@@ -36,6 +36,18 @@
 >
 > **未覆盖（不得写成已支持）**：上表只覆盖 **Windows + headless dsh 会话 + 该版本**；交互式会话形态、「会话内可正常起 `git`」的其它版本、非 Windows 环境**均未覆盖**——不得据此说「该 surface 已支持分支门」或「`record` 可直接传内联 JSON」。
 
+### Codex hook 通道实测（本机取证 · 2026-12-15 · Codex 0.173.0）
+
+> **口径同三态**：Windows + Codex CLI 0.173.0（`codex exec --json` headless 真机会话 + 既有交互式会话记录只读核对）；换版本或 surface 必须重测。**未覆盖 ≠ 已验证**。
+>
+> | surface | 本机实测版本 | 实测事实 | 判级 |
+> |---|---|---|---|
+> | Codex CLI 0.173.0 · PreToolUse 通道 | **0.173.0** | 项目 `.codex/hooks.json` 的托管命令（`node <绝对路径>\comet-hook-guard.mjs before_tool --platform codex`）在 cmd.exe /C 下可执行并输出严格 JSON；真实会话里 PreToolUse 对 shell 工具（含 code-mode `functions.exec` 经 `tools.exec_command` 调起的命令）触发，载荷含 `hook_event_name:"PreToolUse"`、`tool_name:"Bash"`、`tool_input.command`、`session_id`、`cwd`；拦截输出 `{"decision":"block","reason":...}` + exit 0 被宿主执行（报错原文 `Command blocked by PreToolUse hook: BLOCKED: 命令写入 "…" 不在当前节点 "execute" 允许范围 允许范围: .specs/.`） | **证实** |
+> | Codex CLI 0.173.0 · hook 信任开关 | **0.173.0** | `--dangerously-bypass-hook-trust` 下项目 hook 每次运行可触发（宿主提示 `--dangerously-bypass-hook-trust is enabled. Enabled hooks may run without review for this invocation.`）；未加该开关且无持久信任时 hook 未执行、命令被宿主拒（`rejected: blocked by policy`）；全局配置 `hooks.state` 里项目条目的 `trusted_hash` 在场（无 `enabled=false`），但「不传 bypass 开关的持久信任」形态未重测 | **证实**（开关语义）/ **未覆盖**（持久信任态） |
+> | Codex CLI 0.173.0 · 写探针可触发形态 | **0.173.0** | 守卫按 `tool_input.command` 的**静态可读路径**判目标：字面绝对路径（以及同命令内的 PowerShell 字面量赋值 `$probe = '…'` 后 `New-Item -Path $probe`，字面量赋值由守卫解析）按目标根/当前节点判并拦；旧观察里「hook 未生效」的实测原因是 ① 载体项目会话根 state 为 `completed`（空闲态设计放行非 state 写）、② 探针经变量间接传路径而旧守卫只取到字面量 `$probe`、③ 写主仓被 workspace-write 沙箱拒（`NewItemUnauthorizedAccessError`）属沙箱拒绝、不是 hook 报文。可触发测法：目标落在**运行中** workflow 根（如主仓 state 为 running），命令里写**字面绝对路径**（或受支持的 `$var = '…'` 字面量赋值），不要用 `Join-Path`/表达式等动态拼接 | **证实**（更正测法） |
+>
+> **未覆盖（不得写成已支持）**：上表只覆盖 **Windows + Codex CLI 0.173.0 + `codex exec` headless 真实触发**（交互式 `codex-tui` 只读取既有会话记录，修复后未在交互式 TUI 重跑）· 不传 `--dangerously-bypass-hook-trust` 的持久信任形态 · 非 Windows 环境 · Codex 桌面端。`[features] codex_hooks` 在 0.173.0 报废弃警告（`deprecated: [features].codex_hooks is deprecated. Use [features].hooks instead.`），启用项以 `[features] hooks = true` 为准。
+
 ## Codex 平台事实与当前支持面
 
 > **Codex 平台事实与 flow-comet 当前支持面（2026-09-30 记录）**：**平台事实**——Codex 的常规用法是交互式 CLI（`codex` 无子命令）与会话内 agent，`codex exec` 只是 headless 子面；原生多代理 `multi_agent` 为 stable、默认启用（`codex features list` 可查），本机真实交互式会话日志中记录到 `spawn_agent` / `wait_agent` / `close_agent` 的实际调用——因此「Codex 不能委派 / 不使用并行委托」**不是平台事实**。**已关闭的机制缺口**——本节点此前记录「原生子代理形态未被守卫 / 白名单 / 隔离模型覆盖」的**机制缺口**，已由身份分派（载荷 `agent_id`）关闭：**三平台均可并行委派，差异只在谁建树**（Codex 无自动建树、默认共享工作区）；headless 子面实测见下（仅 `codex exec`，不得外推）。

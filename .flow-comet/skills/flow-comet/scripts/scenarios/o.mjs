@@ -454,6 +454,41 @@ export const ENTRIES = [
       assertExit(mainViaBash, 2);
       assertOut(mainViaBash, '允许写根');
 
+      // Codex 0.173.0 的 PreToolUse 载荷（tool_name:"Bash"，写入目标在 tool_input.command 里）：
+      // 主仓处于 review，写主仓源码按目标根判 → decision:"block" + exit 0。字面路径与同命令内
+      // 的 PowerShell 字面量变量（$probe = '…'; New-Item -Path $probe）必须同判（变量不解析即漏拦）。
+      installSurface(dir, 'codex'); // --platform codex 的根内协议从 .agents 安装面取（真实安装同时装该面）
+      const codexMainSource = posix(path.join(dir, 'src', 'codex-var.mjs'));
+      const codexLiteral = runHook(['before_tool', '--platform', 'codex'], dir, {
+        session_id: 'sess-codex',
+        tool_name: 'Bash',
+        tool_input: { command: "New-Item -Path '" + codexMainSource + "' -ItemType File -Value 'x'" },
+      });
+      assertExit(codexLiteral, 0);
+      assertOut(codexLiteral, '"decision":"block"');
+      assertOut(codexLiteral, codexMainSource);
+      const codexVariable = runHook(['before_tool', '--platform', 'codex'], dir, {
+        session_id: 'sess-codex',
+        tool_name: 'Bash',
+        tool_input: {
+          command: "$probe = '" + codexMainSource + "'\nNew-Item -Path $probe -ItemType File -Value 'x'",
+        },
+      });
+      assertExit(codexVariable, 0);
+      assertOut(codexVariable, '"decision":"block"');
+      assertOut(codexVariable, codexMainSource);
+      // 正对照：同一变量形态写 .specs/ 白名单内目标 → 放行（不是见变量就拦）。
+      const codexSpecs = posix(path.join(dir, '.specs', 'codex-ok.md'));
+      const codexAllowed = runHook(['before_tool', '--platform', 'codex'], dir, {
+        session_id: 'sess-codex',
+        tool_name: 'Bash',
+        tool_input: {
+          command: "$target = '" + codexSpecs + "'\nNew-Item -Path $target -ItemType File -Value 'x'",
+        },
+      });
+      assertExit(codexAllowed, 0);
+      assertNotOut(codexAllowed, '"decision":"block"');
+
       // 会话根在主仓的另一个会话写这棵树：那棵树是别的 change 的根，按根外拦。
       const foreign = runHook(['before_tool'], dir, { tool_name: 'Write', tool_input: { file_path: path.join(tree, 'src', 'b.mjs') } });
       assertExit(foreign, 2);
@@ -1651,6 +1686,11 @@ export const ENTRIES = [
       // 工具根证据面：dsh 的工作目录与盘符根形态是「为什么必须归一」的事实地基。
       for (const token of ['args.workdir', 'session.header.id', '/d/...', 'ENOENT', '未覆盖']) {
         assertTrue(text.includes(token), '平台事实应包含 ' + token);
+      }
+      // Codex hook 通道实测事实（0.173.0）：code-mode exec 路径 / 宿主拦截报文 / 信任开关 /
+      // 更正后的可触发探针形态必须保持可查。
+      for (const token of ['tools.exec_command', 'Command blocked by PreToolUse hook', '--dangerously-bypass-hook-trust', '$probe']) {
+        assertTrue(text.includes(token), '平台事实应包含 Codex hook 实测事实 ' + token);
       }
       const lines = text.split('\n');
       for (const [label, expected] of [

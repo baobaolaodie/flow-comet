@@ -114,6 +114,43 @@ function stripTargetQuotes(raw) {
   return trimmed === '' ? '' : trimmed.replace(/^["']|["']$/g, '');
 }
 
+// PowerShell 字面量赋值的取值表（Codex 在 Windows 经 PowerShell 写文件，模型常先赋变量再引用：
+// `$probe = '…'` 后 `New-Item -Path $probe`）。只认整行的 `$name = '…'` / `$name = "…"`
+// （名字大小写不敏感，后赋值覆盖先赋值）；注释 / heredoc 正文 / 多行字符串里的同名行不是赋值
+// （用命令结构扫描的 masked / ignoredText 视图排除）。值不是字面量（Join-Path / 表达式等）就不猜。
+function collectPowerShellAssignments(command, masked, ignoredText) {
+  const assignments = new Map();
+  let offset = 0;
+  for (const rawLine of command.split('\n')) {
+    const lineStart = offset;
+    offset += rawLine.length + 1;
+    const indent = rawLine.length - rawLine.trimStart().length;
+    const at = lineStart + indent;
+    if (at < ignoredText.length && (ignoredText[at] || masked[at])) continue;
+    const line = rawLine.replace(/\r$/, '').trim();
+    const match = /^\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:'([^']*)'|"([^"]*)")\s*;?$/.exec(line);
+    if (!match) continue;
+    const value = match[2] !== undefined ? match[2] : match[3];
+    if (value !== '') assignments.set(match[1].toLowerCase(), value);
+  }
+  return assignments;
+}
+
+// 写目标 token 的 PowerShell 变量展开：只展开同一命令里赋过字面量值的变量；单引号字符串在
+// PowerShell 中不展开（保持原样），带冒号的 `$env:X` 一类引用不误匹配。
+function expandPowerShellVariables(raw, assignments) {
+  if (assignments.size === 0 || typeof raw !== 'string') return raw;
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("'") && trimmed.endsWith("'")) return raw;
+  return raw.replace(
+    /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*)(?![:A-Za-z0-9_]))/g,
+    (whole, braced, plain) => {
+      const value = assignments.get((braced ?? plain).toLowerCase());
+      return value === undefined ? whole : value;
+    },
+  );
+}
+
 // 注释起点（词首 `#`）：行首，或前一字符是空白 / `; | & (`——`foo#bar` 里的不是注释。
 // `)` **不在**集合里：`echo $(date)# > f` 的 `#` 与命令替换同属一个词（bash 先认词、再看 `#`），
 // 把它当注释会将其后的真重定向整段掩成字面量（fail-open）。代价是 `(…)#` 这种以 `)` 收尾的
@@ -418,9 +455,11 @@ function destinationCommandEntries(command, masked, starts) {
 function codexWriteTargetsFromCommand(command) {
   if (typeof command !== 'string' || command.trim() === '') return [];
   const targets = [];
+  let assignments = new Map();
   // 目标归一化(剥引号 / 过滤空值与空设备 / 去重)——下方各模式共用,防多处口径漂移
   const addTarget = (raw) => {
-    const t = stripTargetQuotes(raw); // 去空白 / 剥引号（单一实现见 stripTargetQuotes）
+    // 先展开同命令内的 PowerShell 字面量变量，再走既有归一（变量目标与字面量目标同流判）。
+    const t = stripTargetQuotes(expandPowerShellVariables(raw, assignments)); // 去空白 / 剥引号（单一实现见 stripTargetQuotes）
     if (t) {
       // 空设备不是写入目标，但"是设备"取决于执行它的 shell：
       //   - `nul` 只在 Windows 是空设备（大小写不敏感）；POSIX shell 上 `>nul` 会真的
@@ -447,6 +486,7 @@ function codexWriteTargetsFromCommand(command) {
   // 代码载荷——引号内的（`bash -c "… > f"`），或经 heredoc 喂给解释器的（`bash <<'EOS' … EOS`）——
   // 与程序自身发起的写入（`node -e` / `python -c` / awk 程序）属已登记边界，不在本次收紧范围。
   const { masked, starts, ignoredText } = scanCommandStructure(command);
+  assignments = collectPowerShellAssignments(command, masked, ignoredText);
   // shell 重定向(含描述符变体:> / >> / 2> / 1>>)。判定对象是候选文本里的**第一个** `>`：前缀
   // 分隔符 `(?:^|[;\s|&])` 与描述符数字都不含 `>`，故 `m[0].indexOf('>')` 就是重定向符本身。
   const redirectRe = /(?:^|[;\s|&])(?:[0-9]*>>?)\s*("[^"]*"|'[^']*'|[^\s;|&]+)/gi;
@@ -538,7 +578,7 @@ function codexWriteTargetsFromCommand(command) {
   let m;
   while ((m = apiRe.exec(command)) !== null) {
     const isCopyMove = m[1] === 'Copy' || m[1] === 'Move';
-    let t = (isCopyMove ? m[3] : m[2]) || '';
+    let t = expandPowerShellVariables((isCopyMove ? m[3] : m[2]) || '', assignments);
     t = t.trim().replace(/^["']|["']$/g, '');
     if (t && t !== 'NUL' && t !== '/dev/null' && !targets.includes(t)) targets.push(t);
   }
@@ -572,13 +612,14 @@ const DIRECTORY_DESTINATION_COMMANDS = new Set(['cp', 'copy-item', 'mv', 'move-i
 // 白名单判定仍只用 codexWriteTargetsFromCommand 的返回值，非 KI 的拷贝 / 移动行为零变化。
 async function effectiveFileTargetsFromCommand(command) {
   if (typeof command !== 'string' || command.trim() === '') return [];
-  const { masked, starts } = scanCommandStructure(command);
+  const { masked, starts, ignoredText } = scanCommandStructure(command);
+  const assignments = collectPowerShellAssignments(command, masked, ignoredText);
   const targets = [];
   for (const entry of destinationCommandEntries(command, masked, starts)) {
     if (!DIRECTORY_DESTINATION_COMMANDS.has(entry.name)) continue;
     const destinationRaw = entry.namedTarget ?? entry.targetDirectory
       ?? (entry.positionals.length > 0 ? entry.positionals[entry.positionals.length - 1] : '');
-    const destination = stripTargetQuotes(destinationRaw);
+    const destination = stripTargetQuotes(expandPowerShellVariables(destinationRaw, assignments));
     if (destination === '') continue;
     const explicitDirectory = entry.namedTarget !== null || entry.targetDirectory !== null;
     // 源 = 命名源（Copy-Item -Path / -LiteralPath）+ 位置参数：显式目的地形态下所有位置参数都是源；
@@ -587,7 +628,7 @@ async function effectiveFileTargetsFromCommand(command) {
       ? [...entry.namedSources, ...entry.positionals]
       : [...entry.namedSources, ...entry.positionals.slice(0, -1)];
     const sources = sourceTokens
-      .map((token) => stripTargetQuotes(token))
+      .map((token) => stripTargetQuotes(expandPowerShellVariables(token, assignments)))
       .filter((token) => token !== '' && token !== destination);
     if (sources.length === 0) continue;
     let isDirectory = false;
