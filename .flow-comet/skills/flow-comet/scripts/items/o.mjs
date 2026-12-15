@@ -65,8 +65,9 @@ function readText(file) {
   return fs.readFileSync(file, 'utf8');
 }
 
-// 受限沙箱测试预载：让子进程里 git 的 pipe 捕获（execFileSync / execSync）在 spawn 层抛 EPERM，
-// 模拟 dsh Windows ACL 受限令牌沙箱；只有改走文件型 stdio 回退的共享 git 捕获能继续。
+// 受限沙箱测试预载：让子进程里的 pipe 捕获在 spawn 层被拒 EPERM，模拟 dsh Windows ACL 受限令牌沙箱
+// —— git 的 execFileSync / execSync 抛 EPERM，任意 spawnSync 带 pipe stdio 返回 error.code=EPERM
+// （与 Node 在受限会话中的返回形态一致）；只有改走文件型 stdio 回退的共享捕获能继续。
 // FLOW_COMET_GIT_FORCE_EPERM=1 同时保留给 runGitCapture 自身的环境钩子，两条路径独立生效。
 function writeGitEpermPreload(dir) {
   const file = path.join(dir, 'git-eperm-preload.cjs');
@@ -81,6 +82,17 @@ function writeGitEpermPreload(dir) {
     "  cp.execFileSync = function (file, args, options) { if (isGitFile(file)) throw eperm(String(file)); return originalExecFileSync.apply(this, arguments); };",
     "  const originalExecSync = cp.execSync;",
     "  cp.execSync = function (command, options) { if (isGitCommand(command)) throw eperm('git'); return originalExecSync.apply(this, arguments); };",
+    "  const hasPipeStdio = (stdio) => {",
+    "    if (stdio === undefined || stdio === null || stdio === 'pipe' || stdio === 'overlapped') return true;",
+    "    if (!Array.isArray(stdio)) return false;",
+    "    return stdio.some((entry) => entry === undefined || entry === null || entry === 'pipe' || entry === 'overlapped');",
+    "  };",
+    "  const originalSpawnSync = cp.spawnSync;",
+    "  cp.spawnSync = function (command, args, options) {",
+    "    const opts = Array.isArray(args) ? options : args;",
+    "    if (hasPipeStdio(opts && typeof opts === 'object' ? opts.stdio : undefined)) return { pid: 0, output: null, status: null, signal: null, error: eperm(String(command)) };",
+    "    return originalSpawnSync.apply(this, arguments);",
+    "  };",
     "}",
     "",
   ].join('\n'), 'utf8');
@@ -207,7 +219,8 @@ const RAW_ENTRIES = [
       assertOut(warnedCreated.res, 'INSTALL WARN: warn: template drift');
       assertTrue(fs.existsSync(warnedCreated.treePath), '带告警的安装器仍应建出真实工作树');
 
-      // 受限沙箱（强制 EPERM 回退）：建树与删树里的 git 调用同样经共享捕获回退，CLI 结果与普通环境一致。
+      // 受限沙箱（强制 EPERM 回退）：建树与删树里的 git 调用和安装器 spawnSync 同样经共享捕获回退，
+      // CLI 结果与普通环境一致。
       const forcedProject = path.join(dir, 'forced-project');
       writeTreeProject(forcedProject);
       const treePreload = writeGitEpermPreload(dir);
@@ -219,8 +232,19 @@ const RAW_ENTRIES = [
       assertOut(forcedCreated, 'BRANCH: change/' + CHANGE_ID);
       assertOut(forcedCreated, 'INSTALL: ok');
       assertOut(forcedCreated, 'SEED: 1 带进并带回');
+      assertNotOut(forcedCreated, 'install-failed');
       const forcedTree = treePathFor(forcedProject);
       assertTrue(fs.existsSync(forcedTree), '强制 EPERM 回退下建树应创建真实工作树');
+      for (const rel of [
+        '.claude/skills/flow-comet/SKILL.md',
+        '.claude/skills/flow-comet/scripts/workflow-state.mjs',
+        '.claude/skills/flow-comet/reference/workflow-protocol.json',
+        '.claude/rules/flow-comet-orchestration.md',
+        '.claude/settings.local.json',
+        'flow-kit/templates/CHANGE.md',
+      ]) {
+        assertTrue(fs.existsSync(path.join(forcedTree, rel)), '强制 EPERM 回退下安装面应落齐 ' + rel);
+      }
       writeTreeState(forcedTree, { activeChange: CHANGE_ID, status: 'completed', currentNode: 'archive' });
       const forcedRemoved = runCli(CHANGE_TREE_SCRIPT, ['remove', CHANGE_ID, '--root', forcedProject, '--yes'], forcedProject, {
         ...forcedGitEnv(treePreload),
@@ -230,6 +254,18 @@ const RAW_ENTRIES = [
       assertOut(forcedRemoved, 'BRANCH: change/' + CHANGE_ID + '（保留：true）');
       assertTrue(!fs.existsSync(forcedTree), '强制 EPERM 回退下删树应移除树目录');
       assertTrue(gitRun(forcedProject, ['branch', '--list', 'change/' + CHANGE_ID]).includes('change/' + CHANGE_ID), '强制 EPERM 回退下删树应保留分支');
+
+      // 强制 EPERM 回退不吞真实安装器失败：非零退出与 stderr 首行原样进入 install-failed 停因。
+      const failingProject = path.join(dir, 'failing-forced-project');
+      writeTreeProject(failingProject);
+      fs.appendFileSync(path.join(failingProject, 'scripts', 'prepare-env.mjs'), "\nconsole.error('installer boom');\nprocess.exit(3);\n", 'utf8');
+      commitAll(failingProject, 'failing-installer');
+      const forcedFailed = runCli(CHANGE_TREE_SCRIPT, ['create', CHANGE_ID, '--root', failingProject, '--platform', 'claude-code', '--confirm-seed'], failingProject, {
+        ...forcedGitEnv(treePreload, fakeInstallerEnv()),
+      });
+      assertExit(forcedFailed, 2);
+      assertOut(forcedFailed, 'STOP: install-failed');
+      assertOut(forcedFailed, '安装器失败（exit 3）：installer boom');
     },
   },
 

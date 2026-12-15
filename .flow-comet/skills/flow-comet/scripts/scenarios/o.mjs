@@ -110,7 +110,7 @@ import {
   writeGuardedFile,
 } from '../change-handback.mjs';
 import { resolveArchiveMergeBase, runArchiveBranchMergeGate } from '../lib/guard-gates.mjs';
-import { runGitCapture } from '../lib/git-capture.mjs';
+import { runGitCapture, runProcessCapture } from '../lib/git-capture.mjs';
 
 // ---------- 组内夹具助手（只服务于本组；跨组复用一律走 lib/） ----------
 
@@ -1851,6 +1851,27 @@ export const ENTRIES = [
         '强制 EPERM 回退下二进制捕获应返回与普通调用逐字节一致的 Buffer（实际=' + String(fallbackBytes) + '）');
       assertTrue(fallbackFailureStatus === 1,
         '强制 EPERM 回退下非零退出应保留 error.status（期望 1，实际=' + String(fallbackFailureStatus) + '）');
+      // 共享进程捕获（安装器等非 git 子进程）：普通环境保留 stdout/stderr/退出码；pipe EPERM 时
+      // 文件型 stdio 回退得到同一结果，真实失败（非零退出）不被吞。
+      const probeScript = "process.stdout.write('out-line\\n'); process.stderr.write('err-line\\n'); process.exit(3);";
+      const directProcess = runProcessCapture(process.execPath, ['-e', probeScript], { encoding: 'utf8', timeout: 120000 });
+      assertTrue(
+        directProcess.status === 3 && directProcess.stdout === 'out-line\n' && directProcess.stderr === 'err-line\n' && !directProcess.error,
+        '普通进程捕获应保留退出码与输出（实际 status=' + String(directProcess.status) + ' stdout=' + JSON.stringify(directProcess.stdout) + ' stderr=' + JSON.stringify(directProcess.stderr) + '）'
+      );
+      const previousPipeForce = process.env.FLOW_COMET_PIPE_FORCE_EPERM;
+      process.env.FLOW_COMET_PIPE_FORCE_EPERM = '1';
+      let fallbackProcess;
+      try {
+        fallbackProcess = runProcessCapture(process.execPath, ['-e', probeScript], { encoding: 'utf8', timeout: 120000 });
+      } finally {
+        if (previousPipeForce === undefined) delete process.env.FLOW_COMET_PIPE_FORCE_EPERM;
+        else process.env.FLOW_COMET_PIPE_FORCE_EPERM = previousPipeForce;
+      }
+      assertTrue(
+        fallbackProcess.status === 3 && fallbackProcess.stdout === 'out-line\n' && fallbackProcess.stderr === 'err-line\n' && !fallbackProcess.error,
+        '强制 EPERM 回退下进程捕获应保留退出码与输出（实际 status=' + String(fallbackProcess.status) + ' stdout=' + JSON.stringify(fallbackProcess.stdout) + ' stderr=' + JSON.stringify(fallbackProcess.stderr) + '）'
+      );
     },
   },
   // ---------- 平台事实与技能册：版本 / surface 三态 / cwd 语义对照 / 节点纪律 ----------

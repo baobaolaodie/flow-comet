@@ -28,11 +28,10 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import { PLATFORM_SKILL_ROOTS, platformSkillRoot, protocolInsideRoot } from './lib/change-root.mjs';
-import { runGitCapture } from './lib/git-capture.mjs';
+import { runGitCapture, runProcessCapture } from './lib/git-capture.mjs';
 import {
   formatClaimMarker,
   isSharedProjectPath,
@@ -905,10 +904,9 @@ async function ensureInstallSurface(options = {}) {
   if (!resolved.ok) {
     return { ok: false, code: resolved.code, source: null, checks: existing.checks, missing: existing.missing, message: resolved.message, recovery: resolved.recovery, output: null };
   }
-  const run = spawnSync(process.execPath, [resolved.file, '--target', treeRoot, '--platform', platform], {
+  const run = runProcessCapture(process.execPath, [resolved.file, '--target', treeRoot, '--platform', platform], {
     cwd: projectRoot,
     encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
     timeout: INSTALL_TIMEOUT_MS,
   });
   const output = [String(run.stdout ?? ''), String(run.stderr ?? '')].join('').trim();
