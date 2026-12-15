@@ -88,8 +88,49 @@ const RAW_ENTRIES = [
       if (/fatal:/.test(String(nested.stderr || ''))) {
         throw new Error('版本解析不应把 git 的 fatal 输出漏给用户：\n' + nested.stderr);
       }
+      // 受限沙箱（管道 stdio 被拒 EPERM）：版本探测同样经共享安全捕获回退文件型 stdio，
+      // 真仓库根 + tag 的 git describe 结果可预期，不得因 EPERM 静默退回随包版本。
+      execFileSync('git', ['init', '-q'], { cwd: pkg, stdio: 'ignore' });
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: pkg, stdio: 'ignore' });
+      execFileSync('git', ['tag', 'v7.7.7'], { cwd: pkg, stdio: 'ignore' });
+      const forcedPreload = path.join(dir, 'version-eperm-preload.cjs');
+      fs.writeFileSync(forcedPreload, [
+        "const cp = require('child_process');",
+        "const path = require('path');",
+        "const originalExecFileSync = cp.execFileSync;",
+        "cp.execFileSync = function (file) {",
+        "  if (path.basename(String(file)).toLowerCase().replace(/\\.exe$/, '') === 'git') {",
+        "    const error = new Error('spawnSync git EPERM（测试预载模拟受限沙箱管道 stdio 拒绝）');",
+        "    error.code = 'EPERM';",
+        "    error.errno = -4048;",
+        "    throw error;",
+        "  }",
+        "  return originalExecFileSync.apply(this, arguments);",
+        "};",
+        '',
+      ].join('\n'), 'utf8');
+      // 规范路径来自 git：Windows 临时目录短名（8.3）与 git 输出的长路径可能不同，
+      // 直接用短名调用会让仓库根比较误判。
+      const canonicalPkg = path.normalize(execFileSync('git', ['-C', pkg, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim());
+      const forcedVersion = spawnSync(process.execPath, [path.join(canonicalPkg, 'scripts', 'prepare-env.mjs'), '--version'], {
+        cwd: canonicalPkg, encoding: 'utf8', timeout: 60000,
+        env: {
+          ...process.env,
+          FLOW_COMET_GIT_FORCE_EPERM: '1',
+          NODE_OPTIONS: '--require ' + JSON.stringify(forcedPreload.split('\\').join('/')),
+        },
+      });
+      if (forcedVersion.status !== 0) throw new Error('受限沙箱下 --version 应退 0，实际 ' + forcedVersion.status + '\n' + forcedVersion.stderr);
+      const forcedPrinted = String(forcedVersion.stdout || '').trim();
+      if (forcedPrinted !== '7.7.7') {
+        throw new Error('受限沙箱下版本探测应经共享安全捕获取得 git describe 结果 7.7.7，实际 ' + forcedPrinted + '（静默回退随包版本即未走共享安全捕获）');
+      }
+      if (/fatal:/.test(String(forcedVersion.stderr || ''))) {
+        throw new Error('受限沙箱下版本解析不应把 git 的 fatal 输出漏给用户：\n' + forcedVersion.stderr);
+      }
       console.log('  版本标识 = ' + installed + '(git describe 或权威源兜底——多人协作精确检测)✓');
       console.log('  信任边界: 包装在他人仓库内 → 取随包标识 ' + srcVersion + '（不采信宿主 tag）✓');
+      console.log('  受限沙箱: 版本探测经共享 EPERM 安全捕获 → ' + forcedPrinted + ' ✓');
     },
   },
 

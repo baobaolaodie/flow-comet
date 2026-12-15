@@ -890,6 +890,29 @@ function gatherCreateFacts(options = {}) {
   return facts;
 }
 
+// 本地复用主仓 flow-kit：树是 worktree 检出，被忽略的 flow-kit 不进树；受限/离线会话里安装器的
+// 自动克隆会失败（按设计只 WARN）。主仓本地已有可用 flow-kit（至少含 templates/）时先复制进树，
+// 安装器的归属判定只需做只读校验，不必重新联网获取；复制失败不阻断，由后续完整性检查兜底。
+function seedLocalFlowKitIntoTree({ projectRoot, treeRoot }) {
+  const destination = path.join(treeRoot, 'flow-kit');
+  if (pathExists(destination)) return { seeded: false, reason: 'tree-has-flow-kit' };
+  const source = path.join(projectRoot, 'flow-kit');
+  try {
+    if (!fs.statSync(source).isDirectory()) return { seeded: false, reason: 'main-flow-kit-not-directory' };
+    if (!fs.statSync(path.join(source, 'templates')).isDirectory()) return { seeded: false, reason: 'main-flow-kit-without-templates' };
+  } catch {
+    return { seeded: false, reason: 'main-missing-flow-kit' };
+  }
+  try {
+    copyTreePortable(source, destination);
+    return { seeded: true, reason: null };
+  } catch (error) {
+    // 半成品不能留在树里冒充可用的 flow-kit：尽力清掉，让安装器仍可走正常获取路径。
+    try { fs.rmSync(destination, { recursive: true, force: true }); } catch { /* 清理失败由后续完整性检查兜底 */ }
+    return { seeded: false, reason: 'copy-failed', detail: String(error?.message ?? error) };
+  }
+}
+
 // 安装面：新建时必装；恢复时先看现有安装面——齐了就不重装（不白改一遍已能用的树），不齐才修。
 async function ensureInstallSurface(options = {}) {
   const { projectRoot, treeRoot, platform, action } = options;
@@ -904,6 +927,7 @@ async function ensureInstallSurface(options = {}) {
   if (!resolved.ok) {
     return { ok: false, code: resolved.code, source: null, checks: existing.checks, missing: existing.missing, message: resolved.message, recovery: resolved.recovery, output: null };
   }
+  const flowKitSeed = seedLocalFlowKitIntoTree({ projectRoot, treeRoot });
   const run = runProcessCapture(process.execPath, [resolved.file, '--target', treeRoot, '--platform', platform], {
     cwd: projectRoot,
     encoding: 'utf8',
@@ -926,6 +950,14 @@ async function ensureInstallSurface(options = {}) {
   }
   const after = evaluateInstallSurface({ treeRoot, platform });
   if (!after.ok) {
+    const flowKitTarget = path.join(treeRoot, 'flow-kit');
+    const recovery = [
+      '按缺项补齐后重装：' + installCommand,
+      '模板缺失通常是 flow-kit 获取失败（安装器对该步不阻断）：提供网络后重跑让安装器克隆 flow-kit，或手动把主仓 flow-kit 复制到 ' + flowKitTarget + ' 后重跑 create … --resume',
+    ];
+    if (flowKitSeed.reason === 'copy-failed') {
+      recovery.push('本地 flow-kit 复制失败（' + flowKitSeed.detail + '）：确认主仓 flow-kit 可读，或手动复制到 ' + flowKitTarget);
+    }
     return {
       ok: false,
       code: CHANGE_TREE_CODES.INSTALL_SURFACE_INCOMPLETE,
@@ -933,10 +965,7 @@ async function ensureInstallSurface(options = {}) {
       checks: after.checks,
       missing: after.missing,
       message: '安装面缺 ' + after.missing.length + ' 项：' + after.missing.map((item) => item.id + '（' + item.path + '）').join('、'),
-      recovery: [
-        '按缺项补齐后重装：' + installCommand,
-        '模板缺失通常是 flow-kit 获取失败（安装器对该步不阻断）——按提示手工补齐后重跑 create … --resume',
-      ],
+      recovery,
       output: tail,
     };
   }

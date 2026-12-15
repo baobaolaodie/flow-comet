@@ -107,6 +107,36 @@ function forcedGitEnv(preloadFile, extras = {}) {
   };
 }
 
+// 建树夹具安装器：铺技能入口 / 引擎副本 / 协议 / hook / rules，不自带 flow-kit——模拟受限或离线会话里
+// 安装器的 flow-kit 克隆失败（仅告警、不阻断安装器其余职责），由建树侧决定模板从哪来。
+function writeFlowKitCloneFailInstaller(projectRoot) {
+  writeFile(projectRoot, 'scripts/prepare-env.mjs', [
+    "import fs from 'node:fs';",
+    "import path from 'node:path';",
+    "import { execFileSync } from 'node:child_process';",
+    "const argv = process.argv.slice(2);",
+    "const target = argv[argv.indexOf('--target') + 1];",
+    "const platform = argv[argv.indexOf('--platform') + 1] || 'claude-code';",
+    "if (!target || platform !== 'claude-code') { console.error('夹具安装器缺 --target 或平台不支持'); process.exit(1); }",
+    "const skill = path.join(target, '.claude', 'skills', 'flow-comet');",
+    "fs.mkdirSync(path.join(skill, 'scripts'), { recursive: true });",
+    "fs.mkdirSync(path.join(skill, 'reference'), { recursive: true });",
+    "fs.writeFileSync(path.join(skill, 'SKILL.md'), '# flow-comet\\n');",
+    "fs.writeFileSync(path.join(skill, 'scripts', 'workflow-state.mjs'), '// engine copy\\n');",
+    "fs.writeFileSync(path.join(skill, 'reference', 'workflow-protocol.json'), '{\"schemaVersion\":1,\"nodes\":[{\"id\":\"open\"}]}');",
+    "if (!fs.existsSync(path.join(target, 'flow-kit'))) {",
+    "  try {",
+    "    execFileSync('git', ['clone', path.join(path.dirname(target), 'missing-flow-kit-upstream'), path.join(target, 'flow-kit')], { stdio: 'ignore', timeout: 5000 });",
+    "  } catch (err) {",
+    "    console.log('warn: flow-kit 自动获取失败（' + String(err.message).split('\\n')[0] + '）');",
+    "  }",
+    "}",
+    "fs.mkdirSync(path.join(target, '.claude', 'rules'), { recursive: true });",
+    "fs.writeFileSync(path.join(target, '.claude', 'settings.local.json'), JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: 'command', command: 'node comet-hook-guard.mjs before_tool' }] }] } }));",
+    "fs.writeFileSync(path.join(target, '.claude', 'rules', 'flow-comet-orchestration.md'), '# rules\\n');",
+  ].join('\n'));
+}
+
 // 跟踪 .specs 项目的收尾交接夹具（种子快照只收被忽略面；缺面时用 git 分叉提交取 base）。
 function writeTrackedHandbackScenario(baseDir, change, archiveName) {
   const main = path.join(baseDir, 'main');
@@ -266,6 +296,47 @@ const RAW_ENTRIES = [
       assertExit(forcedFailed, 2);
       assertOut(forcedFailed, 'STOP: install-failed');
       assertOut(forcedFailed, '安装器失败（exit 3）：installer boom');
+
+      // 受限/离线会话的 flow-kit 复用：主仓本地已有 flow-kit，树是 worktree 检出不带忽略面，安装器
+      // 的自动克隆在受限会话失败（仅告警）→ 建树在完整性检查前从主仓复制 flow-kit 进树，装面成功。
+      const fixtureTemplates = ['CHANGE.md', 'REQUIREMENT.md', 'DESIGN.md', 'TASK.md', 'SUMMARY.md', 'TEST.md', 'REVIEW.md', 'CONTEXT.md', 'LESSONS.md'];
+      const seededProject = path.join(dir, 'flowkit-seeded-project');
+      writeTreeProject(seededProject);
+      writeFlowKitCloneFailInstaller(seededProject);
+      commitAll(seededProject, 'clone-fail-installer');
+      for (const name of fixtureTemplates) {
+        writeFile(seededProject, 'flow-kit/templates/' + name, '# 主仓本地模板 ' + name + '\n');
+      }
+      // 主仓 flow-kit 通常是带 .git 的克隆目录：带 .git 时整目录复制也不得失败（含 .git 或不含均兼容）。
+      writeFile(seededProject, 'flow-kit/.git/config', '[remote "origin"]\n\turl = https://github.com/rihebty/flow-kit.git\n');
+      const seededCreated = runCli(CHANGE_TREE_SCRIPT, ['create', CHANGE_ID, '--root', seededProject, '--platform', 'claude-code', '--confirm-seed'], seededProject, {
+        ...forcedGitEnv(treePreload, fakeInstallerEnv()),
+      });
+      assertExit(seededCreated, 0);
+      assertOut(seededCreated, 'CREATE: ' + CHANGE_ID + '（created）');
+      assertOut(seededCreated, 'INSTALL: ok');
+      assertNotOut(seededCreated, 'STOP: install-surface-incomplete');
+      const seededTree = treePathFor(seededProject);
+      for (const name of fixtureTemplates) {
+        const copiedTemplate = path.join(seededTree, 'flow-kit', 'templates', name);
+        assertTrue(fs.existsSync(copiedTemplate), '主仓本地 flow-kit 模板应复制进树：' + name);
+        assertTrue(readText(copiedTemplate).includes('主仓本地模板 ' + name), '树内模板应保留主仓内容：' + name);
+      }
+
+      // 主仓没有本地 flow-kit 且克隆不可用：保留显式 STOP，恢复指引明确给出「网络获取 / 手动复制 flow-kit」。
+      const missingFlowKitProject = path.join(dir, 'flowkit-missing-project');
+      writeTreeProject(missingFlowKitProject);
+      writeFlowKitCloneFailInstaller(missingFlowKitProject);
+      commitAll(missingFlowKitProject, 'clone-fail-installer');
+      const missingFlowKit = runCli(CHANGE_TREE_SCRIPT, ['create', CHANGE_ID, '--root', missingFlowKitProject, '--platform', 'claude-code', '--confirm-seed'], missingFlowKitProject, {
+        ...forcedGitEnv(treePreload, fakeInstallerEnv()),
+      });
+      assertExit(missingFlowKit, 2);
+      assertOut(missingFlowKit, 'STOP: install-surface-incomplete');
+      assertOut(missingFlowKit, 'template:CHANGE.md');
+      const recoveryText = missingFlowKit.output.split('\n').filter((line) => line.startsWith('RECOVERY:')).join('\n');
+      assertTrue(recoveryText.includes('flow-kit'), '无本地 flow-kit 的恢复指引应点名 flow-kit：\n' + recoveryText);
+      assertTrue(recoveryText.includes('网络') && recoveryText.includes('复制'), '无本地 flow-kit 的恢复指引应说明网络获取或手动复制：\n' + recoveryText);
     },
   },
 
