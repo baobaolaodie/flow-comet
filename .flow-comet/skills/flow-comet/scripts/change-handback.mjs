@@ -24,9 +24,9 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
+import { runGitCapture } from './lib/git-capture.mjs';
 import { resolveArchiveMergeBase } from './lib/guard-gates.mjs';
 import { SHARED_FILE_FACE, readSeedList } from './lib/change-claim.mjs';
 import {
@@ -192,7 +192,7 @@ function callGit(args, { cwd, allowFail = false } = {}) {
   try {
     return {
       ok: true,
-      stdout: execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120000 }),
+      stdout: runGitCapture(args, { cwd, encoding: 'utf8', timeout: 120000 }),
       stderr: '',
     };
   } catch (error) {
@@ -235,9 +235,9 @@ export function readGitMergeBaseBytes(options = {}) {
   const rel = String(options.rel ?? '').trim().replaceAll('\\', '/');
   if (commit === '' || rel === '') return null;
   try {
-    return execFileSync('git', ['cat-file', '--filters', commit + ':' + rel], {
+    return runGitCapture(['cat-file', '--filters', commit + ':' + rel], {
       cwd: repoRoot,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'buffer',
       timeout: 120000,
       maxBuffer: 64 * 1024 * 1024,
     });

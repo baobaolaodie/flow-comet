@@ -2,9 +2,7 @@
 // 本模块只编排各判定族的共享实现（state-io · state-determine · 分支辅助（runGitCapture）· state-evolve-hint ·
 // state-intelscan · state-skillmarkers 与既有共享模块），不复制任何判据；argv = 进程参数原样
 // （位置参数取值形态与入口分派前一致）。
-import { execFileSync, spawnSync } from 'child_process';
-import { promises as fs, closeSync, mkdtempSync, openSync, readFileSync, rmSync } from 'fs';
-import os from 'os';
+import { promises as fs } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { route, hasSubagentNode, protocolTaskFilePath, resolveFixRollbackDecision, resolveFixRollbackState, applyFixRollbackRound, resolveFixReturnNode, isSingleSegmentChangeName, EXECUTE_FAMILY_NODE_IDS } from '../route-node.mjs';
@@ -18,6 +16,7 @@ import { evidencePayloadProblems, looksLikeObjectLiteral, toPersistedProtocolPat
 import { formatLocalTimestamp, nowTimestamp } from '../time-utils.mjs';
 import { probeProject, classify, printDetection, validateContext, printGenerationGuide } from '../context-init.mjs';
 import { fileExists, findActiveChange, readState, writeState, specsDir, runRootDir, hasExactSpecsEntry, resolveChangeLocation, inFlightChangeName, stateFile, recoveryActionTextAt } from './state-io.mjs';
+import { runGitCapture } from './git-capture.mjs';
 import { hasNodeSkillDeclaration, verifySkillLoadMarkers, verifyTemplateDeclaration } from './state-skillmarkers.mjs';
 import { determineNode, normalAdvanceExempt } from './state-determine.mjs';
 import { printEvolveDueHint } from './state-evolve-hint.mjs';
@@ -49,55 +48,7 @@ import { checklistCategoryLabels, describeBackupUsage, formatStopLines, listBack
 // 「自己在哪」是本模块可提供的事实，平台化与引号形态本身留在 state-explain。
 const scriptsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-// git 输出捕获（init / status / next 与分支门共用的唯一入口）：dsh 的 Windows ACL 受限令牌沙箱下，
-// 受限子进程内 libuv 命名管道 stdio 在 spawn 阶段报 EPERM（pipe 不可用）；继承 / 文件型 stdio 不受限。
-// 普通环境保持原 pipe 形态与错误语义；仅当 pipe 调用因 EPERM 失败时，改用临时文件 fd 捕获
-// stdout/stderr 重试，使 git 分支判定在受限沙箱内照常工作（外部环境行为不变）。
-// FLOW_COMET_GIT_FORCE_EPERM=1 是测试钩子（与 VERIFY 的 FORCE_EPERM 同形）：让首次 pipe 调用模拟
-// EPERM，以便确定性断言降级路径；生产触发条件是真实 spawn 层的 EPERM。
-export function runGitCapture(args, options = {}) {
-  const cwd = options.cwd ?? runRootDir();
-  try {
-    if (process.env.FLOW_COMET_GIT_FORCE_EPERM === '1') {
-      const forced = new Error('spawnSync git EPERM（FLOW_COMET_GIT_FORCE_EPERM=1 模拟受限沙箱拒绝）');
-      forced.code = 'EPERM';
-      throw forced;
-    }
-    return String(execFileSync('git', args, { cwd, stdio: 'pipe', encoding: 'utf8' }));
-  } catch (error) {
-    if (!error || error.code !== 'EPERM') throw error;
-  }
-  const tmp = mkdtempSync(path.join(os.tmpdir(), 'flow-comet-git-'));
-  let outFd = null;
-  let errFd = null;
-  try {
-    const outFile = path.join(tmp, 'stdout');
-    const errFile = path.join(tmp, 'stderr');
-    outFd = openSync(outFile, 'w');
-    errFd = openSync(errFile, 'w');
-    const result = spawnSync('git', args, { cwd, stdio: ['ignore', outFd, errFd] });
-    closeSync(outFd); outFd = null;
-    closeSync(errFd); errFd = null;
-    if (result.error) throw result.error;
-    const stdout = readFileSync(outFile, 'utf8');
-    const stderr = readFileSync(errFile, 'utf8');
-    if (result.status !== 0) {
-      const failure = new Error('Command failed: git ' + args.join(' ') + '\n' + stderr);
-      failure.status = result.status;
-      failure.signal = result.signal;
-      failure.stdout = stdout;
-      failure.stderr = stderr;
-      throw failure;
-    }
-    return stdout;
-  } finally {
-    if (outFd !== null) { try { closeSync(outFd); } catch {} }
-    if (errFd !== null) { try { closeSync(errFd); } catch {} }
-    try { rmSync(tmp, { recursive: true, force: true }); } catch {}
-  }
-}
-
-// E1 分支模式辅助（与 lib/state-branch.mjs 同语义，git 调用统一走 runGitCapture）：仓库检测 / 当前分支 / 本地分支存在性 / 状态行。
+// E1 分支模式辅助（git 调用统一走共享 runGitCapture）：仓库检测 / 当前分支 / 本地分支存在性 / 状态行。
 function isInsideWorkTree() {
   try {
     const out = runGitCapture(['rev-parse', '--is-inside-work-tree'], { cwd: runRootDir() });
@@ -1175,7 +1126,7 @@ export async function runInit(protocol, argv, protocolPath) {
     }
   }
   // E1: branchMode 自动判定——git 仓库 → true；非 git 仓库 → false。git 命令一律以运行根为 cwd
-  //（state-branch 族统一取 runRootDir）——分支判定/创建与状态落点因此跟同一个根，不会一个走 cwd、
+  //（分支辅助族统一取 runRootDir）——分支判定/创建与状态落点因此跟同一个根，不会一个走 cwd、
   // 一个走变量根。
   const branchMode = isInsideWorkTree();
   const state = {

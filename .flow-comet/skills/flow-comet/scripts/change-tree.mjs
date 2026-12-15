@@ -28,10 +28,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import { PLATFORM_SKILL_ROOTS, platformSkillRoot, protocolInsideRoot } from './lib/change-root.mjs';
+import { runGitCapture } from './lib/git-capture.mjs';
 import {
   formatClaimMarker,
   isSharedProjectPath,
@@ -386,7 +387,7 @@ function callGit(args, { cwd, allowFail = false } = {}) {
   try {
     return {
       ok: true,
-      stdout: execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120000 }),
+      stdout: runGitCapture(args, { cwd, encoding: 'utf8', timeout: 120000 }),
       stderr: '',
     };
   } catch (error) {

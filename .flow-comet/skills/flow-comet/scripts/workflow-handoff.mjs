@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { execFileSync } from 'child_process';
 import { promises as fs } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -24,6 +23,7 @@ import { initStateContext, findActiveChange, resolveChangeLocation } from './lib
 // 技能加载声明判定（单一实现）：委托前置门与 record 前置门是同一判据——归档兜底范围也归它，
 // 本文件不自持第二份扫描（两份实现在「活动目录在场是否回溯归档」「多归档目录取哪个」上会分叉）。
 import { hasNodeSkillDeclaration } from './lib/state-skillmarkers.mjs';
+import { runGitCapture } from './lib/git-capture.mjs';
 // 节点视图与预检命令段的单一实现（status / next / handoff result 同源）：本文件不自拼命令、不复制
 // 「先跑哪个出口」的判定（L-058 路由单一权威 / L-067 同一推导两处表达）。
 import { resolveNodeView, structuralPreflightHint } from './lib/state-commands-flow.mjs';
@@ -168,7 +168,7 @@ function literalRelativePosixPath(entry) {
 // 命中 → became-tracked，未命中 → 忽略规则变化。仅作失败归类，任一探测异常按未跟踪处理（仍 fail-closed）。
 function gitIndexTracksPath(rel) {
   try {
-    execFileSync('git', ['ls-files', '--error-unmatch', '--', rel], { cwd: runRoot, stdio: 'ignore' });
+    runGitCapture(['ls-files', '--error-unmatch', '--', rel], { cwd: runRoot });
     return true;
   } catch {
     return false;
@@ -199,9 +199,7 @@ async function classifyWriteFilesProvablyIgnored(entries) {
   let realTop;
   try {
     realRoot = await fs.realpath(runRoot);
-    const out = execFileSync('git', ['rev-parse', '--show-toplevel'], {
-      cwd: runRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    const out = runGitCapture(['rev-parse', '--show-toplevel'], { cwd: runRoot });
     const top = String(out).split('\n').map((s) => s.trim()).filter(Boolean)[0];
     if (!top) return { eligible: false, reason: 'non-git' };
     realTop = await fs.realpath(top);
@@ -220,7 +218,7 @@ async function classifyWriteFilesProvablyIgnored(entries) {
       return { eligible: false, reason: 'symlink-junction-escape' }; // 穿越 / 非目录祖先 / 物理越界
     }
     try {
-      execFileSync('git', ['check-ignore', '-q', '--', rel], { cwd: runRoot, stdio: 'ignore' });
+      runGitCapture(['check-ignore', '-q', '--', rel], { cwd: runRoot });
     } catch (error) {
       if (error && typeof error === 'object' && error.status === 1) {
         // check-ignore 退出 1 = 未命中忽略规则，或路径已被 index 跟踪（index-aware 默认）——
@@ -828,11 +826,10 @@ async function main() {
       const zeroHash = (typeof parsed === 'object' && parsed !== null && parsed.commitHash && /^[0-9a-f]{7,40}$/i.test(String(parsed.commitHash)))
         ? String(parsed.commitHash) : null;
       if (zeroHash) {
-        const { execSync } = await import('child_process');
         let committed = null;
         let probeFail = false;
         try {
-          const out = execSync('git show ' + zeroHash + ' --name-only --format=', { cwd: runRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+          const out = runGitCapture(['show', zeroHash, '--name-only', '--format='], { cwd: runRoot });
           committed = out.split('\n').map((s) => s.trim()).filter(Boolean);
         } catch {
           probeFail = true;
@@ -855,9 +852,8 @@ async function main() {
     if (typeof parsed === 'object' && parsed !== null && parsed.commitHash && /^[0-9a-f]{7,40}$/i.test(String(parsed.commitHash))) {
       const commitHash = String(parsed.commitHash);
       if (!isZeroCommit) {
-        const { execSync } = await import('child_process');
         try {
-          const out = execSync(`git show ${commitHash} --name-only --format=`, { cwd: runRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+          const out = runGitCapture(['show', commitHash, '--name-only', '--format='], { cwd: runRoot });
           const committedFiles = out.split('\n').map(s => s.trim()).filter(Boolean);
           // 段感知精确匹配(writeFiles 条目按路径段 glob——src/foo 不匹配 src/foobar,
           // src/*.test.js 只匹配 src/ 下一层);*-SUMMARY.md 豁免收窄为精确的任务摘要路径

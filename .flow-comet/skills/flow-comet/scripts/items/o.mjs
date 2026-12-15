@@ -65,6 +65,64 @@ function readText(file) {
   return fs.readFileSync(file, 'utf8');
 }
 
+// 受限沙箱测试预载：让子进程里 git 的 pipe 捕获（execFileSync / execSync）在 spawn 层抛 EPERM，
+// 模拟 dsh Windows ACL 受限令牌沙箱；只有改走文件型 stdio 回退的共享 git 捕获能继续。
+// FLOW_COMET_GIT_FORCE_EPERM=1 同时保留给 runGitCapture 自身的环境钩子，两条路径独立生效。
+function writeGitEpermPreload(dir) {
+  const file = path.join(dir, 'git-eperm-preload.cjs');
+  fs.writeFileSync(file, [
+    "const cp = require('child_process');",
+    "const path = require('path');",
+    "if (process.env.FLOW_COMET_GIT_FORCE_EPERM === '1') {",
+    "  const isGitFile = (file) => path.basename(String(file)).toLowerCase().replace(/\\.exe$/, '') === 'git';",
+    "  const isGitCommand = (command) => /^\\s*git(\\.exe)?(\\s|$)/i.test(String(command));",
+    "  const eperm = (label) => { const error = new Error('spawnSync ' + label + ' EPERM（测试预载模拟受限沙箱管道 stdio 拒绝）'); error.code = 'EPERM'; error.errno = -4048; return error; };",
+    "  const originalExecFileSync = cp.execFileSync;",
+    "  cp.execFileSync = function (file, args, options) { if (isGitFile(file)) throw eperm(String(file)); return originalExecFileSync.apply(this, arguments); };",
+    "  const originalExecSync = cp.execSync;",
+    "  cp.execSync = function (command, options) { if (isGitCommand(command)) throw eperm('git'); return originalExecSync.apply(this, arguments); };",
+    "}",
+    "",
+  ].join('\n'), 'utf8');
+  return file;
+}
+
+function forcedGitEnv(preloadFile, extras = {}) {
+  return {
+    FLOW_COMET_GIT_FORCE_EPERM: '1',
+    NODE_OPTIONS: '--require ' + JSON.stringify(preloadFile.split('\\').join('/')),
+    ...extras,
+  };
+}
+
+// 跟踪 .specs 项目的收尾交接夹具（种子快照只收被忽略面；缺面时用 git 分叉提交取 base）。
+function writeTrackedHandbackScenario(baseDir, change, archiveName) {
+  const main = path.join(baseDir, 'main');
+  const tree = path.join(baseDir, 'tree');
+  const contextBase = '# CONTEXT\n\n| 术语 | 定义 |\n|---|---|\n| alpha | one |\n';
+  const lessonsBase = '# LESSONS\n\n### L-001 · [proc] 第一条\n第一条正文\n\n### L-002 · [proc] 第二条\n第二条正文\n\n';
+  const changelogBase = '# CHANGELOG\n\n| 日期 | 变更 | 摘要 | PR | L-NNN |\n|---|---|---|---|---|\n| 2026-01-01 | 基线 | 基线行 | — | — |\n';
+  writeFile(main, '.gitignore', '.flow-comet/\n');
+  writeFile(main, '.specs/CONTEXT.md', contextBase);
+  writeFile(main, '.specs/LESSONS.md', lessonsBase);
+  writeFile(main, '.specs/CHANGELOG.md', changelogBase);
+  writeFile(main, '.flow-comet/change-seed-list.json', JSON.stringify({ 'only-in': [], 'in-and-back': [] }, null, 2) + '\n');
+  initRepo(main, 'dev');
+  commitAll(main, 'base');
+  gitRun(main, ['worktree', 'add', '-q', '-b', 'change/' + change, tree]);
+  writeFile(main, '.specs/CONTEXT.md', contextBase + '| mainterm | 主仓后来加的术语 |\n');
+  writeFile(main, '.specs/LESSONS.md', lessonsBase + '### L-003 · [proc] 主仓后来加的条目\n主仓正文\n\n');
+  writeFile(main, '.specs/CHANGELOG.md', changelogBase + '| 2026-12-13 | ahead | 主仓行 | — | — |\n');
+  commitAll(main, 'main-ahead');
+  writeTreeState(tree, { activeChange: null, status: 'completed' });
+  writeFile(tree, '.specs/archive/' + archiveName + '/SUMMARY.md', '# SUMMARY\n\n树内交接\n');
+  writeFile(tree, '.specs/archive/' + archiveName + '/.seed/docs/local-note.md', '只带进的种子条目\n');
+  writeFile(tree, '.specs/CONTEXT.md', contextBase + '| treeterm | 树术语 |\n');
+  writeFile(tree, '.specs/LESSONS.md', lessonsBase + '### L-003 · [proc] 树条目\n树正文\n\n');
+  writeFile(tree, '.specs/CHANGELOG.md', changelogBase + '| 2026-12-14 | demo | 树行 | — | — |\n');
+  return { main, tree };
+}
+
 function runStateIn(root, args, env = {}) {
   return runCli(treeScriptPath(root, 'workflow-state.mjs'), args, root, { ...TREE_ENV, ...env });
 }
@@ -148,6 +206,30 @@ const RAW_ENTRIES = [
       assertOut(warnedCreated.res, 'INSTALL: ok');
       assertOut(warnedCreated.res, 'INSTALL WARN: warn: template drift');
       assertTrue(fs.existsSync(warnedCreated.treePath), '带告警的安装器仍应建出真实工作树');
+
+      // 受限沙箱（强制 EPERM 回退）：建树与删树里的 git 调用同样经共享捕获回退，CLI 结果与普通环境一致。
+      const forcedProject = path.join(dir, 'forced-project');
+      writeTreeProject(forcedProject);
+      const treePreload = writeGitEpermPreload(dir);
+      const forcedCreated = runCli(CHANGE_TREE_SCRIPT, ['create', CHANGE_ID, '--root', forcedProject, '--platform', 'claude-code', '--confirm-seed'], forcedProject, {
+        ...forcedGitEnv(treePreload, fakeInstallerEnv()),
+      });
+      assertExit(forcedCreated, 0);
+      assertOut(forcedCreated, 'CREATE: ' + CHANGE_ID + '（created）');
+      assertOut(forcedCreated, 'BRANCH: change/' + CHANGE_ID);
+      assertOut(forcedCreated, 'INSTALL: ok');
+      assertOut(forcedCreated, 'SEED: 1 带进并带回');
+      const forcedTree = treePathFor(forcedProject);
+      assertTrue(fs.existsSync(forcedTree), '强制 EPERM 回退下建树应创建真实工作树');
+      writeTreeState(forcedTree, { activeChange: CHANGE_ID, status: 'completed', currentNode: 'archive' });
+      const forcedRemoved = runCli(CHANGE_TREE_SCRIPT, ['remove', CHANGE_ID, '--root', forcedProject, '--yes'], forcedProject, {
+        ...forcedGitEnv(treePreload),
+      });
+      assertExit(forcedRemoved, 0);
+      assertOut(forcedRemoved, 'REMOVED: ' + CHANGE_ID);
+      assertOut(forcedRemoved, 'BRANCH: change/' + CHANGE_ID + '（保留：true）');
+      assertTrue(!fs.existsSync(forcedTree), '强制 EPERM 回退下删树应移除树目录');
+      assertTrue(gitRun(forcedProject, ['branch', '--list', 'change/' + CHANGE_ID]).includes('change/' + CHANGE_ID), '强制 EPERM 回退下删树应保留分支');
     },
   },
 
@@ -529,33 +611,11 @@ const RAW_ENTRIES = [
       // 跟踪 .specs 的项目：种子快照只收「被忽略」的面，CONTEXT / LESSONS / CHANGELOG 被跟踪 ⇒ 不在种子里。
       // 这类项目首跑交接必须能退到 git 的分叉提交取 base（否则停 merge-base-missing），且主仓与树两侧
       // 在分叉后各自的改动都要合进来（主仓那一行由另一个会话写、树侧是本次 change 的记录）。
-      const trackedRoot = path.join(dir, 'tracked-specs');
-      const trackedMain = path.join(trackedRoot, 'main');
-      const trackedTree = path.join(trackedRoot, 'tree');
       const trackedChange = 'tracked-demo';
       const trackedArchive = '2026-12-14-' + trackedChange;
-      const trackedContextBase = '# CONTEXT\n\n| 术语 | 定义 |\n|---|---|\n| alpha | one |\n';
-      const trackedLessonsBase = '# LESSONS\n\n### L-001 · [proc] 第一条\n第一条正文\n\n### L-002 · [proc] 第二条\n第二条正文\n\n';
-      const trackedChangelogBase = '# CHANGELOG\n\n| 日期 | 变更 | 摘要 | PR | L-NNN |\n|---|---|---|---|---|\n| 2026-01-01 | 基线 | 基线行 | — | — |\n';
-      writeFile(trackedMain, '.gitignore', '.flow-comet/\n');
-      writeFile(trackedMain, '.specs/CONTEXT.md', trackedContextBase);
-      writeFile(trackedMain, '.specs/LESSONS.md', trackedLessonsBase);
-      writeFile(trackedMain, '.specs/CHANGELOG.md', trackedChangelogBase);
-      writeFile(trackedMain, '.flow-comet/change-seed-list.json', JSON.stringify({ 'only-in': [], 'in-and-back': [] }, null, 2) + '\n');
-      initRepo(trackedMain, 'dev');
-      commitAll(trackedMain, 'base');
-      gitRun(trackedMain, ['worktree', 'add', '-q', '-b', 'change/' + trackedChange, trackedTree]);
-      // 主仓在树分叉之后前进了一步：git base 是分叉提交，这一行不能被树侧覆盖丢掉。
-      writeFile(trackedMain, '.specs/CONTEXT.md', trackedContextBase + '| mainterm | 主仓后来加的术语 |\n');
-      writeFile(trackedMain, '.specs/LESSONS.md', trackedLessonsBase + '### L-003 · [proc] 主仓后来加的条目\n主仓正文\n\n');
-      writeFile(trackedMain, '.specs/CHANGELOG.md', trackedChangelogBase + '| 2026-12-13 | ahead | 主仓行 | — | — |\n');
-      commitAll(trackedMain, 'main-ahead');
-      writeTreeState(trackedTree, { activeChange: null, status: 'completed' });
-      writeFile(trackedTree, '.specs/archive/' + trackedArchive + '/SUMMARY.md', '# SUMMARY\n\n树内交接\n');
-      writeFile(trackedTree, '.specs/archive/' + trackedArchive + '/.seed/docs/local-note.md', '只带进的种子条目\n');
-      writeFile(trackedTree, '.specs/CONTEXT.md', trackedContextBase + '| treeterm | 树术语 |\n');
-      writeFile(trackedTree, '.specs/LESSONS.md', trackedLessonsBase + '### L-003 · [proc] 树条目\n树正文\n\n');
-      writeFile(trackedTree, '.specs/CHANGELOG.md', trackedChangelogBase + '| 2026-12-14 | demo | 树行 | — | — |\n');
+      const trackedFixture = writeTrackedHandbackScenario(path.join(dir, 'tracked-specs'), trackedChange, trackedArchive);
+      const trackedMain = trackedFixture.main;
+      const trackedTree = trackedFixture.tree;
       const trackedRun = runCli(HANDBACK_SCRIPT, ['run', trackedChange, '--root', trackedMain], trackedMain);
       assertExit(trackedRun, 0);
       assertOut(trackedRun, 'HANDBACK: ' + trackedChange + '（completed）');
@@ -569,6 +629,20 @@ const RAW_ENTRIES = [
       assertTrue(trackedLessonsText.includes('### L-004 · [proc] 树条目'), '树侧条目应按主仓最大号续编成 L-004：\n' + trackedLessonsText);
       const trackedChangelogText = readText(path.join(trackedMain, '.specs', 'CHANGELOG.md'));
       assertTrue(trackedChangelogText.includes('| 主仓行 |') && trackedChangelogText.includes('| 树行 |'), '两侧的变更行都要在：\n' + trackedChangelogText);
+
+      // 受限沙箱（强制 EPERM 回退）：收尾预检 / 树定位 / 分叉提交 base 读取（二进制 cat-file）/ 合并
+      // 的 git 调用走共享捕获，CLI 结果与普通环境一致。
+      const handbackPreload = writeGitEpermPreload(dir);
+      const forcedTrackedChange = 'tracked-forced';
+      const forcedTracked = writeTrackedHandbackScenario(path.join(dir, 'tracked-specs-forced'), forcedTrackedChange, '2026-12-14-' + forcedTrackedChange);
+      const forcedTrackedRun = runCli(HANDBACK_SCRIPT, ['run', forcedTrackedChange, '--root', forcedTracked.main], forcedTracked.main, forcedGitEnv(handbackPreload));
+      assertExit(forcedTrackedRun, 0);
+      assertOut(forcedTrackedRun, 'HANDBACK: ' + forcedTrackedChange + '（completed）');
+      assertOut(forcedTrackedRun, 'BASE: 种子快照缺 3 面，改用 git 分叉提交');
+      assertOut(forcedTrackedRun, 'CONFLICTS: 无');
+      const forcedTrackedContext = readText(path.join(forcedTracked.main, '.specs', 'CONTEXT.md'));
+      assertTrue(forcedTrackedContext.includes('| mainterm | 主仓后来加的术语 |') && forcedTrackedContext.includes('| treeterm | 树术语 |'),
+        '强制 EPERM 回退下收尾应合并主仓与树两侧（git 分叉提交 base）');
     },
   },
 
@@ -747,6 +821,91 @@ const RAW_ENTRIES = [
       assertExit(merged, 1);
       assertNotOut(merged, 'WARN: 分支 feat/' + CHANGE_ID + ' 未合并到 dev');
       assertOut(merged, 'lessonsNomination');
+
+      // workflow-handoff 的 git 路径（request 写面资格 / result 提交校验 / status）同样走共享捕获：
+      // 强制 EPERM 回退下 request/result/status 与普通环境行为一致。
+      const handoffRoot = path.join(dir, 'handoff-forced');
+      const handoffPreload = writeGitEpermPreload(dir);
+      initRepo(handoffRoot, 'dev');
+      writeFile(handoffRoot, '.gitignore', '.specs/\n.flow-comet/\nignored/\n');
+      writeFile(handoffRoot, 'src/t1.mjs', 'export const x = 1;\n');
+      writeFile(handoffRoot, 'ignored/note.md', 'ignored note\n');
+      gitRun(handoffRoot, ['add', 'src/t1.mjs']);
+      gitRun(handoffRoot, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'handoff-base']);
+      const trackedHash = gitRun(handoffRoot, ['rev-parse', 'HEAD']).trim();
+      gitRun(handoffRoot, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-qm', 'empty-commit']);
+      const emptyHash = gitRun(handoffRoot, ['rev-parse', 'HEAD']).trim();
+      writeFile(handoffRoot, '.specs/' + CHANGE_ID + '/TASK.md',
+        '# TASK\n\n'
+        + '<task id="T01" status="done" parallel="true">\n'
+        + '  <action>实现 T01</action>\n  <write_files>ignored/note.md</write_files>\n  <verify>node --check src/t1.mjs</verify>\n</task>\n\n'
+        + '<task id="T02" status="done" parallel="true">\n'
+        + '  <action>实现 T02</action>\n  <write_files>src/t1.mjs</write_files>\n  <verify>node --check src/t1.mjs</verify>\n</task>\n\n'
+        + '<task id="T03" status="done" parallel="true">\n'
+        + '  <action>实现 T03</action>\n  <write_files>ignored/note.md</write_files>\n  <verify>node --check src/t1.mjs</verify>\n</task>\n');
+      writeState(handoffRoot, {
+        activeChange: CHANGE_ID, currentNode: 'execute', completedNodes: [], evidence: {},
+        verifyFailures: 0, executionMode: 'subagent', directOverride: false, enteredNodes: ['execute'],
+      });
+      const handoffProtocol = writeGuardProtocol(handoffRoot);
+      const handoffBaseEnv = { FLOW_COMET_RUN_ROOT: handoffRoot, FLOW_COMET_PROTOCOL: handoffProtocol };
+      const handoffScript = path.join(path.dirname(STATE_SCRIPT), 'workflow-handoff.mjs');
+      const declared = runCli(STATE_SCRIPT, ['skill-load', 'execute', 'flow-comet-dev', '--prompt', 'flow-kit/prompts/4-dev.md', '--templates', 'SUMMARY.md'], handoffRoot, handoffBaseEnv);
+      assertExit(declared, 0);
+      const forcedHandoffEnv = forcedGitEnv(handoffPreload, handoffBaseEnv);
+      const reqT01 = runCli(handoffScript, ['request', 'T01'], handoffRoot, forcedHandoffEnv);
+      assertExit(reqT01, 0);
+      assertTrue(reqT01.output.includes('HANDOFF 零提交资格: T01'),
+        '强制 EPERM 回退下 request 应把可证明 gitignored 的写面记为零提交资格；实际输出:\n' + reqT01.output);
+      assertTrue(readStateFile(handoffRoot).evidence['subagent-execute'].handoffRequests.T01.noCommit === true,
+        '强制 EPERM 回退下 request 应记录 noCommit=true');
+      const resT01 = runCli(handoffScript, ['result', 'T01', JSON.stringify({
+        status: 'DONE', taskId: 'T01', commitHash: emptyHash, noCommit: true,
+        completedChecks: ['required-skill:subagent-execute.flow-comet-dev'],
+        greenEvidence: { command: 'node --check src/t1.mjs', output: 'ok' },
+        redEvidence: { command: 'node --check src/t1.mjs' },
+      })], handoffRoot, forcedHandoffEnv);
+      assertExit(resT01, 0);
+      assertOut(resT01, 'HANDOFF RESULT: T01');
+      assertNotOut(resT01, '零提交提交对象不可校验');
+      assertOut(resT01, '提交为空，校验通过');
+      const reqT02 = runCli(handoffScript, ['request', 'T02'], handoffRoot, forcedHandoffEnv);
+      assertExit(reqT02, 0);
+      assertOut(reqT02, 'HANDOFF REQUEST: T02');
+      assertTrue(readStateFile(handoffRoot).evidence['subagent-execute'].handoffRequests.T02.noCommit !== true,
+        'tracked write_files 不应被标为零提交');
+      const resT02 = runCli(handoffScript, ['result', 'T02', JSON.stringify({
+        status: 'DONE', taskId: 'T02', commitHash: trackedHash, changedFiles: ['src/t1.mjs'],
+        completedChecks: ['required-skill:subagent-execute.flow-comet-dev'],
+        greenEvidence: { command: 'node --check src/t1.mjs', output: 'ok' },
+        redEvidence: { command: 'node --check src/t1.mjs' },
+      })], handoffRoot, forcedHandoffEnv);
+      assertExit(resT02, 0);
+      assertOut(resT02, 'HANDOFF RESULT: T02');
+      assertNotOut(resT02, 'HANDOFF ERROR');
+      const statusHandoff = runCli(handoffScript, ['status'], handoffRoot, forcedHandoffEnv);
+      assertExit(statusHandoff, 0);
+      assertOut(statusHandoff, '"handoffRequests"');
+      assertOut(statusHandoff, '"handoffResult"');
+      assertOut(statusHandoff, 'T01');
+      const reqT03 = runCli(handoffScript, ['request', 'T03'], handoffRoot, forcedHandoffEnv);
+      assertExit(reqT03, 0);
+      assertOut(reqT03, 'HANDOFF REQUEST: T03');
+      assertTrue(readStateFile(handoffRoot).evidence['subagent-execute'].handoffRequests.T03.noCommit === true,
+        '强制 EPERM 回退下 request T03 应记录零提交资格');
+      gitRun(handoffRoot, ['add', '-f', 'ignored/note.md']);
+      gitRun(handoffRoot, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'track ignored file']);
+      const resT03 = runCli(handoffScript, ['result', 'T03', JSON.stringify({
+        status: 'DONE', taskId: 'T03', commitHash: trackedHash, changedFiles: ['src/t1.mjs'],
+        completedChecks: ['required-skill:subagent-execute.flow-comet-dev'],
+        greenEvidence: { command: 'node --check src/t1.mjs', output: 'ok' },
+        redEvidence: { command: 'node --check src/t1.mjs' },
+      })], handoffRoot, forcedHandoffEnv);
+      assertExit(resT03, 1);
+      assertOut(resT03, 'revokeReason=became-tracked');
+      const t03Request = readStateFile(handoffRoot).evidence['subagent-execute'].handoffRequests.T03;
+      assertTrue(t03Request.noCommit === false && t03Request.revokeReason === 'became-tracked',
+        '强制 EPERM 回退下 result 重验应把 tracked 路径判为 became-tracked：' + JSON.stringify(t03Request));
     },
   },
 

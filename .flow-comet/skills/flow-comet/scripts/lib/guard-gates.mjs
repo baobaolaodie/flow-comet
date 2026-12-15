@@ -28,7 +28,7 @@ import {
 } from '../route-node.mjs';
 import { taskOpeningAttrs, taskBlocks as extractTaskBlocks } from '../task-parsing.mjs';
 import { runRoot, fileExists, writeJson } from './guard-state-io.mjs';
-import { runGitCapture } from './state-commands-flow.mjs';
+import { runGitCapture } from './git-capture.mjs';
 import {
   TEMPLATE_FALLBACK_SECTION_PATTERNS,
   buildSkeleton,

@@ -110,7 +110,7 @@ import {
   writeGuardedFile,
 } from '../change-handback.mjs';
 import { resolveArchiveMergeBase, runArchiveBranchMergeGate } from '../lib/guard-gates.mjs';
-import { runGitCapture } from '../lib/state-commands-flow.mjs';
+import { runGitCapture } from '../lib/git-capture.mjs';
 
 // ---------- 组内夹具助手（只服务于本组；跨组复用一律走 lib/） ----------
 
@@ -1822,6 +1822,35 @@ export const ENTRIES = [
       }
       assertTrue(directBranch !== '' && fallbackBranch === directBranch,
         'pipe 调用 EPERM 时应自动回退到文件型 stdio 并得到同一分支名（直接=' + directBranch + ' 回退=' + fallbackBranch + '）');
+      // 共享捕获的二进制输出与非零退出语义：handback 的分叉提交文件读取走同一入口（buffer 编码），
+      // check-ignore 类非零退出保留 error.status，强制 EPERM 回退与普通调用一致。
+      fs.writeFileSync(path.join(repo, 'base.txt'), 'base-line\n', 'utf8');
+      spawnSync('git', ['add', 'base.txt'], { cwd: repo, stdio: 'ignore' });
+      spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'add base'], { cwd: repo, stdio: 'ignore' });
+      const headCommit = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).stdout.trim();
+      const directBytes = runGitCapture(['cat-file', '--filters', headCommit + ':base.txt'], { cwd: repo, encoding: 'buffer' });
+      assertTrue(Buffer.isBuffer(directBytes) && directBytes.toString('utf8').includes('base-line'),
+        '普通调用（encoding=buffer）应返回文件字节 Buffer');
+      const previousForce2 = process.env.FLOW_COMET_GIT_FORCE_EPERM;
+      let fallbackBytes;
+      let fallbackFailureStatus;
+      process.env.FLOW_COMET_GIT_FORCE_EPERM = '1';
+      try {
+        fallbackBytes = runGitCapture(['cat-file', '--filters', headCommit + ':base.txt'], { cwd: repo, encoding: 'buffer' });
+        try {
+          runGitCapture(['check-ignore', '-q', '--', 'not-ignored.txt'], { cwd: repo });
+          fallbackFailureStatus = 0;
+        } catch (error) {
+          fallbackFailureStatus = error && error.status;
+        }
+      } finally {
+        if (previousForce2 === undefined) delete process.env.FLOW_COMET_GIT_FORCE_EPERM;
+        else process.env.FLOW_COMET_GIT_FORCE_EPERM = previousForce2;
+      }
+      assertTrue(Buffer.isBuffer(fallbackBytes) && fallbackBytes.equals(directBytes),
+        '强制 EPERM 回退下二进制捕获应返回与普通调用逐字节一致的 Buffer（实际=' + String(fallbackBytes) + '）');
+      assertTrue(fallbackFailureStatus === 1,
+        '强制 EPERM 回退下非零退出应保留 error.status（期望 1，实际=' + String(fallbackFailureStatus) + '）');
     },
   },
   // ---------- 平台事实与技能册：版本 / surface 三态 / cwd 语义对照 / 节点纪律 ----------
