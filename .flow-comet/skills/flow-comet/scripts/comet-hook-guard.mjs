@@ -115,11 +115,25 @@ function stripTargetQuotes(raw) {
 }
 
 // PowerShell 字面量赋值的取值表（Codex 在 Windows 经 PowerShell 写文件，模型常先赋变量再引用：
-// `$probe = '…'` 后 `New-Item -Path $probe`）。只认整行的 `$name = '…'` / `$name = "…"`
-// （名字大小写不敏感，后赋值覆盖先赋值）；注释 / heredoc 正文 / 多行字符串里的同名行不是赋值
-// （用命令结构扫描的 masked / ignoredText 视图排除）。值不是字面量（Join-Path / 表达式等）就不猜。
+// `$probe = '…'` 后 `New-Item -Path $probe`）。只认语句级 `$name = '…'` / `$name = "…"`
+// （名字大小写不敏感；换行或未引用的 `;` 分隔语句）。同一变量多次赋不同字面量时收集全部候选值，
+// 而不是后赋值覆盖先赋值——PowerShell 按语句顺序取值，守卫只在命令级提取写目标、不按语句位置求值，
+// 只取最终值会让「先前写越权路径、随后重赋白名单路径」的整条命令被放行；保留全部候选并逐个检查
+// 写目标是 fail-closed（任何一次赋值可能越权都拦）。注释 / heredoc 正文 / 多行字符串里的同名行
+// 不是赋值（用命令结构扫描的 masked / ignoredText 视图排除）。值不是字面量（Join-Path / 表达式等）不猜。
 function collectPowerShellAssignments(command, masked, ignoredText) {
   const assignments = new Map();
+  const recordStatement = (statement) => {
+    const line = statement.trim();
+    const match = /^\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:'([^']*)'|"([^"]*)")\s*;?$/.exec(line);
+    if (!match) return;
+    const value = match[2] !== undefined ? match[2] : match[3];
+    if (value === '') return;
+    const name = match[1].toLowerCase();
+    const values = assignments.get(name);
+    if (values === undefined) assignments.set(name, [value]);
+    else if (!values.includes(value)) values.push(value);
+  };
   let offset = 0;
   for (const rawLine of command.split('\n')) {
     const lineStart = offset;
@@ -127,28 +141,43 @@ function collectPowerShellAssignments(command, masked, ignoredText) {
     const indent = rawLine.length - rawLine.trimStart().length;
     const at = lineStart + indent;
     if (at < ignoredText.length && (ignoredText[at] || masked[at])) continue;
-    const line = rawLine.replace(/\r$/, '').trim();
-    const match = /^\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:'([^']*)'|"([^"]*)")\s*;?$/.exec(line);
-    if (!match) continue;
-    const value = match[2] !== undefined ? match[2] : match[3];
-    if (value !== '') assignments.set(match[1].toLowerCase(), value);
+    const lineEnd = lineStart + rawLine.length;
+    let statementStart = lineStart;
+    for (let index = lineStart; index < lineEnd; index++) {
+      if (command[index] === ';' && !masked[index] && !ignoredText[index]) {
+        recordStatement(command.slice(statementStart, index));
+        statementStart = index + 1;
+      }
+    }
+    recordStatement(command.slice(statementStart, lineEnd));
   }
   return assignments;
 }
 
 // 写目标 token 的 PowerShell 变量展开：只展开同一命令里赋过字面量值的变量；单引号字符串在
-// PowerShell 中不展开（保持原样），带冒号的 `$env:X` 一类引用不误匹配。
+// PowerShell 中不展开（保持原样），带冒号的 `$env:X` 一类引用不误匹配。同一变量有多个候选值时
+// 返回全部展开结果（调用方逐个作为写目标检查，fail-closed）；无展开则原样返回单元素数组。
 function expandPowerShellVariables(raw, assignments) {
-  if (assignments.size === 0 || typeof raw !== 'string') return raw;
+  if (assignments.size === 0 || typeof raw !== 'string') return [raw];
   const trimmed = raw.trim();
-  if (trimmed.startsWith("'") && trimmed.endsWith("'")) return raw;
-  return raw.replace(
-    /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*)(?![:A-Za-z0-9_]))/g,
-    (whole, braced, plain) => {
-      const value = assignments.get((braced ?? plain).toLowerCase());
-      return value === undefined ? whole : value;
-    },
-  );
+  if (trimmed.startsWith("'") && trimmed.endsWith("'")) return [raw];
+  const variableRe = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*)(?![:A-Za-z0-9_]))/g;
+  let match;
+  while ((match = variableRe.exec(raw)) !== null) {
+    const values = assignments.get((match[1] ?? match[2]).toLowerCase());
+    if (values === undefined) continue;
+    const prefix = raw.slice(0, match.index);
+    const suffix = raw.slice(match.index + match[0].length);
+    const results = [];
+    for (const value of values) {
+      for (const expandedSuffix of expandPowerShellVariables(suffix, assignments)) {
+        const candidate = prefix + value + expandedSuffix;
+        if (!results.includes(candidate)) results.push(candidate);
+      }
+    }
+    return results;
+  }
+  return [raw];
 }
 
 // 注释起点（词首 `#`）：行首，或前一字符是空白 / `; | & (`——`foo#bar` 里的不是注释。
@@ -458,9 +487,11 @@ function codexWriteTargetsFromCommand(command) {
   let assignments = new Map();
   // 目标归一化(剥引号 / 过滤空值与空设备 / 去重)——下方各模式共用,防多处口径漂移
   const addTarget = (raw) => {
-    // 先展开同命令内的 PowerShell 字面量变量，再走既有归一（变量目标与字面量目标同流判）。
-    const t = stripTargetQuotes(expandPowerShellVariables(raw, assignments)); // 去空白 / 剥引号（单一实现见 stripTargetQuotes）
-    if (t) {
+    // 先展开同命令内的 PowerShell 字面量变量（多候选逐个检查，fail-closed），再走既有归一
+    // （变量目标与字面量目标同流判）。
+    for (const expanded of expandPowerShellVariables(raw, assignments)) {
+      const t = stripTargetQuotes(expanded); // 去空白 / 剥引号（单一实现见 stripTargetQuotes）
+      if (!t) continue;
       // 空设备不是写入目标，但"是设备"取决于执行它的 shell：
       //   - `nul` 只在 Windows 是空设备（大小写不敏感）；POSIX shell 上 `>nul` 会真的
       //     创建一个名为 nul 的文件，必须照常按写入目标判定；
@@ -470,8 +501,8 @@ function codexWriteTargetsFromCommand(command) {
       const lower = t.toLowerCase();
       const isDevice =
         lower === '/dev/null' || (lower === 'nul' && process.platform === 'win32');
-      if (!isDevice && !targets.includes(t)) targets.push(t);
-    } // 去重
+      if (!isDevice && !targets.includes(t)) targets.push(t); // 去重
+    }
   };
   // 重定向符是否落在引号 / 注释 / heredoc 正文里，由**同一份**命令结构扫描回答：下方目的地型命令
   // 复用这次扫描的 masked/starts——只算一次，不复制扫描逻辑。掩码必须早于重定向规则：候选文本由该
@@ -578,9 +609,11 @@ function codexWriteTargetsFromCommand(command) {
   let m;
   while ((m = apiRe.exec(command)) !== null) {
     const isCopyMove = m[1] === 'Copy' || m[1] === 'Move';
-    let t = expandPowerShellVariables((isCopyMove ? m[3] : m[2]) || '', assignments);
-    t = t.trim().replace(/^["']|["']$/g, '');
-    if (t && t !== 'NUL' && t !== '/dev/null' && !targets.includes(t)) targets.push(t);
+    const rawTarget = (isCopyMove ? m[3] : m[2]) || '';
+    for (const expanded of expandPowerShellVariables(rawTarget, assignments)) {
+      const t = expanded.trim().replace(/^["']|["']$/g, '');
+      if (t && t !== 'NUL' && t !== '/dev/null' && !targets.includes(t)) targets.push(t);
+    }
   }
   // apply_patch heredoc 的补丁摘要行（见上方 applyPatchHeredocs）：`*** Update File: <p>` /
   // `*** Add File: <p>` / `*** Delete File: <p>` / `*** Move to: <p>` 各带一个写入目标，
@@ -619,30 +652,35 @@ async function effectiveFileTargetsFromCommand(command) {
     if (!DIRECTORY_DESTINATION_COMMANDS.has(entry.name)) continue;
     const destinationRaw = entry.namedTarget ?? entry.targetDirectory
       ?? (entry.positionals.length > 0 ? entry.positionals[entry.positionals.length - 1] : '');
-    const destination = stripTargetQuotes(expandPowerShellVariables(destinationRaw, assignments));
-    if (destination === '') continue;
+    const destinationCandidates = expandPowerShellVariables(destinationRaw, assignments)
+      .map((token) => stripTargetQuotes(token))
+      .filter((token) => token !== '');
+    if (destinationCandidates.length === 0) continue;
     const explicitDirectory = entry.namedTarget !== null || entry.targetDirectory !== null;
     // 源 = 命名源（Copy-Item -Path / -LiteralPath）+ 位置参数：显式目的地形态下所有位置参数都是源；
     // 位置形态下最后一个位置参数是目的地，其余才是源。
     const sourceTokens = explicitDirectory
       ? [...entry.namedSources, ...entry.positionals]
       : [...entry.namedSources, ...entry.positionals.slice(0, -1)];
-    const sources = sourceTokens
-      .map((token) => stripTargetQuotes(expandPowerShellVariables(token, assignments)))
-      .filter((token) => token !== '' && token !== destination);
-    if (sources.length === 0) continue;
-    let isDirectory = false;
-    try {
-      isDirectory = (await fs.stat(path.resolve(runRoot, destination))).isDirectory();
-    } catch {
-      isDirectory = false; // 不存在 / 不可读 / 非目录 ⇒ 不展开（拷贝本身会失败）
-    }
-    if (!isDirectory) continue;
-    for (const source of sources) {
-      const base = path.basename(source.replace(/[\\/]+$/u, ''));
-      if (base === '' || base === '.' || base === '..') continue;
-      const effective = path.join(destination, base);
-      if (!targets.includes(effective)) targets.push(effective);
+    const sourceCandidates = sourceTokens
+      .flatMap((token) => expandPowerShellVariables(token, assignments).map((value) => stripTargetQuotes(value)))
+      .filter((token) => token !== '');
+    for (const destination of destinationCandidates) {
+      const sources = sourceCandidates.filter((token) => token !== destination);
+      if (sources.length === 0) continue;
+      let isDirectory = false;
+      try {
+        isDirectory = (await fs.stat(path.resolve(runRoot, destination))).isDirectory();
+      } catch {
+        isDirectory = false; // 不存在 / 不可读 / 非目录 ⇒ 不展开（拷贝本身会失败）
+      }
+      if (!isDirectory) continue;
+      for (const source of sources) {
+        const base = path.basename(source.replace(/[\\/]+$/u, ''));
+        if (base === '' || base === '.' || base === '..') continue;
+        const effective = path.join(destination, base);
+        if (!targets.includes(effective)) targets.push(effective);
+      }
     }
   }
   return targets;

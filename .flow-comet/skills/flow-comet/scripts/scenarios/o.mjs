@@ -491,6 +491,123 @@ export const ENTRIES = [
       assertExit(codexAllowed, 0);
       assertNotOut(codexAllowed, '"decision":"block"');
 
+      // 变量重赋值：PowerShell 按语句顺序取值，守卫只在命令级提取写目标——
+      // 同一变量先后赋越权路径与白名单路径时，全部候选值都要逐个判（旧实现取最后赋值，整条放行）。
+      const reassignEvil = posix(path.join(dir, 'src', 'evil.mjs'));
+      const reassignOk = posix(path.join(dir, '.specs', 'ok.md'));
+      const codexReassignBlocked = runHook(['before_tool', '--platform', 'codex'], dir, {
+        session_id: 'sess-codex',
+        tool_name: 'Bash',
+        tool_input: {
+          command: [
+            "$probe = '" + reassignEvil + "'",
+            "New-Item -Path $probe -ItemType File -Value 'x'",
+            "$probe = '" + reassignOk + "'",
+            "New-Item -Path $probe -ItemType File -Value 'y'",
+          ].join('\n'),
+        },
+      });
+      assertExit(codexReassignBlocked, 0);
+      assertOut(codexReassignBlocked, '"decision":"block"');
+      assertOut(codexReassignBlocked, reassignEvil);
+      assertOut(codexReassignBlocked, '允许范围: .specs/');
+      // 正对照：重赋值前后两个目标都在白名单内 → 放行（不是见重赋值就拦）。
+      const reassignOk2 = posix(path.join(dir, '.specs', 'ok-2.md'));
+      const codexReassignAllowed = runHook(['before_tool', '--platform', 'codex'], dir, {
+        session_id: 'sess-codex',
+        tool_name: 'Bash',
+        tool_input: {
+          command: [
+            "$target = '" + reassignOk + "'",
+            "New-Item -Path $target -ItemType File -Value 'x'",
+            "$target = '" + reassignOk2 + "'",
+            "New-Item -Path $target -ItemType File -Value 'y'",
+          ].join('\n'),
+        },
+      });
+      assertExit(codexReassignAllowed, 0);
+      assertNotOut(codexReassignAllowed, '"decision":"block"');
+      // 同一行内以未引用的分号分隔语句同样按语句收集候选值（不是只认换行分段）。
+      const codexSemicolonBlocked = runHook(['before_tool', '--platform', 'codex'], dir, {
+        session_id: 'sess-codex',
+        tool_name: 'Bash',
+        tool_input: {
+          command: "$probe = '" + reassignEvil + "'; New-Item -Path $probe -ItemType File -Value 'x'; $probe = '" + reassignOk + "'; New-Item -Path $probe -ItemType File -Value 'y'",
+        },
+      });
+      assertExit(codexSemicolonBlocked, 0);
+      assertOut(codexSemicolonBlocked, '"decision":"block"');
+      assertOut(codexSemicolonBlocked, reassignEvil);
+      // 掩码内容里的同名赋值不收集：注释 / heredoc 正文 / 多行字符串里的越权赋值不得覆盖真实白名单值。
+      const maskedOk = posix(path.join(dir, '.specs', 'masked-ok.md'));
+      const maskedEvil = posix(path.join(dir, 'src', 'masked-evil.mjs'));
+      const codexCommentMasked = runHook(['before_tool', '--platform', 'codex'], dir, {
+        session_id: 'sess-codex',
+        tool_name: 'Bash',
+        tool_input: {
+          command: [
+            "$probe = '" + maskedOk + "'",
+            "# $probe = '" + maskedEvil + "'",
+            "New-Item -Path $probe -ItemType File -Value 'x'",
+          ].join('\n'),
+        },
+      });
+      assertExit(codexCommentMasked, 0);
+      assertNotOut(codexCommentMasked, '"decision":"block"');
+      const codexHeredocMasked = runHook(['before_tool', '--platform', 'codex'], dir, {
+        session_id: 'sess-codex',
+        tool_name: 'Bash',
+        tool_input: {
+          command: [
+            "$probe = '" + maskedOk + "'",
+            "cat <<'EOF'",
+            "$probe = '" + maskedEvil + "'",
+            'EOF',
+            "New-Item -Path $probe -ItemType File -Value 'x'",
+          ].join('\n'),
+        },
+      });
+      assertExit(codexHeredocMasked, 0);
+      assertNotOut(codexHeredocMasked, '"decision":"block"');
+      const codexMultilineMasked = runHook(['before_tool', '--platform', 'codex'], dir, {
+        session_id: 'sess-codex',
+        tool_name: 'Bash',
+        tool_input: {
+          command: [
+            "$probe = '" + maskedOk + "'",
+            '$doc = "',
+            "$probe = '" + maskedEvil + "'",
+            '"',
+            "New-Item -Path $probe -ItemType File -Value 'x'",
+          ].join('\n'),
+        },
+      });
+      assertExit(codexMultilineMasked, 0);
+      assertNotOut(codexMultilineMasked, '"decision":"block"');
+      // 单引号字符串在 PowerShell 里不展开变量：写目标保持字面 `$probe`，不得展开成白名单路径。
+      const codexSingleQuoted = runHook(['before_tool', '--platform', 'codex'], dir, {
+        session_id: 'sess-codex',
+        tool_name: 'Bash',
+        tool_input: {
+          command: "$probe = '" + maskedOk + "'\nNew-Item -Path '$probe' -ItemType File -Value 'x'",
+        },
+      });
+      assertExit(codexSingleQuoted, 0);
+      assertOut(codexSingleQuoted, '"decision":"block"');
+      assertOut(codexSingleQuoted, '$probe');
+      assertNotOut(codexSingleQuoted, maskedOk);
+      // `$env:` 一类带冒号的引用不按普通变量匹配：即使 `$env` 被赋值也不改写。
+      const codexEnvDrive = runHook(['before_tool', '--platform', 'codex'], dir, {
+        session_id: 'sess-codex',
+        tool_name: 'Bash',
+        tool_input: {
+          command: "$env = '" + posix(path.join(dir, '.specs', 'env-ok.md')) + "'\nNew-Item -Path $env:PROBE -ItemType File -Value 'x'",
+        },
+      });
+      assertExit(codexEnvDrive, 0);
+      assertOut(codexEnvDrive, '"decision":"block"');
+      assertNotOut(codexEnvDrive, 'env-ok.md');
+
       // 会话根在主仓的另一个会话写这棵树：那棵树是别的 change 的根，按根外拦。
       const foreign = runHook(['before_tool'], dir, { tool_name: 'Write', tool_input: { file_path: path.join(tree, 'src', 'b.mjs') } });
       assertExit(foreign, 2);

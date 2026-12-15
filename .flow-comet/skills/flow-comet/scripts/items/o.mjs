@@ -330,6 +330,121 @@ const RAW_ENTRIES = [
       assertExit(codexAllowed, 0);
       assertNotOut(codexAllowed, '"decision":"block"');
 
+      // 变量重赋值：同一变量先后赋越权路径与白名单路径，旧实现取最后赋值整条放行；
+      // 守卫不按语句位置求值，必须保留全部候选值逐个检查写目标（fail-closed）。
+      const reassignEvil = path.join(project, 'src', 'reassign-evil.mjs').split(path.sep).join('/');
+      const reassignOk = path.join(project, '.specs', 'reassign-ok.md').split(path.sep).join('/');
+      const reassignBlocked = runHook(['before_tool', '--platform', 'codex'], project, {
+        session_id: 'session-codex',
+        tool_name: 'Bash',
+        tool_input: {
+          command: [
+            "$probe = '" + reassignEvil + "'",
+            "New-Item -Path $probe -ItemType File -Value 'x'",
+            "$probe = '" + reassignOk + "'",
+            "New-Item -Path $probe -ItemType File -Value 'y'",
+          ].join('\n'),
+        },
+      });
+      assertExit(reassignBlocked, 0);
+      assertOut(reassignBlocked, '"decision":"block"');
+      assertOut(reassignBlocked, reassignEvil);
+      assertOut(reassignBlocked, '允许范围: .specs/');
+      // 正对照：重赋值前后两个目标都在白名单内 → 放行。
+      const reassignOk2 = path.join(project, '.specs', 'reassign-ok-2.md').split(path.sep).join('/');
+      const reassignAllowed = runHook(['before_tool', '--platform', 'codex'], project, {
+        session_id: 'session-codex',
+        tool_name: 'Bash',
+        tool_input: {
+          command: [
+            "$target = '" + reassignOk + "'",
+            "New-Item -Path $target -ItemType File -Value 'x'",
+            "$target = '" + reassignOk2 + "'",
+            "New-Item -Path $target -ItemType File -Value 'y'",
+          ].join('\n'),
+        },
+      });
+      assertExit(reassignAllowed, 0);
+      assertNotOut(reassignAllowed, '"decision":"block"');
+      // 同一行内以未引用的分号分隔语句同样按语句收集候选值（不是只认换行分段）。
+      const semicolonBlocked = runHook(['before_tool', '--platform', 'codex'], project, {
+        session_id: 'session-codex',
+        tool_name: 'Bash',
+        tool_input: {
+          command: "$probe = '" + reassignEvil + "'; New-Item -Path $probe -ItemType File -Value 'x'; $probe = '" + reassignOk + "'; New-Item -Path $probe -ItemType File -Value 'y'",
+        },
+      });
+      assertExit(semicolonBlocked, 0);
+      assertOut(semicolonBlocked, '"decision":"block"');
+      assertOut(semicolonBlocked, reassignEvil);
+      // 掩码内容里的同名赋值不收集（注释 / heredoc 正文 / 多行字符串）与单引号不展开语义。
+      const maskedOk = path.join(project, '.specs', 'masked-ok.md').split(path.sep).join('/');
+      const maskedEvil = path.join(project, 'src', 'masked-evil.mjs').split(path.sep).join('/');
+      const commentMasked = runHook(['before_tool', '--platform', 'codex'], project, {
+        session_id: 'session-codex',
+        tool_name: 'Bash',
+        tool_input: {
+          command: [
+            "$probe = '" + maskedOk + "'",
+            "# $probe = '" + maskedEvil + "'",
+            "New-Item -Path $probe -ItemType File -Value 'x'",
+          ].join('\n'),
+        },
+      });
+      assertExit(commentMasked, 0);
+      assertNotOut(commentMasked, '"decision":"block"');
+      const heredocMasked = runHook(['before_tool', '--platform', 'codex'], project, {
+        session_id: 'session-codex',
+        tool_name: 'Bash',
+        tool_input: {
+          command: [
+            "$probe = '" + maskedOk + "'",
+            "cat <<'EOF'",
+            "$probe = '" + maskedEvil + "'",
+            'EOF',
+            "New-Item -Path $probe -ItemType File -Value 'x'",
+          ].join('\n'),
+        },
+      });
+      assertExit(heredocMasked, 0);
+      assertNotOut(heredocMasked, '"decision":"block"');
+      const multilineMasked = runHook(['before_tool', '--platform', 'codex'], project, {
+        session_id: 'session-codex',
+        tool_name: 'Bash',
+        tool_input: {
+          command: [
+            "$probe = '" + maskedOk + "'",
+            '$doc = "',
+            "$probe = '" + maskedEvil + "'",
+            '"',
+            "New-Item -Path $probe -ItemType File -Value 'x'",
+          ].join('\n'),
+        },
+      });
+      assertExit(multilineMasked, 0);
+      assertNotOut(multilineMasked, '"decision":"block"');
+      const singleQuoted = runHook(['before_tool', '--platform', 'codex'], project, {
+        session_id: 'session-codex',
+        tool_name: 'Bash',
+        tool_input: {
+          command: "$probe = '" + maskedOk + "'\nNew-Item -Path '$probe' -ItemType File -Value 'x'",
+        },
+      });
+      assertExit(singleQuoted, 0);
+      assertOut(singleQuoted, '"decision":"block"');
+      assertOut(singleQuoted, '$probe');
+      assertNotOut(singleQuoted, maskedOk);
+      const envDrive = runHook(['before_tool', '--platform', 'codex'], project, {
+        session_id: 'session-codex',
+        tool_name: 'Bash',
+        tool_input: {
+          command: "$env = '" + path.join(project, '.specs', 'env-ok.md').split(path.sep).join('/') + "'\nNew-Item -Path $env:PROBE -ItemType File -Value 'x'",
+        },
+      });
+      assertExit(envDrive, 0);
+      assertOut(envDrive, '"decision":"block"');
+      assertNotOut(envDrive, 'env-ok.md');
+
       declare('session-b', claimRecord({ root: tree, phase: 'tree', expiresAt: new Date(Date.now() - 60000).toISOString() }));
       const expired = runHookGuard(project, { tool_name: 'Write', tool_input: { file_path: treeWrite }, session_id: 'session-b' });
       assertExit(expired, 2);
