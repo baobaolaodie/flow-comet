@@ -1500,6 +1500,38 @@ export const ENTRIES = [
       assertExit(res2, 0);
       assertNotOut(res2, '越权委托');
       assertOut(res2, 'ALL CHECKS PASSED');
+      // ③ archive→execute 受控重入重置 completedNodes（前驱交集不含 sibling subagent-execute）：
+      // 证据在场 + 本 change 有更早的 subagent-execute 出口审计 + 其后有 reentry-applied → 委托已满足，放行
+      const exitSa = { event: 'exit-applied', node: 'subagent-execute', change: CHANGE_ID, at: '2026-09-20T00:00:00.000Z' };
+      const reentryAfter = { event: 'reentry-applied', change: CHANGE_ID, to: 'execute', at: '2026-09-21T00:00:00.000Z' };
+      st.completedNodes = ['open', 'design', 'plan'];
+      st.history = [exitSa, reentryAfter];
+      writeState(dir, st);
+      const resReentry = runGuard(['exit', 'execute'], dir);
+      assertExit(resReentry, 0);
+      assertNotOut(resReentry, '越权委托');
+      assertOut(resReentry, 'ALL CHECKS PASSED');
+      // ④ 同构造但无更早的 subagent-execute 出口审计（仅 reentry-applied）→ 仍 BLOCKED
+      st.history = [reentryAfter];
+      writeState(dir, st);
+      const resNoExit = runGuard(['exit', 'execute'], dir);
+      assertExit(resNoExit, 1);
+      assertOut(resNoExit, '越权委托');
+      // ⑤ 同构造但 reentry-applied 早于 exit-applied（其后无重入重置）→ 仍 BLOCKED
+      st.history = [reentryAfter, exitSa];
+      writeState(dir, st);
+      const resReentryBeforeExit = runGuard(['exit', 'execute'], dir);
+      assertExit(resReentryBeforeExit, 1);
+      assertOut(resReentryBeforeExit, '越权委托');
+      // ⑥ 审计事件属于其它 change（非本 change）→ 不满足本 change 的委托前提，仍 BLOCKED
+      st.history = [
+        { ...exitSa, change: 'other-change' },
+        { ...reentryAfter, change: 'other-change' },
+      ];
+      writeState(dir, st);
+      const resOtherChange = runGuard(['exit', 'execute'], dir);
+      assertExit(resOtherChange, 1);
+      assertOut(resOtherChange, '越权委托');
     },
   },
 
@@ -1531,6 +1563,28 @@ export const ENTRIES = [
       const res2 = runGuard(['exit', 'verify'], dir);
       assertExit(res2, 0);
       assertNotOut(res2, '越权委托');
+      // ③ 同 execute 侧重入放行判据（verify 兜底同步）：completedNodes 被重入重置 + 本 change 有更早的
+      // subagent-execute 出口审计 + 其后有 reentry-applied + evidence 在场 → 放行
+      const exitSa = { event: 'exit-applied', node: 'subagent-execute', change: CHANGE_ID, at: '2026-09-20T00:00:00.000Z' };
+      const reentryAfter = { event: 'reentry-applied', change: CHANGE_ID, to: 'execute', at: '2026-09-21T00:00:00.000Z' };
+      st.completedNodes = ['open', 'design', 'plan', 'execute', 'review'];
+      st.history = [exitSa, reentryAfter];
+      writeState(dir, st);
+      const resReentry = runGuard(['exit', 'verify'], dir);
+      assertExit(resReentry, 0);
+      assertNotOut(resReentry, '越权委托');
+      // ④ 无更早 exit-applied → 仍 BLOCKED 兜底
+      st.history = [reentryAfter];
+      writeState(dir, st);
+      const resNoExit = runGuard(['exit', 'verify'], dir);
+      assertExit(resNoExit, 1);
+      assertOut(resNoExit, '越权委托');
+      // ⑤ reentry-applied 早于 exit-applied（其后无重入）→ 仍 BLOCKED 兜底
+      st.history = [reentryAfter, exitSa];
+      writeState(dir, st);
+      const resReentryBeforeExit = runGuard(['exit', 'verify'], dir);
+      assertExit(resReentryBeforeExit, 1);
+      assertOut(resReentryBeforeExit, '越权委托');
     },
   },
 
@@ -2442,6 +2496,24 @@ export const ENTRIES = [
       const res = runGuard(['exit', 'execute'], dir);
       assertExit(res, 1);
       assertOut(res, '越权');
+
+      // 受控重入重置 completedNodes（前驱交集不含 sibling subagent-execute）：本 change 更早 exit 过
+      // subagent-execute + 其后有 reentry-applied + evidence 在场 → 放行；缺更早出口审计 → 仍 BLOCKED
+      const reentryHistory = [
+        { event: 'exit-applied', node: 'subagent-execute', change: CHANGE_ID, at: '2026-09-20T00:00:00.000Z' },
+        { event: 'reentry-applied', change: CHANGE_ID, to: 'execute', at: '2026-09-21T00:00:00.000Z' },
+      ];
+      st2.completedNodes = ['open', 'design', 'plan'];
+      st2.history = reentryHistory;
+      writeState(dir, st2);
+      const resReentry = runGuard(['exit', 'execute'], dir);
+      assertExit(resReentry, 0);
+      assertNotOut(resReentry, '越权');
+      st2.history = [reentryHistory[1]];
+      writeState(dir, st2);
+      const resReentryNoExit = runGuard(['exit', 'execute'], dir);
+      assertExit(resReentryNoExit, 1);
+      assertOut(resReentryNoExit, '越权');
 
       // ===== M-02 request 时刻归属门禁（AC-1/AC-2/AC-3 的 L1 面）=====
       // 夹具前提：新 change 驻留 execute + 本节点技能声明标记在场（否则先被技能声明门 BLOCK，

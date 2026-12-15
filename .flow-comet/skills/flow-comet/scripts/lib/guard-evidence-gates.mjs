@@ -274,6 +274,28 @@ export async function runSummarySectionsGate({ node, state }) {
   }
 }
 
+// 重入重置后的委托满足判据（KI-10 双出口共用）：completedNodes 缺 subagent-execute 时，仅当
+// ① evidence['subagent-execute'] 在场（真委托过）、② history 含本 change 更早的 subagent-execute
+// exit-applied 事件、③ 该事件之后有本 change 的 reentry-applied 事件（证明 completedNodes 被重入
+// 重置为前驱交集）三者同时成立才豁免。正常流程（handoff 在场但节点未 exit）或缺少任一审计事件
+// 仍按越权委托拦截；takeoverApproved / direct 豁免与本判据无关、保持原样。
+function reentryResetDelegationSatisfied(state) {
+  if (!state.evidence || state.evidence['subagent-execute'] == null) return false;
+  const activeChange = state.activeChange;
+  if (typeof activeChange !== 'string' || activeChange === '') return false;
+  const history = Array.isArray(state.history) ? state.history : [];
+  let sawSubagentExit = false;
+  for (const event of history) {
+    if (!event || event.change !== activeChange) continue;
+    if (event.event === 'exit-applied' && event.node === 'subagent-execute') {
+      sawSubagentExit = true;
+    } else if (event.event === 'reentry-applied' && sawSubagentExit) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // execute 出口门禁：空退出豁免活性（收窄）+ 串行 pending 拦截 + done 任务 SUMMARY 完整性 +
 // 越俎代庖检测 + 越权委托检测。返回 { exempt }——豁免活性（仅全并行 change 且显式豁免时成立），
 // 由产物门禁消费（含串行任务时豁免不生效，产物/摘要校验照常执行）。
@@ -366,16 +388,19 @@ export async function runExecuteExitGate({ protocol, node, state, emptyExitAppro
     }
 
     // 越权委托检测（execute 出口第一道）——TASK 有 parallel done 任务 + completedNodes 无
-    // subagent-execute + 非 direct 模式 + 协议含 subagent-execute 节点 → WARN 渐进（[P] 任务应由
+    // subagent-execute + 非 direct 模式 + 协议含 subagent-execute 节点 → BLOCKED（[P] 任务应由
     // subagent-execute 节点委托——execute 阶段完成 [P] 是越权委托痕迹；handoff 记录存在但节点未
-    // exit——真实项目端到端验证实证）
+    // exit——真实项目端到端验证实证）。受控重入（archive → execute）会把 completedNodes 重置为
+    // 前驱交集，而 subagent-execute 是 execute 的 sibling、不在交集里；仅当证据在场且历史证明本
+    // change 曾 exit subagent-execute 且其后发生过 reentry-applied（重置由重入造成）时豁免。
     const ki10ParallelDone = tasks.filter(t => t.parallel && t.status === 'done').map(t => t.id);
     const ki10ProtocolHasSubagent = (protocol.nodes ?? []).some(n => n.id === 'subagent-execute');
     if (ki10ParallelDone.length > 0
         && !(state.completedNodes ?? []).includes('subagent-execute')
         && (state.executionMode ?? 'subagent') !== 'direct'
         && !takeoverApproved
-        && ki10ProtocolHasSubagent) {
+        && ki10ProtocolHasSubagent
+        && !reentryResetDelegationSatisfied(state)) {
       console.error('BLOCKED: TASK 有 parallel done 任务（' + ki10ParallelDone.join(', ')
         + '）但 subagent-execute 节点未 exit——[P] 任务须由 subagent-execute 节点委托（execute 阶段越权委托）');
       console.error('恢复: 经 subagent-execute 节点完成委托后再 exit;或说明越权委托原因');
@@ -460,8 +485,8 @@ export async function runVerifyExitGate({ protocol, node, state }) {
   // change 新旧分级（见 runAcCoverageGate）。
   await runAcCoverageGate({ node, state });
   // 越权委托兜底检测（verify 出口）——同 execute 出口的判定（TASK parallel done + completedNodes
-  // 无 subagent-execute + 非 direct + 协议含 subagent-execute 节点），verify 时仍未 exit → WARN
-  // 兜底（execute 出口未拦截的提示）
+  // 无 subagent-execute + 非 direct + 协议含 subagent-execute 节点 + 非重入重置豁免），verify 时
+  // 仍未 exit → BLOCKED 兜底（execute 出口未拦截的提示）
   try {
     const ki9TaskText = await fs.readFile(path.join(runRoot, '.specs', state.activeChange ?? '', 'TASK.md'), 'utf8');
     const ki9TaskBlocks = extractTaskBlocks(ki9TaskText);
@@ -476,7 +501,8 @@ export async function runVerifyExitGate({ protocol, node, state }) {
         && !(state.completedNodes ?? []).includes('subagent-execute')
         && (state.executionMode ?? 'subagent') !== 'direct'
         && !ki9TakeoverApproved
-        && ki9ProtocolHasSubagent) {
+        && ki9ProtocolHasSubagent
+        && !reentryResetDelegationSatisfied(state)) {
       console.error('BLOCKED: TASK 有 parallel done 任务（' + ki9ParallelDone.join(', ')
         + '）但 subagent-execute 节点未 exit——[P] 任务须由 subagent-execute 节点委托（verify 兜底拦截）');
       console.error('恢复: 经 subagent-execute 节点完成委托后再 exit;或说明越权委托原因');
