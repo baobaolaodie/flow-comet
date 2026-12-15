@@ -81,6 +81,7 @@ const RAW_ENTRIES = [
       assertOut(created.res, 'CREATE: ' + CHANGE_ID + '（created）');
       assertOut(created.res, 'BRANCH: change/' + CHANGE_ID);
       assertOut(created.res, 'INSTALL: ok');
+      assertNotOut(created.res, 'INSTALL WARN:');
       assertOut(created.res, 'SEED: 1 带进并带回');
       assertOut(created.res, 'INIT: cwd=' + created.treePath);
       assertTrue(created.res.output.includes('--branch-prefix change/'), '建树输出的 init 命令缺同源分支前缀：\n' + created.res.output);
@@ -134,6 +135,18 @@ const RAW_ENTRIES = [
       assertOut(removed, 'BRANCH: change/' + CHANGE_ID + '（保留：true）');
       assertTrue(!fs.existsSync(created.treePath), '确认后树目录仍在');
       assertTrue(gitRun(project, ['branch', '--list', 'change/' + CHANGE_ID]).includes('change/' + CHANGE_ID), '删树后分支未保留');
+
+      // 第二棵真实 worktree：安装器输出小写 warn 时，建树 CLI 必须真实打印 `INSTALL WARN:` 行
+      // （端到端锚 printCreated 的输出，不只停在收集器 collectInstallWarnings）。
+      const warnedProject = path.join(dir, 'warned-project');
+      writeTreeProject(warnedProject);
+      fs.appendFileSync(path.join(warnedProject, 'scripts', 'prepare-env.mjs'), "\nconsole.log('warn: template drift');\n", 'utf8');
+      commitAll(warnedProject, 'warn-installer');
+      const warnedCreated = createChangeTree(warnedProject);
+      assertExit(warnedCreated.res, 0);
+      assertOut(warnedCreated.res, 'INSTALL: ok');
+      assertOut(warnedCreated.res, 'INSTALL WARN: warn: template drift');
+      assertTrue(fs.existsSync(warnedCreated.treePath), '带告警的安装器仍应建出真实工作树');
     },
   },
 

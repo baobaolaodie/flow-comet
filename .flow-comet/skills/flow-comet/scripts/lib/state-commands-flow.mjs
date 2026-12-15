@@ -807,7 +807,7 @@ export async function printCloseOutLines(options = {}) {
       const skillRoot = typeof platform === 'string' ? platformSkillRoot(mainRoot, platform) : null;
       const handbackScripts = skillRoot === null ? scriptsDir : path.join(skillRoot, 'scripts');
       // 树里跑完命令就删树，且脚本路径是主仓相对形态：cwd 必须写明在主仓根，否则照抄会在树里找脚本。
-      // 清单类别由收尾实现派生（checklistCategoryLabels），这里不另抄一份类别文案。
+      // 清单类别与顺序由收尾实现派生（checklistCategoryLabels 取清单行序），这里不另抄一份类别文案或顺序。
       produced.push('CLOSE-OUT: 收尾清单' + (tree.isTree ? '（在主仓根执行）' : '') + '由 ' + scriptCommand({
         scriptsDir: handbackScripts,
         runRoot: mainRoot,

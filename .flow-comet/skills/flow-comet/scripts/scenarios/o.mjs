@@ -1693,6 +1693,28 @@ export const ENTRIES = [
       assertTrue(entryArchive.output.includes('change-handback.mjs'), '收尾提示应给出交接脚本');
       assertTrue(entryArchive.output.includes('删树要你确认后执行'), '收尾提示应要求删树前确认');
       assertTrue(entryArchive.output.includes('--yes'), '删树命令应带显式确认');
+      // 收尾提示的类目顺序必须由清单行序派生（单一来源）：从真实守卫输出取提示里的类别列表，
+      // 再按 renderChecklistLines 实际渲染的行序推出期望顺序——任何一侧单独重排都会在这里露出不一致。
+      const closeOutLine = entryArchive.output.split(/\r?\n/).find((line) => line.startsWith('CLOSE-OUT: 收尾清单')) ?? '';
+      const closeOutAt = closeOutLine.lastIndexOf('输出（');
+      const closeOutCategories = closeOutAt < 0 ? [] : closeOutLine.slice(closeOutAt + '输出（'.length, -1).split(' / ');
+      const categoryRowLabels = [
+        ['COPY:', '搬回'],
+        ['BACKUP:', '备份与校验和'],
+        ['GIT STATUS(tree):', 'git status'],
+        ['MAPPING:', '编号映射'],
+        ['CONFLICTS:', '冲突处置'],
+        ['ARCHIVE KI:', '归档遗留清单未改'],
+      ];
+      const renderedChecklist = renderChecklistLines(buildChecklist({ changeId: 'demo', mainRoot: dir }));
+      const checklistRows = categoryRowLabels.map(([prefix, label]) => ({
+        index: renderedChecklist.findIndex((line) => line.trim().startsWith(prefix)),
+        label,
+      }));
+      assertTrue(checklistRows.every((row) => row.index >= 0), '收尾清单应含全部类别行：' + JSON.stringify(renderedChecklist));
+      const checklistRowOrder = checklistRows.sort((left, right) => left.index - right.index).map((row) => row.label);
+      assertTrue(JSON.stringify(closeOutCategories) === JSON.stringify(checklistRowOrder),
+        'CLOSE-OUT 提示的类目顺序应与收尾清单行序一致：提示 ' + closeOutCategories.join(' / ') + '；清单 ' + checklistRowOrder.join(' / '));
       // 提示不改门禁结论：加备份与阈值环境变量后，同一入口的退出码不变。
       for (let index = 7; index <= 9; index += 1) {
         writeFile(tree, '.specs/backups/2026020' + (index - 6) + '-000000-demo-handback/meta.json', '{}');

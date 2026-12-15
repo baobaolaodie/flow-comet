@@ -1845,24 +1845,73 @@ export function buildChecklist(result = {}) {
   };
 }
 
-// 收尾清单的类别（顺序 = renderChecklistLines 的行序）：key 是 buildChecklist 的字段名，
-// label 是引擎 CLOSE-OUT 提示语里那一段。类别文案只在这里声明一次，提示语由它拼出——
-// 若提示语自己再数一遍类别，加一段只会改渲染、漏改提示语，两处文案从此各说各的。
-const CHECKLIST_CATEGORY_LABELS = {
-  copiedBack: '搬回',
-  backup: '备份与校验和',
-  gitStatus: 'git status',
-  mapping: '编号映射',
-  conflicts: '冲突处置',
-  archivedKi: '归档遗留清单未改',
-};
+// 收尾清单的类别行（唯一顺序源）：key 是 buildChecklist 的字段名，label 是引擎 CLOSE-OUT
+// 提示语里那一段，render 产出该行的清单文本。清单渲染与提示语类别都按这张表的行序走——
+// 行序只声明一次，重排清单时提示语顺序随之变化，两处不再各自维护一份类别顺序。
+const CHECKLIST_CATEGORY_ROWS = [
+  {
+    key: 'copiedBack',
+    label: '搬回',
+    render: (checklist) => {
+      const copiedBack = Array.isArray(checklist.copiedBack) ? checklist.copiedBack : [];
+      return ['  COPY: ' + (copiedBack.length === 0 ? '无' : copiedBack.length + ' 个文件：' + previewList(copiedBack.map((row) => row.rel)))];
+    },
+  },
+  {
+    key: 'backup',
+    label: '备份与校验和',
+    render: (checklist) => {
+      if (checklist.backup === null) return ['  BACKUP: 无'];
+      return [
+        '  BACKUP: ' + checklist.backup.dir,
+        '  BACKUP SHA256: ' + String(checklist.backup.checksumsSha) + '（' + String(checklist.backup.fileCount) + ' 个文件校验和，已复算）',
+        '  BACKUP KEEP: 不自动删除；确认不再需要后由用户自己删（或按数量 / 体积阈值提示清理）',
+      ];
+    },
+  },
+  {
+    key: 'gitStatus',
+    label: 'git status',
+    render: (checklist) => {
+      const gitTree = checklist.gitStatus.tree ?? [];
+      return ['  GIT STATUS(tree): ' + (gitTree.length === 0 ? 'clean' : previewList(gitTree, 12))];
+    },
+  },
+  {
+    key: 'mapping',
+    label: '编号映射',
+    render: (checklist) => {
+      const mapping = Array.isArray(checklist.mapping) ? checklist.mapping : [];
+      return ['  MAPPING: ' + (mapping.length === 0 ? '无（树里没有新增条目）' : mapping.map((row) => row.old + ' -> ' + row.new).join('、'))];
+    },
+  },
+  {
+    key: 'conflicts',
+    label: '冲突处置',
+    render: (checklist) => {
+      const conflicts = Array.isArray(checklist.conflicts) ? checklist.conflicts : [];
+      return ['  CONFLICTS: ' + (conflicts.length === 0 ? '无' : previewList(conflicts.map((row) => row.rel)))];
+    },
+  },
+  {
+    key: 'archivedKi',
+    label: '归档遗留清单未改',
+    render: (checklist) => {
+      const ki = checklist.archivedKi;
+      return ['  ARCHIVE KI: ' + (ki === null || ki.after === null
+        ? '归档目录里没有遗留清单'
+        : (ki.unchanged ? '未改（sha256 ' + String(ki.after) + '）' : '已变（不应发生）：' + String(ki.before) + ' -> ' + String(ki.after)))];
+    },
+  },
+];
 
 // 提示语消费的类别标签：键必须仍是清单的字段（改名即抛错，不静默少一段、也不多说一段）。
+// 顺序直接取行表，与 renderChecklistLines 的行序同源。
 export function checklistCategoryLabels() {
   const known = new Set(Object.keys(buildChecklist()));
-  const stale = Object.keys(CHECKLIST_CATEGORY_LABELS).filter((key) => !known.has(key));
+  const stale = CHECKLIST_CATEGORY_ROWS.map((row) => row.key).filter((key) => !known.has(key));
   if (stale.length > 0) throw new Error('收尾清单已没有这些类别：' + stale.join('、'));
-  return Object.values(CHECKLIST_CATEGORY_LABELS);
+  return CHECKLIST_CATEGORY_ROWS.map((row) => row.label);
 }
 
 function previewList(items, limit = 8) {
@@ -1873,25 +1922,7 @@ function previewList(items, limit = 8) {
 
 export function renderChecklistLines(checklist = {}) {
   const lines = ['CHECKLIST:'];
-  const copiedBack = Array.isArray(checklist.copiedBack) ? checklist.copiedBack : [];
-  lines.push('  COPY: ' + (copiedBack.length === 0 ? '无' : copiedBack.length + ' 个文件：' + previewList(copiedBack.map((row) => row.rel))));
-  if (checklist.backup === null) {
-    lines.push('  BACKUP: 无');
-  } else {
-    lines.push('  BACKUP: ' + checklist.backup.dir);
-    lines.push('  BACKUP SHA256: ' + String(checklist.backup.checksumsSha) + '（' + String(checklist.backup.fileCount) + ' 个文件校验和，已复算）');
-    lines.push('  BACKUP KEEP: 不自动删除；确认不再需要后由用户自己删（或按数量 / 体积阈值提示清理）');
-  }
-  const gitTree = checklist.gitStatus.tree ?? [];
-  lines.push('  GIT STATUS(tree): ' + (gitTree.length === 0 ? 'clean' : previewList(gitTree, 12)));
-  const mapping = Array.isArray(checklist.mapping) ? checklist.mapping : [];
-  lines.push('  MAPPING: ' + (mapping.length === 0 ? '无（树里没有新增条目）' : mapping.map((row) => row.old + ' -> ' + row.new).join('、')));
-  const conflicts = Array.isArray(checklist.conflicts) ? checklist.conflicts : [];
-  lines.push('  CONFLICTS: ' + (conflicts.length === 0 ? '无' : previewList(conflicts.map((row) => row.rel))));
-  const ki = checklist.archivedKi;
-  lines.push('  ARCHIVE KI: ' + (ki === null || ki.after === null
-    ? '归档目录里没有遗留清单'
-    : (ki.unchanged ? '未改（sha256 ' + String(ki.after) + '）' : '已变（不应发生）：' + String(ki.before) + ' -> ' + String(ki.after))));
+  for (const row of CHECKLIST_CATEGORY_ROWS) lines.push(...row.render(checklist));
   return lines;
 }
 
