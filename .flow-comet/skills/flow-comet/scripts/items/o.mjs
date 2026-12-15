@@ -662,8 +662,9 @@ const RAW_ENTRIES = [
         && churnOnceContext.includes('**树决策**: 树内容'),
       '写前被改一次应重算，外部改动与收尾改动都落盘：\n' + churnOnceContext);
 
-      // ② always：每次尝试前都被改 → 停在 main-file-churning，报文点名被反复改的文件并给恢复指引；
-      // 主仓文件只保留外部写者的追加，不得被收尾写坏或半写。
+      // ② always：每次尝试前都被改 → 重试有限次后停在 main-file-churning，报文点名被反复改的文件并给
+      // 恢复指引；主仓文件只保留外部写者的追加，不得被收尾写坏或半写。重试预算由生产常量决定，此处
+      // 不写死次数：至少两轮尝试（证明写前护栏确有重算重试），每次尝试都留下外部写者追加。
       const churnAlways = writeHandbackScenario(path.join(dir, 'churn-always'));
       const churnAlwaysContextFile = path.join(churnAlways.main, '.specs', 'CONTEXT.md');
       const churnAlwaysRun = runCli(HANDBACK_SCRIPT, ['run', churnAlways.change, '--root', churnAlways.main], churnAlways.main, {
@@ -675,10 +676,11 @@ const RAW_ENTRIES = [
       assertOut(churnAlwaysRun, 'RECOVERY: 等另一个写者停下来');
       assertOut(churnAlwaysRun, 'RECOVERY: 重跑会复用已完成的备份与归档复制');
       const churnAlwaysContext = readText(churnAlwaysContextFile);
+      const churnAlwaysAppends = churnAlwaysContext.split('- 外部写者（测试接缝）').length - 1;
       assertTrue(churnAlwaysContext.startsWith(HANDBACK_CONTEXT_BASE),
         '停手时主仓 CONTEXT 应保留原始内容（未被写坏）：\n' + churnAlwaysContext);
-      assertTrue(churnAlwaysContext.split('- 外部写者（测试接缝）').length - 1 === 3,
-        '反复被改停手时应只留下外部写者每次尝试的追加（3 条）：\n' + churnAlwaysContext);
+      assertTrue(churnAlwaysAppends >= 2,
+        '反复被改停手前应至少经历两轮重试且每次尝试都留下外部写者追加（实际 ' + String(churnAlwaysAppends) + ' 条）：\n' + churnAlwaysContext);
       assertTrue(!churnAlwaysContext.includes('treeterm') && !churnAlwaysContext.includes('树决策'),
         '停手时不得把树里的内容写进主仓 CONTEXT：\n' + churnAlwaysContext);
 
@@ -689,8 +691,8 @@ const RAW_ENTRIES = [
       assertExit(churnRecoveredRun, 0);
       assertOut(churnRecoveredRun, 'HANDBACK: ' + churnAlways.change + '（completed）');
       const churnRecoveredContext = readText(churnAlwaysContextFile);
-      assertTrue(churnRecoveredContext.split('- 外部写者（测试接缝）').length - 1 === 3,
-        '清掉环境变量后重跑不应再追加外部写者内容：\n' + churnRecoveredContext);
+      assertTrue(churnRecoveredContext.split('- 外部写者（测试接缝）').length - 1 === churnAlwaysAppends,
+        '清掉环境变量后重跑不应再追加外部写者内容（停手时 ' + String(churnAlwaysAppends) + ' 条）：\n' + churnRecoveredContext);
       assertTrue(churnRecoveredContext.includes('| treeterm | 树术语 |') && churnRecoveredContext.includes('**树决策**: 树内容'),
         '重跑应把树侧改动写入主仓：\n' + churnRecoveredContext);
       const churnRecoveredLessons = readText(path.join(churnAlways.main, '.specs', 'LESSONS.md'));

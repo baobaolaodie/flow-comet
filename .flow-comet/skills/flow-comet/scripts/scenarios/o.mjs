@@ -1922,6 +1922,25 @@ export const ENTRIES = [
       const result2 = await runArchiveBranchMergeGate({ node: { id: 'archive' }, state: { branchMode: false, activeChange: 'demo' } });
       assertTrue(result === undefined && result2 === undefined, '非归档节点 / 未开分支模式时门应直接返回');
       assertTrue(process.exitCode === before, '分支门的 WARN 语义不得改退出码');
+      // entry archive 分支校验拿不到分支（git 不在 PATH）时不得静默跳过：显式 WARN 点名成因
+      // （ENOENT）与会话外核对指引，且保持非阻断语义（entry 照常通过）。
+      writeState(dir, {
+        activeChange: 'ch',
+        currentNode: 'archive',
+        completedNodes: [],
+        evidence: {},
+        verifyFailures: 0,
+        executionMode: 'subagent',
+        directOverride: false,
+        enteredNodes: ['archive'],
+        branchMode: true,
+      });
+      const entryNoGit = runGuard(['entry', 'archive'], dir, { PATH: path.dirname(process.execPath) });
+      assertExit(entryNoGit, 0);
+      assertOut(entryNoGit, 'WARN: 归档分支校验跳过——无法读取当前分支');
+      assertOut(entryNoGit, 'ENOENT');
+      assertOut(entryNoGit, '请在会话外核对当前分支为 change/ch');
+      assertOut(entryNoGit, 'ENTRY OK: archive');
       // 受限沙箱（Windows ACL 令牌下 libuv 管道 stdio 被拒 EPERM）→ 文件型 stdio 回退：输出与普通调用一致。
       const repo = path.join(dir, 'git-capture');
       fs.mkdirSync(repo, { recursive: true });

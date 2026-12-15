@@ -1532,6 +1532,16 @@ export const ENTRIES = [
       const resOtherChange = runGuard(['exit', 'execute'], dir);
       assertExit(resOtherChange, 1);
       assertOut(resOtherChange, '越权委托');
+      // ⑦ 同构造（重入历史 + 重置后的 completedNodes）但 evidence['subagent-execute'] 缺失 →
+      // 历史审计事件不得替代委托证据：仍 BLOCKED（证据缺席先由越俎代庖门拦截，exit 1）
+      delete st.evidence['subagent-execute'];
+      st.completedNodes = ['open', 'design', 'plan'];
+      st.history = [exitSa, reentryAfter];
+      writeState(dir, st);
+      const resNoEvidence = runGuard(['exit', 'execute'], dir);
+      assertExit(resNoEvidence, 1);
+      assertOut(resNoEvidence, 'BLOCKED');
+      assertOut(resNoEvidence, '越俎代庖');
     },
   },
 
@@ -1585,6 +1595,16 @@ export const ENTRIES = [
       const resReentryBeforeExit = runGuard(['exit', 'verify'], dir);
       assertExit(resReentryBeforeExit, 1);
       assertOut(resReentryBeforeExit, '越权委托');
+      // ⑥ 同构造（重入历史 + 重置后的 completedNodes）但 evidence['subagent-execute'] 缺失 →
+      // 历史审计事件不得替代委托证据：仍 BLOCKED 越权委托
+      delete st.evidence['subagent-execute'];
+      st.completedNodes = ['open', 'design', 'plan', 'execute', 'review'];
+      st.history = [exitSa, reentryAfter];
+      writeState(dir, st);
+      const resNoEvidence = runGuard(['exit', 'verify'], dir);
+      assertExit(resNoEvidence, 1);
+      assertOut(resNoEvidence, 'BLOCKED');
+      assertOut(resNoEvidence, '越权委托');
     },
   },
 
