@@ -28,6 +28,7 @@ import {
 } from '../route-node.mjs';
 import { taskOpeningAttrs, taskBlocks as extractTaskBlocks } from '../task-parsing.mjs';
 import { runRoot, fileExists, writeJson } from './guard-state-io.mjs';
+import { runGitCapture } from './state-commands-flow.mjs';
 import {
   TEMPLATE_FALLBACK_SECTION_PATTERNS,
   buildSkeleton,
@@ -666,19 +667,22 @@ export async function runEntryGates({ protocol, node, state, file }) {
     await writeJson(file, state);
   }
   // entry archive 分支校验（新模式 branchMode=true）——归档必须在 change/<activeChange> 分支上进行；
-  // 旧模式（无 branchMode 字段 / 非 git 仓库 / git 不可用）跳过，向后兼容。
+  // 旧模式（无 branchMode 字段 / 非 git 仓库）跳过，向后兼容；branchMode=true 却拿不到分支时
+  // 不再静默跳过，显式 WARN 点名成因（git 调用走 runGitCapture：受限沙箱下自动文件型 stdio 回退）。
   if (node.id === 'archive' && state.branchMode === true && state.activeChange) {
-    const { execFileSync } = await import('child_process');
     try {
-      const branch = String(execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: runRoot, stdio: 'pipe', encoding: 'utf8' })).trim();
+      const branch = runGitCapture(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: runRoot }).trim();
       // 归档分支前缀用 state.branchPrefix（缺省 'change/'，适配仓库自身规范）
       const archivePrefix = state.branchPrefix ?? 'change/';
       if (branch !== archivePrefix + state.activeChange) {
         console.error('BLOCKED: 归档必须在 ' + archivePrefix + state.activeChange + ' 分支上进行（当前: ' + branch + '）');
         process.exit(1);
       }
-    } catch {
-      // git 不可用 → 跳过分支校验（旧模式兼容）
+    } catch (error) {
+      // 读不到分支 → 显式告警（不 BLOCK，保持旧兼容语义；但不能把「读不到」当成「无分支」静默放过）。
+      const cause = error && error.message ? String(error.message).split('\n')[0] : String(error);
+      console.error('WARN: 归档分支校验跳过——无法读取当前分支（' + cause + '）；请在会话外核对当前分支为 '
+        + (state.branchPrefix ?? 'change/') + state.activeChange);
     }
   }
   // 并行冲突检测——subagent-execute 委托前校验 wave 内 parallel 任务 write_files 无交集
@@ -692,13 +696,11 @@ export async function runEntryGates({ protocol, node, state, file }) {
   }
   // 委托前工件 commit 检查——worktree isolation 子代理看不到未提交工件（WARN 不 BLOCKED）
   if (EXECUTE_FAMILY_NODE_IDS.has(node.id) && state.activeChange) {
-    const { execFileSync } = await import('child_process');
     try {
-      execFileSync('git', ['rev-parse', '--is-inside-work-tree'], { cwd: runRoot, stdio: 'pipe' });
-      const statusOut = execFileSync(
-        'git',
+      runGitCapture(['rev-parse', '--is-inside-work-tree'], { cwd: runRoot });
+      const statusOut = runGitCapture(
         ['status', '--porcelain', '--', path.posix.join('.specs', state.activeChange) + '/'],
-        { cwd: runRoot, stdio: 'pipe', encoding: 'utf8' },
+        { cwd: runRoot },
       );
       if (String(statusOut).trim() !== '') {
         console.error('WORKTREE WARN: .specs/' + state.activeChange + '/ 有未提交工件，worktree isolation 子代理将看不到它们——建议先 commit 或 prompt 内联上下文');
@@ -895,9 +897,8 @@ export function resolveArchiveMergeBase({ originHead, localBranches, remoteBranc
 // 默认分支按 resolveArchiveMergeBase 探测（不再硬编码 main），报文打印实际分支与该探测结果。
 export async function runArchiveBranchMergeGate({ node, state }) {
   if (node.id !== 'archive' || state.branchMode !== true || !state.activeChange) return;
-  const { execFileSync } = await import('child_process');
   try {
-    const git = (args) => String(execFileSync('git', args, { cwd: runRoot, stdio: 'pipe', encoding: 'utf8' }));
+    const git = (args) => runGitCapture(args, { cwd: runRoot });
     const gitOrEmpty = (args) => {
       try { return git(args); } catch { return ''; }
     };
@@ -918,8 +919,10 @@ export async function runArchiveBranchMergeGate({ node, state }) {
     if (!mergedBranches.includes(branch)) {
       console.error('WARN: 分支 ' + branch + ' 未合并到 ' + base.base + '——归档后请完成 merge + 删除分支');
     }
-  } catch {
-    // git 不可用 / 默认分支引用不存在 → 跳过合并检查（WARN 语义：不 BLOCK）
+  } catch (error) {
+    // git 不可用 / 分支引用读不出 → 跳过合并检查但显式告警（WARN 语义：不 BLOCK，但不静默失明）。
+    const cause = error && error.message ? String(error.message).split('\n')[0] : String(error);
+    console.error('WARN: 归档分支合并检查跳过——无法读取分支或项目默认分支（' + cause + '）；请在会话外核对分支是否已合并到项目默认分支');
   }
 }
 

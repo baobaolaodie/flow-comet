@@ -109,6 +109,7 @@ import {
   writeGuardedFile,
 } from '../change-handback.mjs';
 import { resolveArchiveMergeBase, runArchiveBranchMergeGate } from '../lib/guard-gates.mjs';
+import { runGitCapture } from '../lib/state-commands-flow.mjs';
 
 // ---------- 组内夹具助手（只服务于本组；跨组复用一律走 lib/） ----------
 
@@ -1644,7 +1645,7 @@ export const ENTRIES = [
 
   {
     name: '367 归档分支门：默认分支按远端与项目约定探测 · 本地/远端引用择优 · 判不出不猜',
-    run: async () => {
+    run: async (dir) => {
       const repoShape = resolveArchiveMergeBase({
         originHead: 'refs/remotes/origin/main',
         localBranches: ['dev', 'main'],
@@ -1671,6 +1672,23 @@ export const ENTRIES = [
       const result2 = await runArchiveBranchMergeGate({ node: { id: 'archive' }, state: { branchMode: false, activeChange: 'demo' } });
       assertTrue(result === undefined && result2 === undefined, '非归档节点 / 未开分支模式时门应直接返回');
       assertTrue(process.exitCode === before, '分支门的 WARN 语义不得改退出码');
+      // 受限沙箱（Windows ACL 令牌下 libuv 管道 stdio 被拒 EPERM）→ 文件型 stdio 回退：输出与普通调用一致。
+      const repo = path.join(dir, 'git-capture');
+      fs.mkdirSync(repo, { recursive: true });
+      spawnSync('git', ['init', '-q'], { cwd: repo, stdio: 'ignore' });
+      spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+      const directBranch = runGitCapture(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repo }).trim();
+      const previousForce = process.env.FLOW_COMET_GIT_FORCE_EPERM;
+      process.env.FLOW_COMET_GIT_FORCE_EPERM = '1';
+      let fallbackBranch;
+      try {
+        fallbackBranch = runGitCapture(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repo }).trim();
+      } finally {
+        if (previousForce === undefined) delete process.env.FLOW_COMET_GIT_FORCE_EPERM;
+        else process.env.FLOW_COMET_GIT_FORCE_EPERM = previousForce;
+      }
+      assertTrue(directBranch !== '' && fallbackBranch === directBranch,
+        'pipe 调用 EPERM 时应自动回退到文件型 stdio 并得到同一分支名（直接=' + directBranch + ' 回退=' + fallbackBranch + '）');
     },
   },
   // ---------- 平台事实与技能册：版本 / surface 三态 / cwd 语义对照 / 节点纪律 ----------
@@ -1686,6 +1704,10 @@ export const ENTRIES = [
       // 工具根证据面：dsh 的工作目录与盘符根形态是「为什么必须归一」的事实地基。
       for (const token of ['args.workdir', 'session.header.id', '/d/...', 'ENOENT', '未覆盖']) {
         assertTrue(text.includes(token), '平台事实应包含 ' + token);
+      }
+      // dsh 会话内 git EPERM 的归因与处置实测（受限令牌沙箱的管道 stdio 限制 + 引擎文件型 stdio 回退）。
+      for (const token of ['spawnSync git EPERM', '文件型 stdio', '分支门']) {
+        assertTrue(text.includes(token), '平台事实应包含 dsh git EPERM 实测事实 ' + token);
       }
       // Codex hook 通道实测事实（0.173.0）：code-mode exec 路径 / 宿主拦截报文 / 信任开关 /
       // 更正后的可触发探针形态必须保持可查。

@@ -604,6 +604,31 @@ const RAW_ENTRIES = [
       assertNotOut(unmerged, 'WARN: 分支 change/' + CHANGE_ID);
       assertOut(unmerged, 'lessonsNomination');
 
+      // 受限沙箱（dsh · Windows ACL 令牌）下 libuv 管道 stdio 触发 spawn EPERM：强制走文件型
+      // stdio 回退，分支检测 / 归档分支门仍须产出与普通环境一致的结果（不再 BRANCH none / 静默跳过）。
+      const forcedEnv = { ...env, FLOW_COMET_GIT_FORCE_EPERM: '1' };
+      const statusForced = runCli(STATE_SCRIPT, ['status'], project, forcedEnv);
+      assertExit(statusForced, 0);
+      assertOut(statusForced, '"branchMode": true');
+      assertOut(statusForced, 'BRANCH: feat/' + CHANGE_ID + ' | 一致性: ok');
+      const unmergedForced = runCli(guard, ['exit', 'archive'], project, forcedEnv);
+      assertExit(unmergedForced, 1);
+      assertOut(unmergedForced, 'WARN: 分支 feat/' + CHANGE_ID + ' 未合并到 dev');
+      assertNotOut(unmergedForced, '归档分支合并检查跳过');
+
+      // 拿不到分支（git 不在 PATH）时不得静默：显式 WARN 点名成因（仍保持 WARN 非阻断语义）。
+      const noGitEnv = { ...env, PATH: path.dirname(process.execPath) };
+      const noGit = runCli(guard, ['exit', 'archive'], project, noGitEnv);
+      assertExit(noGit, 1);
+      assertOut(noGit, 'WARN: 归档分支合并检查跳过——无法读取分支或项目默认分支');
+      assertOut(noGit, 'ENOENT');
+
+      // 归档入口分支校验也走同一 git 捕获回退：切到 dev 后 entry archive 必须按期望分支拦截。
+      gitRun(project, ['checkout', '-q', 'dev']);
+      const entryForced = runCli(guard, ['entry', 'archive'], project, forcedEnv);
+      assertExit(entryForced, 1);
+      assertOut(entryForced, 'BLOCKED: 归档必须在 feat/' + CHANGE_ID + ' 分支上进行（当前: dev）');
+
       gitRun(project, ['checkout', '-q', 'dev']);
       gitRun(project, ['merge', '-q', '--no-ff', '-m', 'merge feat', 'feat/' + CHANGE_ID]);
       gitRun(project, ['checkout', '-q', 'feat/' + CHANGE_ID]);

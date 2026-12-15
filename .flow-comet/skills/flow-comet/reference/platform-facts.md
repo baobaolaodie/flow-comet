@@ -28,13 +28,13 @@
 >
 > | surface | 本机实测版本 | 实测事实 | 判级 |
 > |---|---|---|---|
-> | dsh 会话内 · 分支类判定 | **0.3.0-rc.1** | 会话内起 `git` 子进程返回 **`EPERM`**（守卫侧报文 `spawnSync git EPERM`）；`workflow-state status` 随之显示 `BRANCH: none` / `branchMode=false`，而宿主侧（会话外）读同一份 state 为 `branchMode: true` 与正确分支名。⇒ **归档分支门在该形态下失明**——这是**环境面边界**（沙箱不允许会话内起 `git`），**不是门禁缺陷**：门判据未变，只是会话内取不到分支信息；需要分支证据时在**会话外**复核 | **证实**（会话内形态） |
-> | dsh 会话内 · 验证命令执行 | **0.3.0-rc.1** | 同一沙箱限制也命中 verify 的真实执行：先打印 `VERIFY-DEGRADED: <验证命令>（沙箱管道受限，以 inherit 重试）`，再以 `stdio: inherit` 重试同一命令并成功（退出码 0，**未误判为失败**）。属**既有降级机制**（捕获后继承 stdio 重试）的实测形态，本条不改其语义 | **证实** |
+> | dsh 会话内 · 分支类判定（2026-12-15 复核） | **0.3.0-rc.1** | **归因（宿主与会话内对照）**：会话内 shell 工具直接执行 `git --version` / `git rev-parse --abbrev-ref HEAD` 均成功（`git version 2.53.0.windows.1` / `master`），PATH 与 `E:\Git\cmd\git.exe` 在场，`fs.readFileSync('.git/HEAD')` 可读；但 node 的 `execFileSync`/`spawnSync` 以默认 `stdio: 'pipe'` 调 `git` 在 spawn 层失败，原文 **`Error: spawnSync git EPERM`**（`code: EPERM`、`errno: -4048`），连 `where.exe` / `node` / `cmd.exe` 同样 EPERM，改用 `stdio: ['ignore', outFd, errFd]`（文件型 stdio）或 `inherit` 则成功并得到同一分支输出。成因是 dsh 的 Windows ACL 受限令牌沙箱**已知限制**：受限子进程内 libuv 命名管道 stdio 无 restricting SID 授权被拒，继承 / 文件型 stdio 不受限——**不是 PATH、git 路径或「会话内不能起 git」**。修复前此形态下 `workflow-state status` 显示 `BRANCH: none` / `branchMode=false`，归档分支门随之静默跳过；引擎已改为在 `runGitCapture` 遇 EPERM 时自动回退文件型 stdio（普通环境仍走原 pipe），实测修复后会话内 `status` 报 `branchMode: true` 与正确分支名、`entry archive` 按分支门拦截（当前分支不符即 BLOCKED）；回退仍失败时门输出显式 `WARN` 点名成因，不再静默失明 | **证实**（会话内形态；引擎修复后可用） |
+> | dsh 会话内 · 验证命令执行 | **0.3.0-rc.1** | 同一沙箱的管道 stdio 限制也命中 verify 的真实执行：先打印 `VERIFY-DEGRADED: <验证命令>（沙箱管道受限，以 inherit 重试）`，再以 `stdio: inherit` 重试同一命令并成功（退出码 0，**未误判为失败**）。属**既有降级机制**（捕获后继承 stdio 重试）的实测形态，本条不改其语义 | **证实** |
 > | dsh 会话内 · `record` 传参 | **0.3.0-rc.1** | `workflow-state.mjs record` 的**内联 JSON** 在 Windows 传参链路上**被剥掉引号**，判为 `payload looks like an object literal but is not valid JSON`（长度差值恰为被剥掉的引号数）⇒ 会话内写记录一律用 `--json-file <路径>`（该路径须在 run root 内） | **证实** |
 > | dsh 会话内 · 委派任务文本 | **0.3.0-rc.1** | dsh 的 **task 文本里双引号同样会被剥离**（子代理只收到无引号版本，按目标语言语法自行补回）⇒ 构造委派 prompt / 任务文本**不得依赖引号转义**：代码片段以文件传递，或写成不依赖引号的形态 | **证实** |
 > | dsh 会话内 · design 适用性门 | **0.3.0-rc.1** | CHANGE.md「视觉调性」段内的「不适用」须成**结构形态**（独立行 / 行首 / 适用性类标签的字段值位），散文式「不涉及视觉调性」不计，design 出口即 BLOCKED；判据的唯一权威仍是 `flow-comet-ui-design` 册。**非 dsh 专属**：这是引擎的适用性判定口径，在此记录是因为该形态在 dsh 会话内踩到 | **证实**（引擎判定口径） |
 >
-> **未覆盖（不得写成已支持）**：上表只覆盖 **Windows + headless dsh 会话 + 该版本**；交互式会话形态、「会话内可正常起 `git`」的其它版本、非 Windows 环境**均未覆盖**——不得据此说「该 surface 已支持分支门」或「`record` 可直接传内联 JSON」。
+> **未覆盖（不得写成已支持）**：上表只覆盖 **Windows + headless dsh 会话 + 该版本**；交互式会话形态、「会话内可正常起 `git`」的其它版本、非 Windows 环境**均未覆盖**——不得据此说「该 surface 已支持分支门」或「`record` 可直接传内联 JSON」（分支门在该版本上的可用性仅按上表实测的会话内形态成立）。
 
 ### Codex hook 通道实测（本机取证 · 2026-12-15 · Codex 0.173.0）
 

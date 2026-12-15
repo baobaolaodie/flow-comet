@@ -1,9 +1,10 @@
 // state 命令族 · 流程面（单一归属）：init / status / next / select / record / advance。
-// 本模块只编排各判定族的共享实现（state-io · state-determine · state-branch · state-evolve-hint ·
+// 本模块只编排各判定族的共享实现（state-io · state-determine · 分支辅助（runGitCapture）· state-evolve-hint ·
 // state-intelscan · state-skillmarkers 与既有共享模块），不复制任何判据；argv = 进程参数原样
 // （位置参数取值形态与入口分派前一致）。
-import { execFileSync } from 'child_process';
-import { promises as fs } from 'fs';
+import { execFileSync, spawnSync } from 'child_process';
+import { promises as fs, closeSync, mkdtempSync, openSync, readFileSync, rmSync } from 'fs';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { route, hasSubagentNode, protocolTaskFilePath, resolveFixRollbackDecision, resolveFixRollbackState, applyFixRollbackRound, resolveFixReturnNode, isSingleSegmentChangeName, EXECUTE_FAMILY_NODE_IDS } from '../route-node.mjs';
@@ -19,7 +20,6 @@ import { probeProject, classify, printDetection, validateContext, printGeneratio
 import { fileExists, findActiveChange, readState, writeState, specsDir, runRootDir, hasExactSpecsEntry, resolveChangeLocation, inFlightChangeName, stateFile, recoveryActionTextAt } from './state-io.mjs';
 import { hasNodeSkillDeclaration, verifySkillLoadMarkers, verifyTemplateDeclaration } from './state-skillmarkers.mjs';
 import { determineNode, normalAdvanceExempt } from './state-determine.mjs';
-import { isInsideWorkTree, gitBranchName, branchExists, printBranchLine } from './state-branch.mjs';
 import { printEvolveDueHint } from './state-evolve-hint.mjs';
 import { reportIntelScanDrift } from './state-intelscan.mjs';
 // 命令文本的唯一实现（平台化脚本根 + 整条路径加引号）：运行期 PREFLIGHT 与 handoff result /
@@ -48,6 +48,97 @@ import { checklistCategoryLabels, describeBackupUsage, formatStopLines, listBack
 // 本模块位于 <技能包>/scripts/lib：脚本目录由自身位置推导一次（与 guard-evidence-gates 同形态）。
 // 「自己在哪」是本模块可提供的事实，平台化与引号形态本身留在 state-explain。
 const scriptsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+// git 输出捕获（init / status / next 与分支门共用的唯一入口）：dsh 的 Windows ACL 受限令牌沙箱下，
+// 受限子进程内 libuv 命名管道 stdio 在 spawn 阶段报 EPERM（pipe 不可用）；继承 / 文件型 stdio 不受限。
+// 普通环境保持原 pipe 形态与错误语义；仅当 pipe 调用因 EPERM 失败时，改用临时文件 fd 捕获
+// stdout/stderr 重试，使 git 分支判定在受限沙箱内照常工作（外部环境行为不变）。
+// FLOW_COMET_GIT_FORCE_EPERM=1 是测试钩子（与 VERIFY 的 FORCE_EPERM 同形）：让首次 pipe 调用模拟
+// EPERM，以便确定性断言降级路径；生产触发条件是真实 spawn 层的 EPERM。
+export function runGitCapture(args, options = {}) {
+  const cwd = options.cwd ?? runRootDir();
+  try {
+    if (process.env.FLOW_COMET_GIT_FORCE_EPERM === '1') {
+      const forced = new Error('spawnSync git EPERM（FLOW_COMET_GIT_FORCE_EPERM=1 模拟受限沙箱拒绝）');
+      forced.code = 'EPERM';
+      throw forced;
+    }
+    return String(execFileSync('git', args, { cwd, stdio: 'pipe', encoding: 'utf8' }));
+  } catch (error) {
+    if (!error || error.code !== 'EPERM') throw error;
+  }
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'flow-comet-git-'));
+  let outFd = null;
+  let errFd = null;
+  try {
+    const outFile = path.join(tmp, 'stdout');
+    const errFile = path.join(tmp, 'stderr');
+    outFd = openSync(outFile, 'w');
+    errFd = openSync(errFile, 'w');
+    const result = spawnSync('git', args, { cwd, stdio: ['ignore', outFd, errFd] });
+    closeSync(outFd); outFd = null;
+    closeSync(errFd); errFd = null;
+    if (result.error) throw result.error;
+    const stdout = readFileSync(outFile, 'utf8');
+    const stderr = readFileSync(errFile, 'utf8');
+    if (result.status !== 0) {
+      const failure = new Error('Command failed: git ' + args.join(' ') + '\n' + stderr);
+      failure.status = result.status;
+      failure.signal = result.signal;
+      failure.stdout = stdout;
+      failure.stderr = stderr;
+      throw failure;
+    }
+    return stdout;
+  } finally {
+    if (outFd !== null) { try { closeSync(outFd); } catch {} }
+    if (errFd !== null) { try { closeSync(errFd); } catch {} }
+    try { rmSync(tmp, { recursive: true, force: true }); } catch {}
+  }
+}
+
+// E1 分支模式辅助（与 lib/state-branch.mjs 同语义，git 调用统一走 runGitCapture）：仓库检测 / 当前分支 / 本地分支存在性 / 状态行。
+function isInsideWorkTree() {
+  try {
+    const out = runGitCapture(['rev-parse', '--is-inside-work-tree'], { cwd: runRootDir() });
+    return String(out).trim() === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function gitBranchName() {
+  try {
+    const out = runGitCapture(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: runRootDir() });
+    return String(out).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+function branchExists(name) {
+  try {
+    const out = runGitCapture(['branch', '--format', '%(refname:short)'], { cwd: runRootDir() });
+    return String(out).split('\n').map((line) => line.trim()).includes(name);
+  } catch {
+    return false;
+  }
+}
+
+// 当前分支名；非 git 仓库 / detached HEAD 失败 → BRANCH: none；activeChange 不一致 → WARN 不 BLOCK。
+function printBranchLine(activeChange, branchPrefix = 'change/') {
+  const branch = gitBranchName();
+  if (branch === null) {
+    console.log('BRANCH: none');
+    return;
+  }
+  const expected = branchPrefix + activeChange;
+  const consistent = branch === expected;
+  console.log('BRANCH: ' + branch + ' | 一致性: ' + (consistent ? 'ok' : 'mismatch'));
+  if (!consistent) {
+    console.error('WARN: 分支与 activeChange 不一致——先 git checkout ' + expected + ' 再继续');
+  }
+}
 
 // --json-file 路径校验:解析后必须位于项目根内(拒绝相对/绝对形式的越界路径,
 // 如 ../..、其他盘符——防读取任意文件内容进 evidence)。runRoot 内的绝对路径合法
@@ -1146,7 +1237,7 @@ export async function runInit(protocol, argv, protocolPath) {
     // (不 BLOCK;纯文件模式继续)并跳过分支创建——警告与行为一致(跳过时 BRANCH 行
     // 若仍声称分支已创建,即与实际矛盾)
     try {
-      execFileSync('git', ['rev-parse', 'HEAD'], { cwd: runRootDir(), stdio: 'pipe' });
+      runGitCapture(['rev-parse', 'HEAD'], { cwd: runRootDir() });
     } catch {
       emptyRepo = true;
     }
@@ -1154,7 +1245,7 @@ export async function runInit(protocol, argv, protocolPath) {
       console.error('INIT EMPTY-REPO WARN: 仓库无提交(git 空仓库),无法创建 ' + expectedBranch + ' 分支——先 git commit 初始提交再 init 启用分支模式,或继续纯文件模式');
     } else if (currentBranch !== null && currentBranch !== expectedBranch && !branchExists(expectedBranch)) {
       try {
-        execFileSync('git', ['checkout', '-b', expectedBranch], { cwd: runRootDir(), stdio: 'pipe' });
+        runGitCapture(['checkout', '-b', expectedBranch], { cwd: runRootDir() });
       } catch {
         console.error('WARN: 创建分支 ' + expectedBranch + ' 失败——继续纯文件模式（分支功能降级；可稍后手动 git checkout -b ' + expectedBranch + '）');
       }
