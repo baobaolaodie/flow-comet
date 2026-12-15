@@ -164,18 +164,7 @@ export const PLATFORMS = {
       const pluginsDir = path.join(dshHome, 'plugins');
       const loaderSrc = path.join(REPO_ROOT, 'scripts', 'dsh-bridge.mjs');
       const loaderDst = path.join(pluginsDir, 'dsh-flow-comet-bridge.mjs');
-      if (fs.existsSync(loaderSrc)) {
-        fs.mkdirSync(pluginsDir, { recursive: true });
-        // 覆盖前版本比对明示（版本戳标记契约）：输出首次安装/升级/降级/版本一致之一；
-        // 任一侧提取失败只告警不中断——覆盖照常执行（幂等语义不变）
-        reportLoaderVersionTransition(loaderSrc, loaderDst);
-        fs.copyFileSync(loaderSrc, loaderDst);
-        stats.files++;
-        console.log('[flow-comet] 桥接 loader 已复制到 $DSH_HOME/plugins/dsh-flow-comet-bridge.mjs');
-        injectDshCordisPatch(dshHome, loaderDst);
-        stats.files++;
-        console.log('[flow-comet] $DSH_HOME/cordis.patch.yml 托管块注入完成（读-合并-写,保留既有块）');
-      } else {
+      if (!fs.existsSync(loaderSrc)) {
         // 容错：scripts/dsh-bridge.mjs 由并行任务新建——源缺失时 WARN 跳过 loader 复制
         // **并跳过 cordis.patch.yml 托管块注入**（避免注入指向不存在文件的 file:// 引用,
         // 导致 dsh 每次启动尝试加载不存在的插件）;仍完成其余安装
@@ -183,6 +172,35 @@ export const PLATFORMS = {
         console.warn(
           '[flow-comet] 警告: scripts/dsh-bridge.mjs 不存在——跳过 loader 复制与 cordis.patch.yml 托管块注入' +
             '（dsh 桥接拦截暂不生效,待源文件就位后重跑 prepare-env）'
+        );
+        return;
+      }
+      // 覆盖前版本/内容比对：已装 loader 与权威源同版本（或内容一致）→ 零写入跳过
+      // （不 mkdir、不 copy、不注入 cordis.patch.yml；同版仍写会在受限会话的 $DSH_HOME 撞 EPERM）
+      const loaderInfo = reportLoaderVersionTransition(loaderSrc, loaderDst);
+      if (loaderInfo.upToDate) {
+        console.log(
+          '[flow-comet] $DSH_HOME 桥接 loader 已是最新——跳过写入（不创建目录、不复制 loader、不注入 cordis.patch.yml；项目级安装照常完成）'
+        );
+        return;
+      }
+      try {
+        fs.mkdirSync(pluginsDir, { recursive: true });
+        fs.copyFileSync(loaderSrc, loaderDst);
+        stats.files++;
+        console.log('[flow-comet] 桥接 loader 已复制到 $DSH_HOME/plugins/dsh-flow-comet-bridge.mjs');
+        injectDshCordisPatch(dshHome, loaderDst);
+        stats.files++;
+        console.log('[flow-comet] $DSH_HOME/cordis.patch.yml 托管块注入完成（读-合并-写,保留既有块）');
+      } catch (err) {
+        if (!isDshHomeWriteDenied(err)) throw err;
+        console.warn(
+          `[flow-comet] 警告: $DSH_HOME 不可写（${err.code}: ${String(err.message || err).split('\n')[0]}）——` +
+            '跳过桥接 loader 复制与 cordis.patch.yml 注入，项目级安装照常完成'
+        );
+        console.warn(
+          '[flow-comet] 提示: 请在宿主机上运行 prepare-env --platform dsh 更新全局桥接，' +
+            '或为当前会话放行 $DSH_HOME（--add-dir $DSH_HOME）后重试'
         );
       }
     },
@@ -228,19 +246,35 @@ export const PLATFORMS = {
       }
       // home patch 托管块移除 + loader 删除（$DSH_HOME——写 home 的敏感面）
       const dshHome = resolveDshHome();
-      for (const entry of removeDshCordisPatch(dshHome)) {
-        removed.push(entry);
+      try {
+        for (const entry of removeDshCordisPatch(dshHome)) {
+          removed.push(entry);
+        }
+      } catch (err) {
+        if (!isDshHomeWriteDenied(err)) throw err;
+        console.warn(
+          `[flow-comet] 警告: 无法清理 $DSH_HOME 中的 cordis.patch.yml 托管块（${err.code}）——跳过` +
+            '（请在宿主机上运行 prepare-env --platform dsh --purge --yes，或为当前会话放行 $DSH_HOME（--add-dir $DSH_HOME））'
+        );
       }
       const loaderPath = path.join(dshHome, 'plugins', 'dsh-flow-comet-bridge.mjs');
       if (fs.existsSync(loaderPath)) {
-        removed.push(loaderPath + '（$DSH_HOME/plugins/ loader）');
-        fs.rmSync(loaderPath, { force: true });
-        // 全局挂载语义警示：loader 位于 $DSH_HOME（所有 profile / 所有项目共享）——
-        // 任一项目 purge 都会连带移除，其它已安装 flow-comet 的项目将静默失去拦截
-        console.warn(
-          '[flow-comet] 全局桥接 loader 被移除，其它已安装 flow-comet 的项目将停止拦截' +
-            '（$DSH_HOME 全局挂载——如需恢复请重跑 prepare-env --platform dsh）'
-        );
+        try {
+          fs.rmSync(loaderPath, { force: true });
+          removed.push(loaderPath + '（$DSH_HOME/plugins/ loader）');
+          // 全局挂载语义警示：loader 位于 $DSH_HOME（所有 profile / 所有项目共享）——
+          // 任一项目 purge 都会连带移除，其它已安装 flow-comet 的项目将静默失去拦截
+          console.warn(
+            '[flow-comet] 全局桥接 loader 被移除，其它已安装 flow-comet 的项目将停止拦截' +
+              '（$DSH_HOME 全局挂载——如需恢复请重跑 prepare-env --platform dsh）'
+          );
+        } catch (err) {
+          if (!isDshHomeWriteDenied(err)) throw err;
+          console.warn(
+            `[flow-comet] 警告: 无法删除 $DSH_HOME/plugins 桥接 loader（${err.code}）——跳过` +
+              '（请在宿主机上运行 prepare-env --platform dsh --purge --yes，或为当前会话放行 $DSH_HOME（--add-dir $DSH_HOME））'
+          );
+        }
       }
       return removed;
     },
@@ -255,6 +289,13 @@ export const PLATFORMS = {
   },
 };
 // ---------- 文件工具 ----------
+
+// $DSH_HOME 写入的权限类失败判据（受限会话沙箱拒绝 EPERM/EACCES；只读文件系统 EROFS 同属不可写）。
+// 只有这类错误降级为 WARN 不中断安装；其余错误（如 cordis.patch.yml 的 YAML fail-safe 抛错）继续上抛。
+function isDshHomeWriteDenied(err) {
+  const code = err && err.code;
+  return code === 'EPERM' || code === 'EACCES' || code === 'EROFS';
+}
 
 /** 递归收集 srcDir 下所有目录与文件的绝对路径 */
 function collect(srcDir) {

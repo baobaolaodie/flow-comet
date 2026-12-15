@@ -11,7 +11,7 @@ import path from 'path';
 import os from 'os';
 import { execFileSync, spawnSync } from 'child_process';
 import { pathToFileURL } from 'url';
-import { assertExit, assertNotOut, assertOut, baseState, copyTreePortable, runHook, runState, writeFile, writeState } from '../lib/test-helpers.mjs';
+import { assertExit, assertNotOut, assertOut, assertTrue, baseState, copyTreePortable, runHook, runState, writeFile, writeState } from '../lib/test-helpers.mjs';
 import { SCRIPTS_DIR, collectTreeFiles, resolvePackageContext, K14_COPY_DETAIL, copyDistributionOutcome, assertDistributionOutcomeContract, readBridgeSourceVersion, stampBridgeLoader, assertInstalledCopyBridgeVersionSemantics, seedForeignFlowKit, isManagedHookCommand, hasProjectRootRef, assertManagedHookEntry, collectManagedHookCommands, CHANGE_ID, gitInit, DISTRIBUTION_MARKERS, applyDistributionSurface } from '../lib/system-fixtures.mjs';
 
 const RAW_ENTRIES = [
@@ -69,6 +69,9 @@ const RAW_ENTRIES = [
         if (fs.statSync(from).isDirectory()) copyTreePortable(from, to);
         else fs.copyFileSync(from, to);
       }
+      // 随包技能树（files 白名单含 .flow-comet/skills 整棵）——安装器静态 import 技能包共享模块
+      // （git 捕获 / 状态上下文），载体缺技能树会在模块加载期 ERR_MODULE_NOT_FOUND
+      copyTreePortable(path.join(repoRoot, '.flow-comet', 'skills'), path.join(pkg, '.flow-comet', 'skills'));
       fs.copyFileSync(srcVersionFile, path.join(pkg, '.flow-comet', 'skills', 'flow-comet', 'INSTALLED_VERSION'));
       execFileSync('git', ['init', '-q'], { cwd: host, stdio: 'ignore' });
       execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: host, stdio: 'ignore' });
@@ -1764,6 +1767,14 @@ const RAW_ENTRIES = [
       if (!fs.readFileSync(pluginPath, 'utf8').includes('// BRIDGE_VERSION: ' + srcVersion)) {
         throw new Error('降级重装后已装 loader 应为源戳');
       }
+      // ③ 已装 loader 形态非法（无版本戳标记）→ 告警 + 仍覆盖为源内容（不得误判为同版跳过）
+      fs.writeFileSync(pluginPath, '// malformed loader without version stamp\n', 'utf8');
+      const invalid = runInstall();
+      assertExit(invalid, 0);
+      assertOut(invalid, '版本戳提取失败');
+      if (!fs.readFileSync(pluginPath, 'utf8').includes('// BRIDGE_VERSION: ' + srcVersion)) {
+        throw new Error('非法/不可识别 loader 应被覆盖为权威源内容');
+      }
       // ③④ 安装副本载体版本比较语义（dev 态同基础健康 / 基础失配仍 FAIL）——助手单点实现
       assertInstalledCopyBridgeVersionSemantics(target, dshHome, srcVersion);
       console.log('  版本戳重装断言:升级/降级方向措辞与覆盖后新戳 ✓');
@@ -1799,13 +1810,166 @@ const RAW_ENTRIES = [
       assertOut(first, '桥接 loader 首次安装');
       if (!fs.existsSync(pluginPath)) throw new Error('首次安装后 loader 应就位');
       // ② 同源重装（已装 = 源版本）→ 「版本一致（A）」逐字措辞 + 磁盘保持源戳
+      // 同版已装 loader 应零写入跳过（不复制、不 mtime 变更、不重写 cordis.patch.yml）
+      const patchPath = path.join(dshHome, 'cordis.patch.yml');
+      const installedBefore = fs.readFileSync(pluginPath, 'utf8');
+      const fixedTime = new Date('2020-01-01T00:00:00.000Z');
+      fs.utimesSync(pluginPath, fixedTime, fixedTime);
+      fs.utimesSync(patchPath, fixedTime, fixedTime);
+      const mtimeBefore = fs.statSync(pluginPath).mtimeMs;
+      const patchMtimeBefore = fs.statSync(patchPath).mtimeMs;
       const re = runInstall();
       assertExit(re, 0);
       assertOut(re, '桥接 loader 版本一致（' + srcVersion + '）');
+      assertOut(re, '跳过写入');
       if (!fs.readFileSync(pluginPath, 'utf8').includes('// BRIDGE_VERSION: ' + srcVersion)) {
         throw new Error('同源重装后 loader 应保持源戳');
       }
-      console.log('  同源重装断言:首次安装 → 版本一致收敛 ✓');
+      if (fs.readFileSync(pluginPath, 'utf8') !== installedBefore) {
+        throw new Error('同源重装不应改写已装 loader 内容');
+      }
+      if (fs.statSync(pluginPath).mtimeMs !== mtimeBefore) {
+        throw new Error('同源重装不应写入已装 loader（mtime 被改写）');
+      }
+      if (fs.statSync(patchPath).mtimeMs !== patchMtimeBefore) {
+        throw new Error('同源重装不应重写 cordis.patch.yml（mtime 被改写）');
+      }
+      // ③ $DSH_HOME 不可写（受限会话模拟）：写入抛 EPERM 时降级为 WARN 且项目级安装照常完成
+      const dshUnwritablePreload = path.join(dir, 'k15-dsh-unwritable-preload.cjs');
+      fs.writeFileSync(dshUnwritablePreload, [
+        "const fs = require('fs');",
+        "const path = require('path');",
+        "const home = process.env.FLOW_COMET_TEST_UNWRITABLE_DSH;",
+        "if (home) {",
+        "  const root = path.resolve(home).toLowerCase();",
+        "  const inside = (p) => { if (typeof p !== 'string') return false; const n = path.resolve(p).toLowerCase(); return n === root || n.startsWith(root + path.sep); };",
+        "  const eperm = (op, p) => { const e = new Error('EPERM: operation not permitted, ' + op + \" '\" + p + \"'\"); e.code = 'EPERM'; e.errno = -4048; return e; };",
+        "  const mkdirSync = fs.mkdirSync;",
+        "  fs.mkdirSync = function (p, ...rest) { if (inside(p)) throw eperm('mkdir', p); return mkdirSync.call(this, p, ...rest); };",
+        "  const copyFileSync = fs.copyFileSync;",
+        "  fs.copyFileSync = function (src, dest, ...rest) { if (inside(dest) || inside(src)) throw eperm('copyfile', String(dest)); return copyFileSync.call(this, src, dest, ...rest); };",
+        "  const writeFileSync = fs.writeFileSync;",
+        "  fs.writeFileSync = function (p, ...rest) { if (inside(p)) throw eperm('open', p); return writeFileSync.call(this, p, ...rest); };",
+        "  const rmSync = fs.rmSync;",
+        "  fs.rmSync = function (p, ...rest) { if (inside(p)) throw eperm('unlink', p); return rmSync.call(this, p, ...rest); };",
+        "  require('module').syncBuiltinESMExports();",
+        "}",
+        "",
+      ].join('\n'), 'utf8');
+      const unwritableTarget = path.join(dir, 'k15-dsh-unwritable-target');
+      fs.mkdirSync(unwritableTarget, { recursive: true });
+      seedForeignFlowKit(unwritableTarget);
+      const unwritableHome = path.join(dir, 'k15-dsh-unwritable-home');
+      const unwritable = spawnSync(process.execPath, [installer, '--target', unwritableTarget, '--platform', 'dsh'], {
+        cwd: repoRoot, encoding: 'utf8', timeout: 120000,
+        env: {
+          ...process.env,
+          DSH_HOME: unwritableHome,
+          FLOW_COMET_TEST_UNWRITABLE_DSH: unwritableHome,
+          NODE_OPTIONS: '--require ' + JSON.stringify(dshUnwritablePreload.split('\\').join('/')),
+        },
+      });
+      if (unwritable.status !== 0) {
+        throw new Error('$DSH_HOME 不可写时安装器应降级仍 exit 0，实际 ' + unwritable.status + '\n' + (unwritable.stderr || unwritable.stdout));
+      }
+      const unwritableOut = String(unwritable.stdout || '') + String(unwritable.stderr || '');
+      for (const token of ['警告', '$DSH_HOME', '--add-dir']) {
+        if (!unwritableOut.includes(token)) throw new Error('$DSH_HOME 不可写降级输出应含 ' + token + '：\n' + unwritableOut);
+      }
+      assertTrue(fs.existsSync(path.join(unwritableTarget, '.dsh', 'skills', 'flow-comet', 'SKILL.md')),
+        '$DSH_HOME 不可写时项目级 .dsh/skills 仍应安装完成');
+      assertTrue(fs.readFileSync(path.join(unwritableTarget, 'AGENTS.md'), 'utf8').includes('<!-- Managed by flow-comet prepare-env -->'),
+        '$DSH_HOME 不可写时 AGENTS.md 托管区仍应安装完成');
+      assertTrue(!fs.existsSync(path.join(unwritableHome, 'plugins', 'dsh-flow-comet-bridge.mjs')),
+        '预载应阻止写入 $DSH_HOME/plugins loader');
+      // ④ flow-kit 的 git 调用在管道 stdio 强制 EPERM 下走共享捕获（文件型 stdio 回退），不冒原始 EPERM
+      const gitPipePreload = path.join(dir, 'k15-git-pipe-eperm-preload.cjs');
+      fs.writeFileSync(gitPipePreload, [
+        "const cp = require('child_process');",
+        "const path = require('path');",
+        "const { syncBuiltinESMExports } = require('module');",
+        "if (process.env.FLOW_COMET_TEST_GIT_PIPE_EPERM === '1') {",
+        "  const isGitFile = (file) => path.basename(String(file)).toLowerCase().replace(/\\.exe$/, '') === 'git';",
+        "  const isGitCommand = (command) => /^\\s*git(\\.exe)?(\\s|$)/i.test(String(command));",
+        "  const eperm = (label) => { const error = new Error('spawnSync ' + label + ' EPERM（测试预载模拟受限沙箱管道 stdio 拒绝）'); error.code = 'EPERM'; error.errno = -4048; return error; };",
+        "  const originalExecFileSync = cp.execFileSync;",
+        "  cp.execFileSync = function (file, args, options) { if (isGitFile(file)) throw eperm(String(file)); return originalExecFileSync.apply(this, arguments); };",
+        "  const originalExecSync = cp.execSync;",
+        "  cp.execSync = function (command, options) { if (isGitCommand(command)) throw eperm('git'); return originalExecSync.apply(this, arguments); };",
+        "  const hasPipeStdio = (stdio) => {",
+        "    if (stdio === undefined || stdio === null || stdio === 'pipe' || stdio === 'overlapped') return true;",
+        "    if (!Array.isArray(stdio)) return false;",
+        "    return stdio.some((entry) => entry === undefined || entry === null || entry === 'pipe' || entry === 'overlapped');",
+        "  };",
+        "  const originalSpawnSync = cp.spawnSync;",
+        "  cp.spawnSync = function (command, args, options) {",
+        "    const opts = Array.isArray(args) ? options : args;",
+        "    if (hasPipeStdio(opts && typeof opts === 'object' ? opts.stdio : undefined)) return { pid: 0, output: null, status: null, signal: null, error: eperm(String(command)) };",
+        "    return originalSpawnSync.apply(this, arguments);",
+        "  };",
+        "  syncBuiltinESMExports();",
+        "}",
+        "",
+      ].join('\n'), 'utf8');
+      const epermEnv = {
+        ...process.env,
+        FLOW_COMET_TEST_GIT_PIPE_EPERM: '1',
+        NODE_OPTIONS: '--require ' + JSON.stringify(gitPipePreload.split('\\').join('/')),
+      };
+      const fkTarget = path.join(dir, 'k15-flowkit-eperm-existing-target');
+      fs.mkdirSync(fkTarget, { recursive: true });
+      const fkDir = path.join(fkTarget, 'flow-kit');
+      fs.mkdirSync(fkDir, { recursive: true });
+      const fkGit = (args) => execFileSync('git', args, { encoding: 'utf8', timeout: 60000 });
+      fkGit(['-C', fkDir, 'init', '-q']);
+      fs.writeFileSync(path.join(fkDir, 'fixture.txt'), 'fixture\n', 'utf8');
+      fkGit(['-C', fkDir, 'add', 'fixture.txt']);
+      fkGit(['-C', fkDir, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.com', 'commit', '-q', '-m', 'fixture']);
+      fkGit(['-C', fkDir, 'remote', 'add', 'origin', 'https://github.com/rihebty/flow-kit.git']);
+      const fkHead = fkGit(['-C', fkDir, 'rev-parse', 'HEAD']).trim();
+      const existingFk = spawnSync(process.execPath, [installer, '--target', fkTarget, '--platform', 'dsh'], {
+        cwd: repoRoot, encoding: 'utf8', timeout: 120000,
+        env: { ...epermEnv, DSH_HOME: path.join(dir, 'k15-flowkit-eperm-home') },
+      });
+      const existingFkOut = String(existingFk.stdout || '') + String(existingFk.stderr || '');
+      if (existingFk.status !== 0) throw new Error('强制 EPERM 下已有 flow-kit 安装应 exit 0：\n' + existingFkOut);
+      assertTrue(existingFkOut.includes('已有 flow-kit（HEAD=' + fkHead.slice(0, 7)),
+        '强制 EPERM 下 flow-kit 已有克隆的 origin/HEAD 读取应经共享捕获成功：\n' + existingFkOut);
+      assertNotOut({ status: 0, output: existingFkOut }, 'origin remote 读取失败');
+      assertNotOut({ status: 0, output: existingFkOut }, 'spawnSync git EPERM');
+      const localUpstream = path.join(repoRoot, 'flow-kit');
+      const cloneTarget = path.join(dir, 'k15-flowkit-eperm-clone-target');
+      fs.mkdirSync(cloneTarget, { recursive: true });
+      const cloneEnv = {
+        ...epermEnv,
+        DSH_HOME: path.join(dir, 'k15-flowkit-eperm-clone-home'),
+      };
+      if (fs.existsSync(path.join(localUpstream, '.git'))) {
+        cloneEnv.GIT_CONFIG_COUNT = '1';
+        cloneEnv.GIT_CONFIG_KEY_0 = 'url.' + localUpstream.replace(/\\/g, '/') + '.insteadOf';
+        cloneEnv.GIT_CONFIG_VALUE_0 = 'https://github.com/rihebty/flow-kit.git';
+        const cloneRes = spawnSync(process.execPath, [installer, '--target', cloneTarget, '--platform', 'dsh'], {
+          cwd: repoRoot, encoding: 'utf8', timeout: 120000, env: cloneEnv,
+        });
+        const cloneOut = String(cloneRes.stdout || '') + String(cloneRes.stderr || '');
+        if (cloneRes.status !== 0) throw new Error('强制 EPERM 下 flow-kit clone 安装应 exit 0：\n' + cloneOut);
+        assertOut({ status: 0, output: cloneOut }, '已获取 flow-kit（锁定 9b5dda7）');
+        assertNotOut({ status: 0, output: cloneOut }, 'spawnSync git EPERM');
+        assertTrue(fs.existsSync(path.join(cloneTarget, 'flow-kit', 'templates')),
+          '强制 EPERM 下 flow-kit clone/checkout 应经共享捕获落盘（文件型 stdio 回退）');
+      } else {
+        cloneEnv.GIT_CONFIG_COUNT = '1';
+        cloneEnv.GIT_CONFIG_KEY_0 = 'http.proxy';
+        cloneEnv.GIT_CONFIG_VALUE_0 = 'http://127.0.0.1:9';
+        const cloneRes = spawnSync(process.execPath, [installer, '--target', cloneTarget, '--platform', 'dsh'], {
+          cwd: repoRoot, encoding: 'utf8', timeout: 120000, env: cloneEnv,
+        });
+        const cloneOut = String(cloneRes.stdout || '') + String(cloneRes.stderr || '');
+        if (cloneRes.status !== 0) throw new Error('强制 EPERM 下 flow-kit clone 失败应降级 exit 0：\n' + cloneOut);
+        assertOut({ status: 0, output: cloneOut }, '[flow-comet] 警告: flow-kit 自动获取失败');
+        assertNotOut({ status: 0, output: cloneOut }, 'spawnSync git EPERM');
+      }
+      console.log('  同源重装断言:首次安装 → 版本一致零写入跳过 + 受限会话降级 ✓');
     },
   },
 

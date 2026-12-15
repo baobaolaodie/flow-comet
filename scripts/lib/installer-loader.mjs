@@ -91,32 +91,66 @@ function compareBridgeVersions(a, b) {
  * 首次安装 / 升级 A→B / 降级 A→B / 版本一致 四类结论之一（人读、带 [flow-comet] 前缀）。
  * 任一侧提取失败（文件缺失/无标记行）→ 告警并跳过比对——不抛错、不中断安装；
  * 覆盖动作（copyFileSync）由调用方照常执行，幂等语义不变。
+ *
+ * 返回比对结论对象（upToDate=true 表示已装 loader 与权威源内容一致或同版本，可零写入跳过；
+ * 其余情形由调用方覆盖写入）。读取失败/缺失按「需要写入」处理，由调用方在写入阶段容错。
  */
-export function reportLoaderVersionTransition(loaderSrc, loaderDst) {
+export function inspectBridgeLoader(loaderSrc, loaderDst) {
   if (!fs.existsSync(loaderDst)) {
-    console.log('[flow-comet] 桥接 loader 首次安装（$DSH_HOME/plugins 无已装 loader）');
-    return;
+    return { upToDate: false, transition: 'fresh' };
+  }
+  const readTextOrNull = (file) => {
+    try { return fs.readFileSync(file, 'utf8'); } catch { return null; }
+  };
+  const srcText = readTextOrNull(loaderSrc);
+  const dstText = readTextOrNull(loaderDst);
+  if (srcText !== null && dstText !== null && srcText === dstText) {
+    const src = extractBridgeVersion(loaderSrc);
+    return { upToDate: true, version: src.ok ? src.version : null, reason: 'identical' };
   }
   const src = extractBridgeVersion(loaderSrc);
   const installed = extractBridgeVersion(loaderDst);
   if (!src.ok || !installed.ok) {
     const failedSide = !src.ok ? '权威源 loader' : '已装 loader';
     const reason = !src.ok ? src.reason : installed.reason;
-    console.warn(
-      `[flow-comet] 警告: ${failedSide} 版本戳提取失败（${reason}）——跳过版本比对，继续覆盖安装`
-    );
-    return;
+    return { upToDate: false, transition: 'unknown', failedSide, reason };
   }
   const a = installed.version;
   const b = src.version;
   const cmp = compareBridgeVersions(a, b);
-  if (cmp < 0) {
-    console.log(`[flow-comet] 桥接 loader 升级 ${a} → ${b}`);
-  } else if (cmp > 0) {
-    console.log(`[flow-comet] 桥接 loader 降级 ${a} → ${b}`);
-  } else {
-    console.log(`[flow-comet] 桥接 loader 版本一致（${a}）`);
+  if (cmp === 0) {
+    return { upToDate: true, version: a, reason: 'same-version' };
   }
+  if (cmp < 0) {
+    return { upToDate: false, transition: 'upgrade', from: a, to: b };
+  }
+  return { upToDate: false, transition: 'downgrade', from: a, to: b };
+}
+
+/**
+ * 输出版本比对结论（升级/降级/首次安装/版本一致/提取失败告警），并返回 inspectBridgeLoader 的结论。
+ * 调用方据 upToDate 决定是否零写入跳过。
+ */
+export function reportLoaderVersionTransition(loaderSrc, loaderDst) {
+  const info = inspectBridgeLoader(loaderSrc, loaderDst);
+  if (info.upToDate) {
+    if (info.version) {
+      console.log(`[flow-comet] 桥接 loader 版本一致（${info.version}）`);
+    } else {
+      console.log('[flow-comet] 桥接 loader 与权威源内容一致');
+    }
+  } else if (info.transition === 'fresh') {
+    console.log('[flow-comet] 桥接 loader 首次安装（$DSH_HOME/plugins 无已装 loader）');
+  } else if (info.transition === 'upgrade') {
+    console.log(`[flow-comet] 桥接 loader 升级 ${info.from} → ${info.to}`);
+  } else if (info.transition === 'downgrade') {
+    console.log(`[flow-comet] 桥接 loader 降级 ${info.from} → ${info.to}`);
+  } else {
+    console.warn(
+      `[flow-comet] 警告: ${info.failedSide} 版本戳提取失败（${info.reason}）——跳过版本比对，继续覆盖安装`
+    );
+  }
+  return info;
 }
 
 /**

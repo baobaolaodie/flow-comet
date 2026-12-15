@@ -8,11 +8,13 @@
  * 降级态的统一口径是「未校验（模板缺失）」：获取点给怎么补（命令），进程结尾单独明示后果与
  * 修复方法（两处分工见 FLOW_KIT_DEGRADED_NOTICE 上方的说明）。
  *
- * 依赖方向：本模块是叶子（只用 node 内置模块与 git 命令）。
+ * 依赖方向：只用 node 内置模块；git 调用经技能包共享的 EPERM 安全捕获（runGitCapture），
+ * 不另造第二份捕获实现（受限会话里管道 stdio 被拒时自动回退文件型 stdio）。
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+
+import { runGitCapture } from '../../.flow-comet/skills/flow-comet/scripts/lib/git-capture.mjs';
 
 // ---------- flow-kit 获取链路（ADR-008 / DESIGN D1~D6——平台无关,main 平台循环前调用一次） ----------
 
@@ -25,7 +27,16 @@ const FLOW_KIT_GIT_TIMEOUT_MS = 60000;
 // 摘要展示用短 sha 长度（git 短哈希惯例——单一来源,clone 成功/已有/指引三处引用）
 const FLOW_KIT_SHORT_SHA_LEN = 7;
 
-/** 提取 git 调用失败信息首行（execFileSync 错误消息含多行 stderr——警告只留首行） */
+/** flow-kit 的 git 调用统一入口：共享捕获（普通环境 pipe；EPERM 时文件型 stdio 回退），错误语义不变 */
+function runFlowKitGit(args) {
+  return runGitCapture(args, {
+    cwd: process.cwd(),
+    encoding: 'utf8',
+    timeout: FLOW_KIT_GIT_TIMEOUT_MS,
+  });
+}
+
+/** 提取 git 调用失败信息首行（捕获错误消息含多行 stderr——警告只留首行） */
 function gitErrorFirstLine(err) {
   return String(err && err.message ? err.message : err).split('\n')[0].trim();
 }
@@ -80,11 +91,8 @@ function scheduleFlowKitDegradedNotice() {
  */
 function flowKitOriginStatus(flowKitDir) {
   try {
-    const url = execFileSync(
-      'git',
-      ['-C', flowKitDir, 'config', '--get', 'remote.origin.url'],
-      { encoding: 'utf8', timeout: FLOW_KIT_GIT_TIMEOUT_MS }
-    ).trim().replace(/\.git$/i, '').replace(/\/+$/, '');
+    const url = runFlowKitGit(['-C', flowKitDir, 'config', '--get', 'remote.origin.url'])
+      .trim().replace(/\.git$/i, '').replace(/\/+$/, '');
     return /github\.com[:/]rihebty\/flow-kit$/i.test(url) ? 'match' : 'mismatch';
   } catch {
     return 'unreadable';
@@ -106,14 +114,8 @@ export function ensureFlowKit(target) {
   if (!fs.existsSync(flowKitDir)) {
     // 路径 1：目标缺失 → clone + detached checkout 到锁定 commit（D1/D2）
     try {
-      execFileSync('git', ['clone', FLOW_KIT_UPSTREAM_URL, flowKitDir], {
-        encoding: 'utf8',
-        timeout: FLOW_KIT_GIT_TIMEOUT_MS,
-      });
-      execFileSync('git', ['-C', flowKitDir, 'checkout', '--detach', FLOW_KIT_LOCKED_COMMIT], {
-        encoding: 'utf8',
-        timeout: FLOW_KIT_GIT_TIMEOUT_MS,
-      });
+      runFlowKitGit(['clone', FLOW_KIT_UPSTREAM_URL, flowKitDir]);
+      runFlowKitGit(['-C', flowKitDir, 'checkout', '--detach', FLOW_KIT_LOCKED_COMMIT]);
       console.log(`[flow-comet] 已获取 flow-kit（锁定 ${shortLock}）`);
     } catch (err) {
       // 路径 4：clone/checkout 任一失败 → WARN + 手动指引,不抛错
@@ -138,10 +140,7 @@ export function ensureFlowKit(target) {
   }
   // 路径 2：上游克隆 → 只读检测并输出差异影响（D4——绝不 fetch/checkout 改动用户克隆）
   try {
-    const head = execFileSync('git', ['-C', flowKitDir, 'rev-parse', 'HEAD'], {
-      encoding: 'utf8',
-      timeout: FLOW_KIT_GIT_TIMEOUT_MS,
-    }).trim();
+    const head = runFlowKitGit(['-C', flowKitDir, 'rev-parse', 'HEAD']).trim();
     const shortHead = head.slice(0, FLOW_KIT_SHORT_SHA_LEN);
     console.log(`[flow-comet] 已有 flow-kit（HEAD=${shortHead}，推荐锁定点=${shortLock}）`);
     if (head === FLOW_KIT_LOCKED_COMMIT) {

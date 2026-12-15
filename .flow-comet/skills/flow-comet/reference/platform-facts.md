@@ -24,7 +24,7 @@
 
 ### dsh 会话内运行时事实（本机取证 · 2026-12-14 · dsh `0.3.0-rc.1`）
 
-> **口径同三态**：下表五条都在**真实 dsh 会话内**实测（headless 会话 · 会话 cwd = 目标工作树根 · 命令经会话内 pwsh 工具执行），与上表并列；**换 surface 或换版本必须重测**，不得外推。**未覆盖 ≠ 已验证**。
+> **口径同三态**：下表各条都在**真实 dsh 会话内**实测（headless 会话 · 会话 cwd = 目标工作树根 · 命令经会话内 pwsh 工具执行），与上表并列；**换 surface 或换版本必须重测**，不得外推。**未覆盖 ≠ 已验证**。
 >
 > | surface | 本机实测版本 | 实测事实 | 判级 |
 > |---|---|---|---|
@@ -33,6 +33,7 @@
 > | dsh 会话内 · `record` 传参 | **0.3.0-rc.1** | `workflow-state.mjs record` 的**内联 JSON** 在 Windows 传参链路上**被剥掉引号**，判为 `payload looks like an object literal but is not valid JSON`（长度差值恰为被剥掉的引号数）⇒ 会话内写记录一律用 `--json-file <路径>`（该路径须在 run root 内） | **证实** |
 > | dsh 会话内 · 委派任务文本 | **0.3.0-rc.1** | dsh 的 **task 文本里双引号同样会被剥离**（子代理只收到无引号版本，按目标语言语法自行补回）⇒ 构造委派 prompt / 任务文本**不得依赖引号转义**：代码片段以文件传递，或写成不依赖引号的形态 | **证实** |
 > | dsh 会话内 · design 适用性门 | **0.3.0-rc.1** | CHANGE.md「视觉调性」段内的「不适用」须成**结构形态**（独立行 / 行首 / 适用性类标签的字段值位），散文式「不涉及视觉调性」不计，design 出口即 BLOCKED；判据的唯一权威仍是 `flow-comet-ui-design` 册。**非 dsh 专属**：这是引擎的适用性判定口径，在此记录是因为该形态在 dsh 会话内踩到 | **证实**（引擎判定口径） |
+> | dsh 会话内 · 建树与安装写入（2026-12-16 复核） | **0.3.0-rc.1** | 受限会话中向 `$DSH_HOME` 写入被沙箱拒绝（`EPERM`）——除非会话以 `--add-dir $DSH_HOME` 放行，或先在宿主机运行 `prepare-env --platform dsh` 装好全局桥接；建树/安装器现于已装 loader 与权威源同版本（或内容一致）时**零写入跳过**（不创建 `plugins/`、不复制 loader、不注入 `cordis.patch.yml`），需要写入时的权限类失败（`EPERM`/`EACCES`）降级为 `WARN` 不中止安装（项目级 `.dsh/skills` 与 `AGENTS.md` 托管区照常落地，exit 0；`--purge --yes` 的 `$DSH_HOME` 清理同样降级）；flow-kit 的 clone/checkout 与 origin/HEAD 读取改用共享 `runGitCapture`（EPERM 安全捕获：管道 stdio 被拒时自动回退文件型 stdio，仍失败保持既有 `WARN` 降级、exit 0） | **证实**（受限会话复验；安装写入面） |
 >
 > **未覆盖（不得写成已支持）**：上表只覆盖 **Windows + headless dsh 会话 + 该版本**；交互式会话形态、「会话内可正常起 `git`」的其它版本、非 Windows 环境**均未覆盖**——不得据此说「该 surface 已支持分支门」或「`record` 可直接传内联 JSON」（分支门在该版本上的可用性仅按上表实测的会话内形态成立）。
 
