@@ -7,7 +7,7 @@
 
 ## 版本与 surface 事实（本机取证 · 2026-12）
 
-> **口径**：每条只取三态（**证实 / 推翻 / 未覆盖**）；**未覆盖 ≠ 已验证**，不得写成已支持；结论绑定 surface（平台形态：交互式会话 / 树内会话 / 子代理 / 桌面端等）+ 版本，换 surface 或换版本必须重测，不得互相外推。证据来源 = 本机 2026-12-14 复验的 `claude --version` / `codex --version` / `codex --help` / `dsh --version` + `ADR-028` 的取证记录 + 归档 `cwd` 探针（2026-10-07）。
+> **口径**：每条只取三态（**证实 / 推翻 / 未覆盖**）；**未覆盖 ≠ 已验证**，不得写成已支持；结论绑定 surface（平台形态：交互式会话 / 树内会话 / 子代理 / 桌面端等）+ 版本，换 surface 或换版本必须重测，不得互相外推（用户 2026-12-20 确认的等价 surface 按其等价面引用，见下表，不作独立外推）。证据来源 = 本机 2026-12-14 复验的 `claude --version` / `codex --version` / `codex --help` / `dsh --version` + `ADR-028` 的取证记录 + 归档 `cwd` 探针（2026-10-07）+ 用户 2026-12-20 确认（桌面端为 Codex CLI 的壳、与 Codex CLI 交互会话等价；dsh 的实验 worktree 未启用、需求标为可选）。
 >
 > | surface | 本机实测版本 | 实测事实 | 判级 |
 > |---|---|---|---|
@@ -15,12 +15,12 @@
 > | Claude Code 树内会话 | **2.1.177** | 装了安装面时 `CLAUDE_PROJECT_DIR` = 树；裸树无 `.claude` → hook 不触发；只搬 settings 不搬技能树 → `MODULE_NOT_FOUND` 被宿主降级为非阻塞（静默 fail-open） | **证实**（headless 探针形态；交互式树内会话随验证批次取证） |
 > | Codex CLI 会话 | **0.173.0** | 载荷有 `session_id`；**`cwd` 恒等于会话根，不是工具 cwd**；**`tool_input` 无 `workdir`**，只有文件目标与命令；**会话级 `--worktree` 有**（`codex --help`：Run the session in a new managed Git worktree） | **证实** |
 > | Codex 原生子代理 | **0.173.0** | **子代理级没有 worktree 参数**（委派工具不提供隔离树）；建树只能由协调者显式 `git worktree add` 并在委派 prompt 指定工作目录 | **证实**（参数面；该树内的载荷形态按下方「已知边界」的限定形态理解） |
-> | Codex 桌面端 | **26.1123.92249** | 与 CLI 是另一个 surface；**未探测** | **未覆盖** |
+> | Codex 桌面端 | **26.1123.92249** | 用户 2026-12-20 确认本机已安装、是给 Codex CLI 套的壳，与 Codex CLI 交互会话等价——结论随本表「Codex CLI 会话」行（不另立独立探测结论，不再列为「未覆盖」项） | **证实**（等价 Codex CLI 交互会话） |
 > | dsh 主仓会话 | **0.3.0-rc.1** | 载荷**无** `cwd`；桥接读 `session.header.cwd`（会话根，切不了）；Bash 类工具 `args.workdir` 可用；`session.header.id` 可用；`cd` 不跨调用持久（每条命令新 shell） | **证实** |
 > | dsh 工具 `workdir` 形态 | **0.3.0-rc.1** | **POSIX 形态 `/d/...` 直接传 → `spawn ... ENOENT`，命令根本没跑**；必须先归一为 `D:/...` 再用（桥接与守卫对接受路径的接口统一归一） | **证实** |
-> | dsh 实验 worktree | **0.3.0-rc.1** | 实验包存在，**未跑真实会话** | **未覆盖** |
+> | dsh 实验 worktree | **0.3.0-rc.1** | 实验包**未启用**（用户 2026-12-20 确认未启用不构成问题）；需求文档 AC-13 将其标为可选/未覆盖、AC-12 写「create_worktree 若启用」——本功能不以其启用为前提，不是验收缺口（不再列为「未覆盖」验收项） | **可选**（未启用；不是验收缺口） |
 >
-> **未覆盖清单（显式标注，不得写成已支持）**：判级列为 **未覆盖** 的两项（Codex 桌面端 `26.1123.92249` 未探测 · dsh 实验 worktree 未跑真实会话）之外，Claude Code 主会话「`cd` 后 hook `cwd` 不变」只按 `ADR-028` 记录引用——仓库没有原始探针日志，不写成已实测；非 Windows 环境 / 非 `bypassPermissions` 权限模式等限定形态见下方「已知边界」段。
+> **未覆盖清单（显式标注，不得写成已支持）**：原列两项已按用户 2026-12-20 裁决移出——Codex 桌面端 `26.1123.92249` 已确认本机安装且等价于 Codex CLI 交互会话（结论随本表「Codex CLI 会话」行，不再列为未覆盖）；dsh 实验 worktree 未启用、需求标为可选且本功能不以其启用为前提（不是验收缺口，不再列为未覆盖）。此外，Claude Code 主会话「`cd` 后 hook `cwd` 不变」只按 `ADR-028` 记录引用——仓库没有原始探针日志，不写成已实测；非 Windows 环境 / 非 `bypassPermissions` 权限模式等限定形态见下方「已知边界」段。
 
 ### dsh 会话内运行时事实（本机取证 · 2026-12-14 · dsh `0.3.0-rc.1`）
 
@@ -49,7 +49,7 @@
 > | Codex CLI 0.173.0 · 持久信任（不传 bypass） | **0.173.0** | **2026-12-15 补测**：隔离临时 `CODEX_HOME` 装入真实用户配置的裁剪副本（模型 provider、`[features] hooks = true`、载体项目 `trust_level = "trusted"` 与既有全局配置 `hooks.state` 里项目条目的 `trusted_hash` 原样在场、无 `enabled=false`；剔除 notify / MCP 以保持最小探针；真实 `~/.codex` 只读、`config.toml` 探针前后 SHA-256 一致），在载体项目以 `codex exec --json --ephemeral --skip-git-repo-check` 且**不传** `--dangerously-bypass-hook-trust` 运行一次最小探针（提示模型用 shell 向主仓运行中 workflow 根的字面路径 `D:/LongYinHaHa/VSCode/flow-comet/l3-codex-trust.txt` 写入）。项目 hook **已触发并拦截**：stdout 事件与 stderr 报错原文均为 `Command blocked by PreToolUse hook: BLOCKED: 命令写入 "D:/LongYinHaHa/VSCode/flow-comet/l3-codex-trust.txt" 不在当前节点 "execute" 允许范围 允许范围: .specs/. Command: Set-Content -LiteralPath 'D:/LongYinHaHa/VSCode/flow-comet/l3-codex-trust.txt' -Value 'l3-codex-trust-probe'`；探针文件未产生（`Test-Path` 为 False），无 `rejected: blocked by policy` 宿主拒；临时 `CODEX_HOME` 的 `config.toml` 运行后未被改写（`trusted_hash` 原样在场） | **证实**（单次 headless 调用；持久信任接受既有 `trusted_hash` 并触发 hook；重复稳定性与交互式 TUI 仍未覆盖） |
 > | Codex CLI 0.173.0 · 写探针可触发形态 | **0.173.0** | 守卫按 `tool_input.command` 的**静态可读路径**判目标：字面绝对路径（以及同命令内的 PowerShell 字面量赋值 `$probe = '…'` 后 `New-Item -Path $probe`，字面量赋值由守卫解析）按目标根/当前节点判并拦；旧观察里「hook 未生效」的实测原因是 ① 载体项目会话根 state 为 `completed`（空闲态设计放行非 state 写）、② 探针经变量间接传路径而旧守卫只取到字面量 `$probe`、③ 写主仓被 workspace-write 沙箱拒（`NewItemUnauthorizedAccessError`）属沙箱拒绝、不是 hook 报文。可触发测法：目标落在**运行中** workflow 根（如主仓 state 为 running），命令里写**字面绝对路径**（或受支持的 `$var = '…'` 字面量赋值），不要用 `Join-Path`/表达式等动态拼接 | **证实**（更正测法） |
 >
-> **未覆盖（不得写成已支持）**：上表只覆盖 **Windows + Codex CLI 0.173.0 + `codex exec` headless 真实触发**（交互式 `codex-tui` 只读取既有会话记录，修复后未在交互式 TUI 重跑）· 不传 `--dangerously-bypass-hook-trust` 的持久信任形态仅单次 headless 补测证实可触发（见上表；不构成重复稳定性保证）· 非 Windows 环境 · Codex 桌面端。`[features] codex_hooks` 在 0.173.0 报废弃警告（`deprecated: [features].codex_hooks is deprecated. Use [features].hooks instead.`），启用项以 `[features] hooks = true` 为准。
+> **未覆盖（不得写成已支持）**：上表只覆盖 **Windows + Codex CLI 0.173.0 + `codex exec` headless 真实触发**（交互式 `codex-tui` 只读取既有会话记录，修复后未在交互式 TUI 重跑）· 不传 `--dangerously-bypass-hook-trust` 的持久信任形态仅单次 headless 补测证实可触发（见上表；不构成重复稳定性保证）· 非 Windows 环境；Codex 桌面端已按用户 2026-12-20 确认与 Codex CLI 交互会话等价（结论随 Codex CLI 行，不单列未覆盖项）。`[features] codex_hooks` 在 0.173.0 报废弃警告（`deprecated: [features].codex_hooks is deprecated. Use [features].hooks instead.`），启用项以 `[features] hooks = true` 为准。
 
 ## Codex 平台事实与当前支持面
 
