@@ -702,7 +702,7 @@ function seedUnconfirmedResult({ projectRoot, changeId, treeRoot, proposal, adde
     snapshotDir: seedSnapshotDir(treeRoot, changeId),
     copy: [],
     recovery: [
-      '确认两列归属（可手工调整清单文件的列）后重跑：' + reseed,
+      '向用户展示两列候选（only-in / in-and-back）并取得明确确认后重跑（可手工调整清单文件的列）：' + reseed,
       '只想看差异不落地：加 --dry-run',
     ],
   };

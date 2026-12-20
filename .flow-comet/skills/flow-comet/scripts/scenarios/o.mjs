@@ -2104,6 +2104,44 @@ export const ENTRIES = [
         '定根要带树内 state 判据，否则未带 + 空闲会被判成在主仓跑',
       );
 
+      // 未点名目标 change（如裸 /flow-comet）：问一次，问不到就停；绝不默认主仓正在跑的 activeChange；
+      // 非交互会话把该决策报告为未决并停下。这条规则须在入口节、且定根的 Step 0 同口径。
+      const bareInvocationRule = entryLines.find(
+        (line) => line.startsWith('- **未点名目标 change') && line.includes('裸 `/flow-comet`'),
+      );
+      assertTrue(bareInvocationRule !== undefined, '入口册应写明未点名目标 change（如裸 /flow-comet）时怎么办');
+      for (const token of ['上下文', '问一次', '问不到就停', '绝不默认主仓正在跑的 `activeChange`', '非交互', '未决']) {
+        assertTrue(bareInvocationRule.includes(token), '未点名目标 change 规则应写明「' + token + '」');
+      }
+      assertTrue(
+        entryLines.indexOf(bareInvocationRule) < decisionCore,
+        '未点名目标 change 规则应落在入口节里（Decision Core 之前）',
+      );
+      assertTrue(
+        stepZero.includes('未点名目标 change') && stepZero.includes('绝不默认'),
+        '定根要带「未点名目标 change」的停止判据（绝不默认主仓正在跑的 change）',
+      );
+
+      // 建树遇到 seed-unconfirmed：先展示两列候选（only-in / in-and-back；差异形态另列新增 / 消失），
+      // 取得用户明确确认后才可 --resume --confirm-seed；不得自行确认，非交互会话报告未决并停下。
+      const seedConfirmRule = entryLines.find(
+        (line) => line.includes('STOP: seed-unconfirmed') && line.includes('必须先向用户确认'),
+      );
+      assertTrue(seedConfirmRule !== undefined, '入口册应写明 STOP: seed-unconfirmed 停下时先向用户确认种子清单');
+      for (const token of ['only-in', 'in-and-back', '新增', '消失', '明确确认', '--resume --confirm-seed', '不得自行加 `--confirm-seed`', '非交互', '未决']) {
+        assertTrue(seedConfirmRule.includes(token), '种子确认规则应写明「' + token + '」');
+      }
+      const stageOneLine = entryLines.findIndex((line) => line.startsWith('**阶段 1（cwd = 树'));
+      assertTrue(
+        stageOneLine > 0 && entryLines.indexOf(seedConfirmRule) < stageOneLine,
+        '种子确认规则应落在建树小节里（阶段 1 之前）',
+      );
+      const changeTreeText = fs.readFileSync(path.join(SCRIPTS_DIR, 'change-tree.mjs'), 'utf8');
+      assertTrue(
+        changeTreeText.includes('向用户展示两列候选') && changeTreeText.includes('明确确认'),
+        '建树脚本的 seed-unconfirmed 恢复指引应要求向用户展示两列候选并取得明确确认',
+      );
+
       const execute = fs.readFileSync(path.join(SCRIPTS_DIR, '..', '..', 'flow-comet-execute', 'SKILL.md'), 'utf8');
       for (const token of ['绝对路径', '树内引擎副本', 'write_files', '不扩节点白名单']) {
         assertTrue(execute.includes(token), '执行册应写明 ' + token);

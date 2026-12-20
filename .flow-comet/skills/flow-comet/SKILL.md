@@ -29,7 +29,9 @@ description: "Use when the user wants the flow-comet managed workflow for flow-k
 | `/flow-comet 实现需求：…` | 主仓**忙**：`state.activeChange` 非空且 `status !== 'completed'` | **问一次**是否用树（结构化提问工具；当前版本没有就退回文本提问 + 内联确认）。问不到就停——不默认并入主仓正在跑的那条线 |
 | `/flow-comet 实现需求：…` | 主仓**空闲**：无 `activeChange` 或已完成 | 在主仓跑，不建树 |
 
-**先判「会话是不是开在树里」，再套上表**：上表三行判的是**主仓会话**的入口；会话根或命令 cwd 落在树根里（`<平台目录>/worktrees/<change-id>`）就是**树内会话**，不套这三行——尤其「未带 + 主仓空闲 → 在主仓跑」对树内会话是误判（树里跑的不是主仓那条线）。树内会话按**树自己的 state** 收口：
+- **未点名目标 change（如裸 `/flow-comet`）**：用户没点名 change、上下文也定不出目标 change 时（主仓正在跑的 `activeChange` **不算**已确定的目标 change），**问一次**要跑哪个 change——结构化提问工具；当前版本没有就退回文本提问 + 内联确认；问不到就停，**绝不默认主仓正在跑的 `activeChange`**（不进 `entry`、不加载节点技能、不写 state / 工件）；非交互会话按「用户决策」分类把该决策报告为未决并停下，不替用户选择。
+
+**先判「会话是不是开在树里」，再套上表**：上表三行与上一条「未点名目标 change」规则判的是**主仓会话**的入口；会话根或命令 cwd 落在树根里（`<平台目录>/worktrees/<change-id>`）就是**树内会话**，不套这三行——尤其「未带 + 主仓空闲 → 在主仓跑」对树内会话是误判（树里跑的不是主仓那条线）。树内会话按**树自己的 state** 收口：
 
 - **树里已有 state** → 用其 `activeChange` 定目标 change（一棵树一个 change），不再问一次。
 - **`activeChange` 为空、或状态已完成** → **停 / 问一次**（按下面「用户决策」分类），不当成有 change、不接着往下推。
@@ -44,6 +46,8 @@ node .claude/skills/flow-comet/scripts/change-tree.mjs create <change-id> [--bra
 ```
 
 一次做完：`git worktree add -b <前缀><change-id>`（平台路径 CC `.claude/worktrees/<change-id>` · dsh `.dsh/worktrees/<change-id>` · Codex `.agents/worktrees/<change-id>`，从项目默认分支起；前缀与 `init --branch-prefix` **取自同一算法**）· 铺平台安装面（技能树 + hook + 协议 + 模板 + rules / AGENTS.md；缺一即停，不静默降级成裸树）· 首扫被忽略的面生成两列种子清单 `.flow-comet/change-seed-list.json`（只带进 / 带进并带回）并按清单复制 · 留种子快照 `.specs/<change-id>/.seed/`。**新建时路径或分支已存在 → 停**（不覆盖残留）；恢复既有 change 用既有树 / 分支、不重建；**已在主仓开始的 change 不迁移**（要树请新开 change）。
+
+**`STOP: seed-unconfirmed` 必须先向用户确认种子清单**：`change-tree.mjs create` 因 `seed-unconfirmed` 停下时（首次建树的两列候选，或清单与当前被忽略面对不上），先把候选清单展示给用户——两列 `only-in`（只带进）与 `in-and-back`（带进并带回），差异形态另列新增 / 消失——取得用户**明确确认**后才可带 `--resume --confirm-seed` 重跑；**不得自行加 `--confirm-seed`**。非交互会话不自行确认——把候选报告为未决并停下（按「用户决策」分类）。
 
 **阶段 1（cwd = 树，跑 open…archive）**——建树输出已给出可照抄的三行（树根、树内脚本与同源前缀、入口声明）：
 
@@ -74,7 +78,7 @@ node "<树>/.claude/skills/flow-comet/scripts/workflow-state.mjs" init <change-i
 
 **Step 0：确定当前节点与意图**
 
-0. **先定根**：按「入口三分支与工作树」判定本会话跑在树里还是主仓——**先判会话是不是开在树里**（会话根或命令 cwd 在树根里 → 树）：在树里 → 按树自己的 state 收口（已有 state → 用其 `activeChange`；`activeChange` 为空或已完成 → 停 / 问一次；树里还没有 state → 停，由主仓会话完成 `init`，不在树里从头 init）；不在树里才套主仓三分支（带 `使用worktree` → 树；未带 + 主仓忙 → 问一次；未带 + 空闲 → 主仓）。根定了，后面的节点检测才有对象。
+0. **先定根**：按「入口三分支与工作树」判定本会话跑在树里还是主仓——**先判会话是不是开在树里**（会话根或命令 cwd 在树根里 → 树）：在树里 → 按树自己的 state 收口（已有 state → 用其 `activeChange`；`activeChange` 为空或已完成 → 停 / 问一次；树里还没有 state → 停，由主仓会话完成 `init`，不在树里从头 init）；不在树里才套主仓三分支（未点名目标 change 且定不出目标 → 问一次 / 停，绝不默认主仓正在跑的 `activeChange`；带 `使用worktree` → 树；未带 + 主仓忙 → 问一次；未带 + 空闲 → 主仓）。根定了，后面的节点检测才有对象。
 
 1. 检查 workflow protocol 的有序 Node 列表（open→design→plan→execute→subagent-execute→review→verify→archive）。
 2. 运行 `node .claude/skills/flow-comet/scripts/workflow-state.mjs status` 确认检测到的节点。
