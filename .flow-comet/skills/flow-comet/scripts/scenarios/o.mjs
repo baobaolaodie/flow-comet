@@ -1290,6 +1290,64 @@ export const ENTRIES = [
       const churnText = fs.readFileSync(churnMain, 'utf8');
       const churnExpected = guardBase + Array.from({ length: churnTicks }, (_, index) => '- 写入前又被改 ' + String(index + 1) + '\n').join('');
       assertTrue(churnText === churnExpected, '停下时不得写坏主仓文件（只应有外部写者的追加）：\n' + churnText);
+      // 并发写占用（EPERM/EACCES/EBUSY）：写 / rename 被另一个写者挡住不是意外错误，按并发改写走同一
+      // 有限次重试 / 重算路径；耗尽后返回 main-file-churning；非并发错误（EIO）原样抛出（不吞成停因）。
+      const fsErrRoot = path.join(guardRoot, 'fs-errors');
+      writeFile(fsErrRoot, 'NOTES.md', guardBase + '- 主仓原有\n');
+      const fsErrFile = path.join(fsErrRoot, 'NOTES.md');
+      let epermTries = 0;
+      const epermOnce = await writeGuardedFile({
+        file: fsErrFile,
+        compute: (current) => mergeThreeWay({ base: guardBase, main: current, tree: guardTree, kind: 'lines' }),
+        write: async (text) => {
+          epermTries += 1;
+          if (epermTries === 1) {
+            const error = new Error("EPERM: operation not permitted, rename '" + fsErrFile + ".tmp' -> '" + fsErrFile + "'");
+            error.code = 'EPERM';
+            throw error;
+          }
+          fs.writeFileSync(fsErrFile, text, 'utf8');
+        },
+      });
+      assertTrue(epermOnce.ok === true && epermOnce.written === true && epermOnce.attempts === 2,
+        '写 / rename 撞并发占用（EPERM）一次应重试成功：' + JSON.stringify(epermOnce));
+      const epermOnceText = fs.readFileSync(fsErrFile, 'utf8');
+      assertTrue(epermOnceText.includes('- 主仓原有') && epermOnceText.includes('- 树新增'),
+        'EPERM 重试成功后合并结果应落盘：\n' + epermOnceText);
+      writeFile(fsErrRoot, 'CHURN-EPERM.md', guardBase);
+      const epermChurnFile = path.join(fsErrRoot, 'CHURN-EPERM.md');
+      let epermChurnTries = 0;
+      const epermChurned = await writeGuardedFile({
+        file: epermChurnFile,
+        compute: (current) => mergeThreeWay({ base: guardBase, main: current, tree: guardTree, kind: 'lines' }),
+        write: async () => {
+          epermChurnTries += 1;
+          const error = new Error("EBUSY: resource busy or locked, rename '" + epermChurnFile + ".tmp' -> '" + epermChurnFile + "'");
+          error.code = 'EBUSY';
+          throw error;
+        },
+      });
+      assertTrue(epermChurned.ok === false && epermChurned.code === HANDBACK_CODES.MAIN_CHANGING,
+        '反复并发占用（EBUSY）应归入 main-file-churning：' + JSON.stringify(epermChurned));
+      assertTrue(epermChurned.attempts === epermChurnTries && epermChurnTries >= 2,
+        '并发占用应走有限次重试（尝试 ' + String(epermChurned.attempts) + ' / 写入 ' + String(epermChurnTries) + '）');
+      assertTrue(String(epermChurned.message).includes('CHURN-EPERM.md'), '归入并发停手应点名文件：' + String(epermChurned.message));
+      assertTrue(fs.readFileSync(epermChurnFile, 'utf8') === guardBase, '并发占用停手不得写坏主仓文件');
+      let eioError = null;
+      try {
+        await writeGuardedFile({
+          file: epermChurnFile,
+          compute: (current) => mergeThreeWay({ base: guardBase, main: current, tree: guardTree, kind: 'lines' }),
+          write: async () => {
+            const error = new Error('EIO: i/o error, write');
+            error.code = 'EIO';
+            throw error;
+          },
+        });
+      } catch (error) {
+        eioError = error;
+      }
+      assertTrue(eioError !== null && eioError.code === 'EIO', '非并发写错误（EIO）应原样抛出：' + String(eioError && eioError.message));
       // 运行级（真收尾入口）：停因点名文件、命令行报文打出恢复指引；停下时主仓项目级文件一个都没坏，
       // 树与备份也都还在。随后「另一个写者停下来」再重跑——恢复指引给的那一步真能收口，两边改动同时在。
       const hbMain = path.join(dir, 'hb', 'main');

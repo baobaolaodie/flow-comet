@@ -20,6 +20,7 @@ import { assertExit, assertNotOut, assertOut, assertTrue, copyTreePortable, runH
 import {
   CHANGE_ID,
   CHANGE_TREE_SCRIPT,
+  HANDBACK_CHANGELOG_BASE,
   HANDBACK_CONTEXT_BASE,
   HANDBACK_SCRIPT,
   REPO_ROOT,
@@ -65,6 +66,21 @@ function readText(file) {
   return fs.readFileSync(file, 'utf8');
 }
 
+function listTmpFiles(root) {
+  const found = [];
+  const walk = (current) => {
+    let entries;
+    try { entries = fs.readdirSync(current, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile() && entry.name.endsWith('.tmp')) found.push(full);
+    }
+  };
+  walk(root);
+  return found;
+}
+
 // 受限沙箱测试预载：让子进程里的 pipe 捕获在 spawn 层被拒 EPERM，模拟 dsh Windows ACL 受限令牌沙箱
 // —— git 的 execFileSync / execSync 抛 EPERM，任意 spawnSync 带 pipe stdio 返回 error.code=EPERM
 // （与 Node 在受限会话中的返回形态一致）；只有改走文件型 stdio 回退的共享捕获能继续。
@@ -102,6 +118,52 @@ function writeGitEpermPreload(dir) {
 function forcedGitEnv(preloadFile, extras = {}) {
   return {
     FLOW_COMET_GIT_FORCE_EPERM: '1',
+    NODE_OPTIONS: '--require ' + JSON.stringify(preloadFile.split('\\').join('/')),
+    ...extras,
+  };
+}
+
+// 收尾交接测试预载：让主仓 `.specs/` 直接子文件的原子写 rename 像被并发写者占住一样失败
+// （EPERM；eio 模式用 EIO 验证非并发错误不被吞）。只经测试的 NODE_OPTIONS=--require 注入——
+// 生产代码不认识这些变量，默认不加载。once 让每个目标文件首次 rename 失败一次，always 每次失败；
+// 可选 TARGET 把失败限定到一个文件名（验证「前一面已写、后一面停手」的半合并恢复）。
+function writeHandbackRenameFailPreload(dir) {
+  const file = path.join(dir, 'handback-rename-fail-preload.cjs');
+  fs.writeFileSync(file, [
+    "const fs = require('fs');",
+    "const path = require('path');",
+    "const mode = process.env.FLOW_COMET_HANDBACK_TEST_RENAME_FAIL;",
+    "const scopeDir = process.env.FLOW_COMET_HANDBACK_TEST_RENAME_DIR || '';",
+    "const targetBase = process.env.FLOW_COMET_HANDBACK_TEST_RENAME_TARGET || '';",
+    "const logFile = process.env.FLOW_COMET_HANDBACK_TEST_RENAME_LOG || '';",
+    "if (mode === 'once' || mode === 'always' || mode === 'eio') {",
+    "  const failed = new Set();",
+    "  const originalRename = fs.promises.rename;",
+    "  fs.promises.rename = async function (oldPath, newPath) {",
+    "    const resolved = path.resolve(String(newPath));",
+    "    const base = path.basename(resolved);",
+    "    const sameDir = scopeDir === '' || path.dirname(resolved) === path.resolve(scopeDir);",
+    "    if (!sameDir || (targetBase !== '' && base !== targetBase)) return originalRename.call(this, oldPath, newPath);",
+    "    if (mode === 'once' && failed.has(resolved)) return originalRename.call(this, oldPath, newPath);",
+    "    failed.add(resolved);",
+    "    if (logFile !== '') fs.appendFileSync(logFile, base + '\\n');",
+    "    const code = mode === 'eio' ? 'EIO' : 'EPERM';",
+    "    const prefix = mode === 'eio' ? 'EIO: i/o error' : 'EPERM: operation not permitted';",
+    "    const error = new Error(prefix + \", rename '\" + String(oldPath) + \"' -> '\" + String(newPath) + \"'\");",
+    "    error.code = code;",
+    "    error.syscall = 'rename';",
+    "    error.path = String(oldPath);",
+    "    error.dest = String(newPath);",
+    "    throw error;",
+    "  };",
+    "}",
+    "",
+  ].join('\n'), 'utf8');
+  return file;
+}
+
+function handbackRenameFailEnv(preloadFile, extras = {}) {
+  return {
     NODE_OPTIONS: '--require ' + JSON.stringify(preloadFile.split('\\').join('/')),
     ...extras,
   };
@@ -780,6 +842,128 @@ const RAW_ENTRIES = [
       const churnInvalidContext = readText(path.join(churnInvalid.main, '.specs', 'CONTEXT.md'));
       assertTrue(!churnInvalidContext.includes('- 外部写者（测试接缝）'),
         '未识别的 FLOW_COMET_HANDBACK_TEST_MUTATE 取值不应激活测试接缝：\n' + churnInvalidContext);
+
+      // 并发写占用原子写 rename（真实命令行 + 测试预载）：另一个写者反复写主仓目标文件时，Windows 上
+      // 原子写的 rename 会被系统拒绝（EPERM/EACCES/EBUSY）。这类错误是并发改写，必须按写前护栏的
+      // 有限次重试/重算处理——成功时两边改动都在；重试耗尽按 main-file-churning 停手（exit 2），
+      // 不得漏成 unexpected-error（exit 1），也不得留下 .tmp 或写坏主仓文件。预载只在测试里经
+      // NODE_OPTIONS=--require 注入（默认不加载），生产代码不认识这些测试变量。
+      const renamePreload = writeHandbackRenameFailPreload(dir);
+      // (a) once：每个主仓文件首次 rename 失败一次 + 写前被外部写者改一次 → 重读重算后成功，
+      // 外部写者追加与树侧改动都落盘，.tmp 临时文件被清理。
+      const renameOnceLog = path.join(dir, 'rename-once.log');
+      const renameOnce = writeHandbackScenario(path.join(dir, 'rename-once'));
+      const renameOnceRun = runCli(HANDBACK_SCRIPT, ['run', renameOnce.change, '--root', renameOnce.main], renameOnce.main, handbackRenameFailEnv(renamePreload, {
+        FLOW_COMET_HANDBACK_TEST_RENAME_FAIL: 'once',
+        FLOW_COMET_HANDBACK_TEST_RENAME_DIR: path.join(renameOnce.main, '.specs'),
+        FLOW_COMET_HANDBACK_TEST_RENAME_LOG: renameOnceLog,
+        FLOW_COMET_HANDBACK_TEST_MUTATE: 'once',
+      }));
+      assertExit(renameOnceRun, 0);
+      assertOut(renameOnceRun, 'HANDBACK: ' + renameOnce.change + '（completed）');
+      const renameOnceFailures = readText(renameOnceLog).trim().split(/\r?\n/).filter((line) => line !== '');
+      for (const face of ['CONTEXT.md', 'LESSONS.md', 'CHANGELOG.md']) {
+        assertTrue(renameOnceFailures.filter((name) => name === face).length === 1,
+          '每个主仓文件第一次 rename 应撞一次 EPERM（预载）：' + face + ' → ' + JSON.stringify(renameOnceFailures));
+      }
+      const renameOnceContext = readText(path.join(renameOnce.main, '.specs', 'CONTEXT.md'));
+      assertTrue(renameOnceContext.includes('- 外部写者（测试接缝）') && renameOnceContext.includes('| treeterm | 树术语 |'),
+        'rename 失败重试后应重算并保住外部写者与树侧改动：\n' + renameOnceContext);
+      const renameOnceChangelog = readText(path.join(renameOnce.main, '.specs', 'CHANGELOG.md'));
+      assertTrue(renameOnceChangelog.includes('- 外部写者（测试接缝）') && renameOnceChangelog.includes('| 树行 |'),
+        'CHANGELOG 的 rename 失败重试后两边改动都要在：\n' + renameOnceChangelog);
+      const renameOnceLessons = readText(path.join(renameOnce.main, '.specs', 'LESSONS.md'));
+      assertTrue(renameOnceLessons.includes('- 外部写者（测试接缝）') && renameOnceLessons.includes('### L-005 · [proc] 树条目'),
+        'LESSONS 的 rename 失败重试后外部写者追加与续编树条目都要在：\n' + renameOnceLessons);
+      assertTrue(listTmpFiles(path.join(renameOnce.main, '.specs')).length === 0,
+        'rename 失败后不得留下 .tmp 临时文件：' + listTmpFiles(path.join(renameOnce.main, '.specs')).join(', '));
+
+      // (b) always：主仓 CHANGELOG 的 rename 始终被并发写占用（EPERM）→ 前两面已写入、第三面停手：
+      // 退出码 2 + STOP main-file-churning（不是 unexpected-error），报文 / 清单 / journal 点名停手面
+      // 与已写入面，临时文件清理干净；清掉失败后重跑复用备份与归档复制并完成。
+      const renameAlwaysLog = path.join(dir, 'rename-always.log');
+      const renameAlways = writeHandbackScenario(path.join(dir, 'rename-always'));
+      const renameAlwaysSpecs = path.join(renameAlways.main, '.specs');
+      const renameAlwaysChangelogFile = path.join(renameAlwaysSpecs, 'CHANGELOG.md');
+      const renameAlwaysRun = runCli(HANDBACK_SCRIPT, ['run', renameAlways.change, '--root', renameAlways.main], renameAlways.main, handbackRenameFailEnv(renamePreload, {
+        FLOW_COMET_HANDBACK_TEST_RENAME_FAIL: 'always',
+        FLOW_COMET_HANDBACK_TEST_RENAME_DIR: renameAlwaysSpecs,
+        FLOW_COMET_HANDBACK_TEST_RENAME_TARGET: 'CHANGELOG.md',
+        FLOW_COMET_HANDBACK_TEST_RENAME_LOG: renameAlwaysLog,
+      }));
+      assertExit(renameAlwaysRun, 2);
+      assertOut(renameAlwaysRun, 'STOP: main-file-churning');
+      assertOut(renameAlwaysRun, '.specs/CHANGELOG.md');
+      assertOut(renameAlwaysRun, 'RECOVERY: 等另一个写者停下来');
+      assertOut(renameAlwaysRun, 'RECOVERY: 重跑会复用已完成的备份与归档复制');
+      assertOut(renameAlwaysRun, 'RECOVERY: 已写入的面不会被回滚');
+      assertNotOut(renameAlwaysRun, 'unexpected-error');
+      const renameAlwaysStopLine = renameAlwaysRun.output.split(/\r?\n/).find((line) => line.startsWith('STOP: main-file-churning')) ?? '';
+      assertTrue(renameAlwaysStopLine.includes('已写入：') && renameAlwaysStopLine.includes('.specs/CONTEXT.md') && renameAlwaysStopLine.includes('.specs/LESSONS.md'),
+        '停手报文应点名已写入的面（半合并可见）：\n' + renameAlwaysRun.output);
+      assertTrue(renameAlwaysRun.output.split(/\r?\n/).some((line) => line.trim().startsWith('COPY:') && line.includes('.specs/CONTEXT.md') && line.includes('.specs/LESSONS.md')),
+        '停手清单应列出已写入的面：\n' + renameAlwaysRun.output);
+      const renameAlwaysFailures = readText(renameAlwaysLog).trim().split(/\r?\n/).filter((line) => line !== '');
+      assertTrue(renameAlwaysFailures.length >= 2 && renameAlwaysFailures.every((name) => name === 'CHANGELOG.md'),
+        'always 应反复撞 CHANGELOG 的 rename EPERM（至少两轮尝试）：' + JSON.stringify(renameAlwaysFailures));
+      const renameAlwaysContext = readText(path.join(renameAlwaysSpecs, 'CONTEXT.md'));
+      const renameAlwaysLessons = readText(path.join(renameAlwaysSpecs, 'LESSONS.md'));
+      const renameAlwaysChangelog = readText(renameAlwaysChangelogFile);
+      assertTrue(renameAlwaysContext.includes('| treeterm | 树术语 |'), '停手前已写入的 CONTEXT 应带树侧改动：\n' + renameAlwaysContext);
+      assertTrue(renameAlwaysLessons.includes('### L-005 · [proc] 树条目'), '停手前已写入的 LESSONS 应带续编后的树条目：\n' + renameAlwaysLessons);
+      assertTrue(renameAlwaysChangelog === HANDBACK_CHANGELOG_BASE, '停手面 CHANGELOG 必须保持原样（不得写坏）：\n' + renameAlwaysChangelog);
+      assertTrue(listTmpFiles(renameAlwaysSpecs).length === 0,
+        '停手后不得残留 .tmp 临时文件：' + listTmpFiles(renameAlwaysSpecs).join(', '));
+      const renameAlwaysJournal = JSON.parse(readText(path.join(renameAlways.tree, '.specs', renameAlways.change, '.handback', 'journal.json')));
+      const renameAlwaysMergeStep = renameAlwaysJournal.steps.find((step) => step.id === 'merge');
+      assertTrue(renameAlwaysMergeStep !== undefined && renameAlwaysMergeStep.status === 'failed',
+        'journal 应记下合并步失败（停手）：' + JSON.stringify(renameAlwaysMergeStep));
+      assertTrue(Array.isArray(renameAlwaysMergeStep.detail.written)
+        && renameAlwaysMergeStep.detail.written.includes('.specs/CONTEXT.md')
+        && renameAlwaysMergeStep.detail.written.includes('.specs/LESSONS.md')
+        && !renameAlwaysMergeStep.detail.written.includes('.specs/CHANGELOG.md'),
+        'journal 应记下停手前已写入的面：' + JSON.stringify(renameAlwaysMergeStep.detail));
+      assertTrue(renameAlwaysJournal.lastCompleted === 'archive-copy',
+        '停手应报告最后完成步 archive-copy：' + String(renameAlwaysJournal.lastCompleted));
+      const renameAlwaysBackups = fs.readdirSync(path.join(renameAlways.main, '.specs', 'backups'));
+      assertTrue(renameAlwaysBackups.length === 1, '停手时备份应恰好一份：' + renameAlwaysBackups.join(', '));
+      assertTrue(fs.existsSync(path.join(renameAlways.main, '.specs', 'archive', renameAlways.archiveName, 'SUMMARY.md')),
+        '停手时归档复制应仍在（供重跑复用）');
+      // 清掉失败（不再注入预载与环境变量）后重跑：复用备份与归档复制，完成收尾，三份文件都带树侧改动。
+      const renameRecoveredRun = runCli(HANDBACK_SCRIPT, ['run', renameAlways.change, '--root', renameAlways.main, '--json'], renameAlways.main);
+      assertExit(renameRecoveredRun, 0);
+      const renameRecovered = parseCommandJson(renameRecoveredRun);
+      assertTrue(renameRecovered.status === 'completed',
+        '清掉失败后重跑应完成：' + JSON.stringify({ status: renameRecovered.status, code: renameRecovered.code, message: renameRecovered.message }));
+      assertTrue(renameRecovered.backup !== null && renameRecovered.backup.reused === true,
+        '重跑应复用已完成的备份：' + JSON.stringify(renameRecovered.backup));
+      assertTrue(renameRecovered.archive !== null && renameRecovered.archive.reused === true,
+        '重跑应复用已完成的归档复制：' + JSON.stringify(renameRecovered.archive));
+      assertTrue(fs.readdirSync(path.join(renameAlways.main, '.specs', 'backups')).length === 1, '重跑不应重复写备份');
+      const renameRecoveredContext = readText(path.join(renameAlwaysSpecs, 'CONTEXT.md'));
+      const renameRecoveredLessons = readText(path.join(renameAlwaysSpecs, 'LESSONS.md'));
+      const renameRecoveredChangelog = readText(renameAlwaysChangelogFile);
+      assertTrue(renameRecoveredContext.includes('| treeterm | 树术语 |') && renameRecoveredContext.includes('**树决策**: 树内容'),
+        '重跑后 CONTEXT 应有树侧改动：\n' + renameRecoveredContext);
+      assertTrue(renameRecoveredLessons.includes('### L-005 · [proc] 树条目'), '重跑后 LESSONS 应有续编后的树条目：\n' + renameRecoveredLessons);
+      assertTrue(renameRecoveredChangelog.includes('| 树行 |'), '重跑后 CHANGELOG 应写入树行：\n' + renameRecoveredChangelog);
+      assertTrue(listTmpFiles(renameAlwaysSpecs).length === 0, '重跑后不得残留 .tmp 临时文件');
+      // (c) 非并发错误保持原语义：EIO（磁盘错误）不是并发写占用，不得吞成 main-file-churning，
+      // 仍是 unexpected-error exit 1（报文选原错误）。
+      const renameEio = writeHandbackScenario(path.join(dir, 'rename-eio'));
+      const renameEioSpecs = path.join(renameEio.main, '.specs');
+      const renameEioRun = runCli(HANDBACK_SCRIPT, ['run', renameEio.change, '--root', renameEio.main, '--json'], renameEio.main, handbackRenameFailEnv(renamePreload, {
+        FLOW_COMET_HANDBACK_TEST_RENAME_FAIL: 'eio',
+        FLOW_COMET_HANDBACK_TEST_RENAME_DIR: renameEioSpecs,
+        FLOW_COMET_HANDBACK_TEST_RENAME_TARGET: 'CONTEXT.md',
+      }));
+      assertExit(renameEioRun, 1);
+      const renameEioResult = parseCommandJson(renameEioRun);
+      assertTrue(renameEioResult.status === 'stopped' && renameEioResult.code === 'unexpected-error',
+        '非并发写错误应保持 unexpected-error：' + JSON.stringify({ status: renameEioResult.status, code: renameEioResult.code }));
+      assertTrue(String(renameEioResult.message).includes('EIO'), '非并发写错误报文应保留原错误：' + String(renameEioResult.message));
+      assertTrue(readText(path.join(renameEioSpecs, 'CONTEXT.md')) === HANDBACK_CONTEXT_BASE, 'EIO 停手时主仓 CONTEXT 应保持原样');
+      assertTrue(listTmpFiles(renameEioSpecs).length === 0, 'EIO 后不得残留 .tmp 临时文件');
 
       // 真实归档路径的端到端：树里先真跑 archive 出口（归档出口按设计清空 activeChange——这正是交接在
       // 真实运行里拿到的树形态），再跑交接。夹具只铺「八个节点跑完、change 目录已搬进归档」的在途前提；

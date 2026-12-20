@@ -1234,6 +1234,17 @@ export async function createBackup(options = {}) {
 
 // ---------- 写入：先确认主仓这份文件仍是读到的版本，变了就重读重算（有限次） ----------
 
+// 并发写错误：另一个进程正在写 / 持有主仓目标文件时（典型是 Windows 上写者反复 append），原子写的
+// rename（或写）会被系统拒绝（EPERM / EACCES / EBUSY 等）。这类错误说明主仓文件正被并发改，语义上
+// 等价于「读到的版本已经不可靠」——与哈希不符走同一条有限次重试 / 重算路径，耗尽后按
+// main-file-churning 停手；磁盘错误（EIO / ENOSPC 等）不是并发，原样抛出（意外错误语义不变）。
+const CONCURRENT_MAIN_WRITE_CODES = new Set(['EPERM', 'EACCES', 'EBUSY', 'ETXTBSY', 'EAGAIN']);
+
+function isConcurrentMainWriteError(error) {
+  return Boolean(error) && typeof error === 'object'
+    && CONCURRENT_MAIN_WRITE_CODES.has(String(error.code ?? '').toUpperCase());
+}
+
 export async function writeGuardedFile(options = {}) {
   const file = path.resolve(String(options.file ?? ''));
   const attempts = Number.isInteger(options.attempts) && options.attempts > 0 ? options.attempts : DEFAULT_ATTEMPTS;
@@ -1275,7 +1286,20 @@ export async function writeGuardedFile(options = {}) {
     const afterHookText = readTextIfExists(file);
     const afterHookSha = afterHookText === null ? null : sha256Text(afterHookText);
     if (afterHookSha !== expected) continue;
-    await write(content);
+    try {
+      await write(content);
+    } catch (error) {
+      if (!isConcurrentMainWriteError(error)) throw error;
+      // 并发写占用导致写 / rename 失败：writeFileAtomic 的 catch 已尽力清掉同目录临时文件，
+      // 这里按「重读重算」继续下一轮（与哈希不符同一条有限次路径）。
+      if (attempt < attempts) continue;
+      return {
+        ok: false,
+        code: HANDBACK_CODES.MAIN_CHANGING,
+        attempts: attempt,
+        message: '主仓文件在写入时反复被并发占用或改写，停下不写：' + file,
+      };
+    }
     if (readTextIfExists(file) !== content) {
       return { ok: false, code: HANDBACK_CODES.WRITE_VERIFY_FAILED, attempts: attempt };
     }
@@ -2105,12 +2129,17 @@ export async function runHandback(options = {}) {
       const merged = await applyMergePlan({ plan, hooks: mergeHooks });
       if (!merged.ok) {
         result.conflicts = merged.conflicts;
-        await saveJournal('merge', 'failed', { conflicts: merged.conflicts });
+        result.merge = { files: merged.files, written: merged.written, reused: false };
+        await saveJournal('merge', 'failed', { conflicts: merged.conflicts, written: merged.written });
         if (merged.code === HANDBACK_CODES.MAIN_CHANGING) {
-          throw stop(HANDBACK_CODES.MAIN_CHANGING, '主仓文件在写入前反复被改，停下不写：' + merged.conflicts.map((row) => row.rel).join('、'), [
+          const written = Array.isArray(merged.written) ? merged.written : [];
+          const partialNote = written.length > 0 ? '（已写入：' + written.join('、') + '）' : '';
+          const recovery = [
             '等另一个写者停下来（或确认它已写完）后重跑',
             '重跑会复用已完成的备份与归档复制，不重复做',
-          ]);
+          ];
+          if (written.length > 0) recovery.push('已写入的面不会被回滚；重跑从断点继续：' + written.join('、'));
+          throw stop(HANDBACK_CODES.MAIN_CHANGING, '主仓文件被并发反复改写或占用，停下不写：' + merged.conflicts.map((row) => row.rel).join('、') + partialNote, recovery);
         }
         throw stop(HANDBACK_CODES.MERGE_CONFLICT, '同一行 / 同一条 / 同一个 key 被两边都改过，停下不写：' + merged.conflicts.map((row) => row.rel).join('、'), [
           '先看报文里的冲突文件与 key，把该处对齐（或把树里那份改成主仓的形态）后重跑',
