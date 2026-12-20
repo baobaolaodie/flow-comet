@@ -891,6 +891,12 @@ export const ENTRIES = [
       const source = fs.readFileSync(bridgePath, 'utf8');
       assertTrue(source.includes("FLOW_COMET_AGENT_DEPTH_SOURCE: 'dsh-bridge'"), '身份通道标记应以对象字面量形态写死');
       assertTrue(source.includes('normalizeToolWorkdir'), '归一规则应是具名实现（便于同判断言）');
+      // 守卫按 argv 的 --platform 识别平台（缺省回落 claude-code）；桥接 spawn 必须显式带 dsh，
+      // 否则 dsh 会话的 claim.platform 会记成 claude-code。
+      assertTrue(
+        /\[guardPath,\s*'before_tool',\s*'--platform',\s*'dsh'\]/.test(source),
+        "桥接 spawn 守卫的 argv 应带 --platform dsh",
+      );
     },
   },
   // ---------- 工作树生命周期：平台路径 / 分支来源 / 停因 / 两列种子 / init 命令同源（纯函数面） ----------

@@ -1442,12 +1442,17 @@ const RAW_ENTRIES = [
       bridge.apply({ on: (event, fn) => { events[event] = fn; } });
       const preExec = events['tools/pre-execute'];
       if (typeof preExec !== 'function') throw new Error('桥接未注册 tools/pre-execute 监听器');
-      const call = async (toolName, args, depth = 0) => {
+      const call = async (toolName, args, depth = 0, sessionId = null) => {
         let usedNext = false;
+        const header = { delegationDepth: depth };
+        if (sessionId !== null) {
+          header.id = sessionId;
+          header.cwd = project;
+        }
         const res = await preExec({
           name: toolName,
           arguments: args,
-          agent: { cwd: bridge.realpathExistingPath(project), session: { header: { delegationDepth: depth } } },
+          agent: { cwd: bridge.realpathExistingPath(project), session: { header } },
         }, () => { usedNext = true; });
         return { usedNext, reason: res && typeof res.reason === 'string' ? res.reason : '' };
       };
@@ -1476,6 +1481,14 @@ const RAW_ENTRIES = [
       const outside = await call('Write', { file_path: path.join(longTmp, 'outside-note.md') });
       assertTrue(!outside.usedNext, '根外写入应被包含性拦下');
       assertOut({ status: 0, output: outside.reason }, '不在项目根');
+
+      // 入口 marker 经桥接调用守卫：spawn 带 --platform dsh → claim.platform 落盘为 dsh（缺省记成 claude-code）。
+      const declared = await call('Bash', { workdir: tree, command: 'claim ' + CHANGE_ID + ' --root "' + tree + '"' }, 0, 'session-dsh');
+      assertTrue(declared.usedNext, '带入口 marker 的命令应放行：' + declared.reason);
+      const claimFile = claimPathFor(project, 'session-dsh');
+      assertTrue(fs.existsSync(claimFile), '入口 marker 应在会话根落盘 claim 文件：' + claimFile);
+      const claim = JSON.parse(readText(claimFile));
+      assertTrue(claim.platform === 'dsh', 'dsh 桥接调用的 claim.platform 应为 dsh，实际 ' + JSON.stringify(claim.platform));
     },
   },
   {

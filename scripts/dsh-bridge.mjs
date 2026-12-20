@@ -18,7 +18,7 @@
 //      deny；通过后传规范化长路径给 guard：
 //      避免短路径导致 guard 侧 target=null 跳过白名单判定 = fail-open）。
 //   6. 子进程调用**工具根**里的 guard：node <工具根>/.dsh/skills/flow-comet/scripts/
-//      comet-hook-guard.mjs + stdin JSON {tool_name, tool_input}；
+//      comet-hook-guard.mjs before_tool --platform dsh + stdin JSON {tool_name, tool_input}；
 //      spawn cwd 必须 = 工具根（相对 file_path 按 cwd 解析——cwd≠工具根会 fail-open；
 //      不得以设 env 替代 cwd）。同一次 spawn 里透传根、协议与会话身份：
 //        · FLOW_COMET_RUN_ROOT     = 工具根（引擎/守卫的根，不是会话根）；
@@ -540,7 +540,9 @@ function runGuard(guardContext, canonicalName, toolInput) {
     const guardPath = resolveGuardPath(guardContext.toolRoot);
     const child = spawn(
       process.execPath,
-      [guardPath, 'before_tool'],
+      // 平台标记必须显式传 dsh：守卫按 argv 识别平台（缺省回落 claude-code）——
+      // 不传会让 dsh 会话的 claim.platform 记错，平台相关解析（根内安装面/恢复命令）也会按错平台找。
+      [guardPath, 'before_tool', '--platform', 'dsh'],
       {
         // cwd 必须 = 工具根（硬性）：相对 file_path 按 cwd 解析，cwd≠工具根会 fail-open；
         // 不得以设 env 替代 cwd。工具根同时是 RUN_ROOT 的取值——守卫的相对路径基准一致。
