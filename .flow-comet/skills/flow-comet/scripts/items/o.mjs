@@ -399,6 +399,42 @@ const RAW_ENTRIES = [
       const recoveryText = missingFlowKit.output.split('\n').filter((line) => line.startsWith('RECOVERY:')).join('\n');
       assertTrue(recoveryText.includes('flow-kit'), '无本地 flow-kit 的恢复指引应点名 flow-kit：\n' + recoveryText);
       assertTrue(recoveryText.includes('网络') && recoveryText.includes('复制'), '无本地 flow-kit 的恢复指引应说明网络获取或手动复制：\n' + recoveryText);
+
+      // 标准安装布局（npm i -g flow-comet 后 fcomet init）：主仓有已装安装面，但没有项目本地
+      // scripts/prepare-env.mjs，也没有 node_modules/flow-comet → create 应从主仓已装面复制进树，
+      // 仍打印 INSTALL: ok · source installed-face，且树内安装面文件齐全。
+      const installedFaceProject = path.join(dir, 'installed-face-project');
+      writeFile(installedFaceProject, 'README.md', '# 已装项目\n');
+      writeFile(installedFaceProject, '.gitignore', ['.specs/', '.claude/', '.flow-comet/', 'flow-kit/', ''].join('\n'));
+      initRepo(installedFaceProject, 'dev');
+      commitAll(installedFaceProject, 'installed-face-base');
+      writeFile(installedFaceProject, '.claude/skills/flow-comet/SKILL.md', '# flow-comet\n');
+      writeFile(installedFaceProject, '.claude/skills/flow-comet/scripts/workflow-state.mjs', '// engine copy\n');
+      writeFile(installedFaceProject, '.claude/skills/flow-comet/reference/workflow-protocol.json', '{"schemaVersion":1,"nodes":[{"id":"open"}]}');
+      writeFile(installedFaceProject, '.claude/skills/flow-comet-open/SKILL.md', '# open\n');
+      writeFile(installedFaceProject, '.claude/rules/flow-comet-orchestration.md', '# rules\n');
+      writeFile(installedFaceProject, '.claude/settings.local.json', JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: 'command', command: 'node "${CLAUDE_PROJECT_DIR}/.claude/skills/flow-comet/scripts/comet-hook-guard.mjs"' }] }] } }, null, 2) + '\n');
+      for (const name of fixtureTemplates) writeFile(installedFaceProject, 'flow-kit/templates/' + name, '# template ' + name + '\n');
+      assertTrue(!fs.existsSync(path.join(installedFaceProject, 'scripts', 'prepare-env.mjs')), '标准安装布局不应有项目本地安装器');
+      assertTrue(!fs.existsSync(path.join(installedFaceProject, 'node_modules', 'flow-comet')), '标准安装布局不应有 node_modules/flow-comet');
+      const installedFaceCreated = runCli(CHANGE_TREE_SCRIPT, ['create', CHANGE_ID, '--root', installedFaceProject, '--platform', 'claude-code', '--confirm-seed'], installedFaceProject);
+      assertExit(installedFaceCreated, 0);
+      assertOut(installedFaceCreated, 'CREATE: ' + CHANGE_ID + '（created）');
+      assertOut(installedFaceCreated, 'INSTALL: ok · source installed-face');
+      assertNotOut(installedFaceCreated, 'installer-not-found');
+      const installedFaceTree = treePathFor(installedFaceProject);
+      for (const rel of [
+        '.claude/skills/flow-comet/SKILL.md',
+        '.claude/skills/flow-comet/scripts/workflow-state.mjs',
+        '.claude/skills/flow-comet/reference/workflow-protocol.json',
+        '.claude/skills/flow-comet-open/SKILL.md',
+        '.claude/rules/flow-comet-orchestration.md',
+        '.claude/settings.local.json',
+        'flow-kit/templates/CHANGE.md',
+      ]) {
+        assertTrue(fs.existsSync(path.join(installedFaceTree, rel)), '标准安装布局建树应复制安装面 ' + rel);
+      }
+      assertTrue(fs.readFileSync(path.join(installedFaceTree, '.claude', 'settings.local.json'), 'utf8').includes('comet-hook-guard.mjs'), '标准安装布局建树应保留树内 hook 配置');
     },
   },
 

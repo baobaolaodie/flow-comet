@@ -1032,6 +1032,7 @@ export const ENTRIES = [
       const createOptions = { root: repo, change: 'demo', platform: 'claude-code', branchPrefix: 'feat/', installer, confirmSeed: true };
       const created = await createTree(createOptions);
       assertTrue(created.status === 'created', '建树应成功: ' + JSON.stringify({ code: created.code, message: created.message }));
+      assertTrue(created.install?.source === 'explicit', '显式安装器建树的 source 应保持 explicit: ' + String(created.install?.source));
       const tree = path.join(repo, '.claude', 'worktrees', 'demo');
       assertTrue(fs.existsSync(tree), '树目录应存在');
       assertTrue(fs.existsSync(path.join(tree, '.claude', 'skills', 'flow-comet', 'SKILL.md')), '树里应有安装面');
@@ -1081,6 +1082,119 @@ export const ENTRIES = [
       assertTrue(String(notRepo.stdout).includes('STOP: not-a-repository'), '停因应可判别');
       const help = spawnSync(process.execPath, [cli, '--help'], { cwd: dir, encoding: 'utf8', timeout: 120000 });
       assertTrue(help.status === 0 && String(help.stdout).includes('用法'), '帮助应按完成退出');
+
+      // 标准安装布局（npm i -g flow-comet 后 fcomet init）：主仓有已装安装面，但没有项目本地
+      // scripts/prepare-env.mjs，也没有 node_modules/flow-comet。无安装器时应从主仓已装面复制进树，
+      // 而不是停在 installer-not-found；codex 的绝对守卫路径要改写到树，dsh/AGENTS 托管区要保留既有内容。
+      const faceRepo = path.join(dir, 'installed-face-repo');
+      fs.mkdirSync(faceRepo, { recursive: true });
+      assertTrue(git(['init'], faceRepo).status === 0, '安装面夹具仓库应能初始化');
+      git(['symbolic-ref', 'HEAD', 'refs/heads/dev'], faceRepo);
+      writeFile(faceRepo, '.gitignore', '.specs/\n.claude/\n.agents/\n.dsh/\n.codex/\n.flow-comet/\nflow-kit/\n');
+      writeFile(faceRepo, 'README.md', '# 已装项目\n');
+      const plainAgents = '# 项目自有说明\n\n保留用户内容。\n';
+      writeFile(faceRepo, 'AGENTS.md', plainAgents);
+      assertTrue(git(['add', '.gitignore', 'README.md', 'AGENTS.md'], faceRepo).status === 0, '安装面夹具基座应能暂存');
+      assertTrue(git(['-c', 'user.email=fixture@example.com', '-c', 'user.name=fixture', 'commit', '-m', 'base'], faceRepo).status === 0, '安装面夹具基座应能提交');
+      assertTrue(!fs.existsSync(path.join(faceRepo, 'scripts', 'prepare-env.mjs')), '标准安装布局不应有项目本地安装器');
+      assertTrue(!fs.existsSync(path.join(faceRepo, 'node_modules', 'flow-comet')), '标准安装布局不应有 node_modules/flow-comet');
+      for (const name of REQUIRED_TEMPLATES) writeFile(faceRepo, 'flow-kit/templates/' + name, '# template ' + name + '\n');
+      for (const top of ['.claude', '.agents', '.dsh']) {
+        writeFile(faceRepo, top + '/skills/flow-comet/SKILL.md', '# flow-comet\n');
+        writeFile(faceRepo, top + '/skills/flow-comet/scripts/workflow-state.mjs', '// engine copy\n');
+        writeFile(faceRepo, top + '/skills/flow-comet/reference/workflow-protocol.json', '{"schemaVersion":1,"nodes":[{"id":"open"}]}');
+        writeFile(faceRepo, top + '/skills/flow-comet-open/SKILL.md', '# open\n');
+      }
+      const faceRules = '# flow-comet Orchestration\n\n- Entry Skill: `skills/flow-comet/SKILL.md`\n';
+      writeFile(faceRepo, '.claude/rules/flow-comet-orchestration.md', faceRules);
+      writeFile(faceRepo, '.claude/settings.local.json', JSON.stringify({
+        permissions: { allow: ['Read'] },
+        hooks: { PreToolUse: [{ matcher: 'Write|Edit|Bash', hooks: [{ type: 'command', command: 'node "${CLAUDE_PROJECT_DIR}/.claude/skills/flow-comet/scripts/comet-hook-guard.mjs"' }] }] },
+      }, null, 2) + '\n');
+      const mainCodexGuard = path.join(faceRepo, '.agents', 'skills', 'flow-comet', 'scripts', 'comet-hook-guard.mjs');
+      writeFile(faceRepo, '.codex/hooks.json', JSON.stringify({
+        hooks: { PreToolUse: [
+          { matcher: '*', hooks: [{ type: 'command', command: 'node "' + mainCodexGuard + '" before_tool --platform codex' }] },
+          { matcher: '*', hooks: [{ type: 'command', command: 'echo user-hook' }] },
+        ] },
+      }, null, 2) + '\n');
+      writeFile(faceRepo, '.codex/config.toml', '[features]\nhooks = true\ncodex_hooks = true\n');
+      const managedStart = '<!-- Managed by flow-comet prepare-env -->';
+      const managedEnd = '<!-- /Managed by flow-comet prepare-env -->';
+      writeFile(faceRepo, 'AGENTS.md', plainAgents + '\n' + managedStart + '\n' + faceRules + managedEnd + '\n');
+
+      const installedClaude = await createTree({ root: faceRepo, change: 'installed-cc', platform: 'claude-code', branchPrefix: 'feat/', confirmSeed: true });
+      assertTrue(installedClaude.status === 'created' && installedClaude.install?.ok === true && installedClaude.install.source === 'installed-face', 'claude-code 标准安装布局应从已装面建树: ' + JSON.stringify({ code: installedClaude.code, message: installedClaude.message, install: installedClaude.install && { ok: installedClaude.install.ok, source: installedClaude.install.source } }));
+      const ccTree = path.join(faceRepo, '.claude', 'worktrees', 'installed-cc');
+      assertTrue(evaluateInstallSurface({ treeRoot: ccTree, platform: 'claude-code' }).ok === true, '从已装面复制后树内 claude-code 安装面应齐全');
+      for (const rel of ['.claude/skills/flow-comet/SKILL.md', '.claude/skills/flow-comet/scripts/workflow-state.mjs', '.claude/skills/flow-comet/reference/workflow-protocol.json', '.claude/skills/flow-comet-open/SKILL.md', '.claude/rules/flow-comet-orchestration.md', '.claude/settings.local.json', 'flow-kit/templates/CHANGE.md']) {
+        assertTrue(fs.existsSync(path.join(ccTree, rel)), '树内应有已装面复制件 ' + rel);
+      }
+      assertTrue(fs.readFileSync(path.join(ccTree, '.claude', 'settings.local.json'), 'utf8').includes('comet-hook-guard.mjs'), '树内 settings 应保留 comet hook');
+      const resumedFace = await createTree({ root: faceRepo, change: 'installed-cc', platform: 'claude-code', branchPrefix: 'feat/', confirmSeed: true, resume: true });
+      assertTrue(resumedFace.status === 'resumed' && resumedFace.install?.ok === true && resumedFace.install.source === 'existing', '已齐安装面的树恢复应复用现有面: ' + JSON.stringify({ status: resumedFace.status, install: resumedFace.install && { ok: resumedFace.install.ok, source: resumedFace.install.source } }));
+
+      const installedCodex = await createTree({ root: faceRepo, change: 'installed-codex', platform: 'codex', branchPrefix: 'feat/', confirmSeed: true });
+      assertTrue(installedCodex.status === 'created' && installedCodex.install?.ok === true && installedCodex.install.source === 'installed-face', 'codex 标准安装布局应从已装面建树: ' + JSON.stringify({ code: installedCodex.code, message: installedCodex.message }));
+      const codexTree = path.join(faceRepo, '.agents', 'worktrees', 'installed-codex');
+      assertTrue(evaluateInstallSurface({ treeRoot: codexTree, platform: 'codex' }).ok === true, '从已装面复制后树内 codex 安装面应齐全');
+      const codexHooks = JSON.parse(fs.readFileSync(path.join(codexTree, '.codex', 'hooks.json'), 'utf8'));
+      const codexCommands = (codexHooks.hooks?.PreToolUse ?? []).flatMap((group) => (group.hooks ?? []).map((hook) => String(hook.command)));
+      const treeCodexGuard = path.join(codexTree, '.agents', 'skills', 'flow-comet', 'scripts', 'comet-hook-guard.mjs');
+      assertTrue(codexCommands.some((command) => command.includes(treeCodexGuard)), 'codex hooks 命令应改写到树内守卫路径: ' + codexCommands.join(' | '));
+      assertTrue(codexCommands.every((command) => !command.includes(mainCodexGuard)), 'codex hooks 不得仍指向主仓守卫路径: ' + codexCommands.join(' | '));
+      assertTrue(codexCommands.includes('echo user-hook'), 'codex hooks 应保留用户条目');
+      const codexAgents = fs.readFileSync(path.join(codexTree, 'AGENTS.md'), 'utf8');
+      assertTrue(codexAgents.includes('Managed by flow-comet prepare-env') && codexAgents.includes('保留用户内容'), 'codex 树内 AGENTS.md 应合并托管区并保留既有内容');
+      assertTrue(fs.existsSync(path.join(codexTree, '.agents', 'skills', 'flow-comet-open', 'SKILL.md')), 'codex 同族技能应复制进树');
+
+      const dshHome = path.join(dir, 'installed-face-dsh-home');
+      writeFile(dshHome, 'plugins/dsh-flow-comet-bridge.mjs', '// bridge\n');
+      writeFile(dshHome, 'cordis.patch.yml', '# flow-comet managed\n- file://' + path.join(dshHome, 'plugins', 'dsh-flow-comet-bridge.mjs') + '\n');
+      const previousDshHome = process.env.DSH_HOME;
+      process.env.DSH_HOME = dshHome;
+      try {
+        const installedDsh = await createTree({ root: faceRepo, change: 'installed-dsh', platform: 'dsh', branchPrefix: 'feat/', confirmSeed: true });
+        assertTrue(installedDsh.status === 'created' && installedDsh.install?.ok === true && installedDsh.install.source === 'installed-face', 'dsh 标准安装布局应从已装面建树: ' + JSON.stringify({ code: installedDsh.code, message: installedDsh.message }));
+        const dshTree = path.join(faceRepo, '.dsh', 'worktrees', 'installed-dsh');
+        assertTrue(evaluateInstallSurface({ treeRoot: dshTree, platform: 'dsh', dshHome }).ok === true, '从已装面复制后树内 dsh 安装面应齐全');
+        assertTrue(fs.existsSync(path.join(dshTree, '.dsh', 'skills', 'flow-comet', 'SKILL.md')) && fs.existsSync(path.join(dshTree, '.dsh', 'skills', 'flow-comet-open', 'SKILL.md')), 'dsh 技能面应复制进树');
+        const dshAgents = fs.readFileSync(path.join(dshTree, 'AGENTS.md'), 'utf8');
+        assertTrue(dshAgents.includes('Managed by flow-comet prepare-env') && dshAgents.includes('保留用户内容'), 'dsh 树内 AGENTS.md 应合并托管区并保留既有内容');
+      } finally {
+        if (previousDshHome === undefined) delete process.env.DSH_HOME;
+        else process.env.DSH_HOME = previousDshHome;
+      }
+
+      const noFaceRepo = path.join(dir, 'installed-face-missing');
+      fs.mkdirSync(noFaceRepo, { recursive: true });
+      git(['init'], noFaceRepo);
+      git(['symbolic-ref', 'HEAD', 'refs/heads/dev'], noFaceRepo);
+      writeFile(noFaceRepo, '.gitignore', '.specs/\n');
+      writeFile(noFaceRepo, 'README.md', '# 无安装面\n');
+      git(['add', '.gitignore', 'README.md'], noFaceRepo);
+      git(['-c', 'user.email=fixture@example.com', '-c', 'user.name=fixture', 'commit', '-m', 'base'], noFaceRepo);
+      const noFace = await createTree({ root: noFaceRepo, change: 'demo', platform: 'claude-code', branchPrefix: 'feat/', confirmSeed: true });
+      assertTrue(noFace.status === 'stopped' && noFace.code === 'installer-not-found', '无安装器且主仓无已装面应停 installer-not-found: ' + noFace.code);
+      assertTrue((noFace.recovery ?? []).some((line) => line.includes('fcomet init')), '无已装面恢复指引应给出主机 fcomet init: ' + JSON.stringify(noFace.recovery));
+      assertTrue((noFace.recovery ?? []).some((line) => line.includes('--installer')), '无已装面恢复指引应给出 --installer: ' + JSON.stringify(noFace.recovery));
+
+      const partialRepo = path.join(dir, 'installed-face-partial');
+      fs.mkdirSync(partialRepo, { recursive: true });
+      git(['init'], partialRepo);
+      git(['symbolic-ref', 'HEAD', 'refs/heads/dev'], partialRepo);
+      writeFile(partialRepo, '.gitignore', '.specs/\n.claude/\nflow-kit/\n');
+      writeFile(partialRepo, 'README.md', '# 不完整安装面\n');
+      git(['add', '.gitignore', 'README.md'], partialRepo);
+      git(['-c', 'user.email=fixture@example.com', '-c', 'user.name=fixture', 'commit', '-m', 'base'], partialRepo);
+      writeFile(partialRepo, '.claude/skills/flow-comet/SKILL.md', '# flow-comet\n');
+      writeFile(partialRepo, '.claude/skills/flow-comet/scripts/workflow-state.mjs', '// engine copy\n');
+      writeFile(partialRepo, '.claude/skills/flow-comet/reference/workflow-protocol.json', '{"schemaVersion":1,"nodes":[{"id":"open"}]}');
+      for (const name of REQUIRED_TEMPLATES) writeFile(partialRepo, 'flow-kit/templates/' + name, '# template ' + name + '\n');
+      const partial = await createTree({ root: partialRepo, change: 'demo', platform: 'claude-code', branchPrefix: 'feat/', confirmSeed: true });
+      assertTrue(partial.status === 'stopped' && partial.code === 'install-surface-incomplete', '主仓已装面不完整应停 install-surface-incomplete: ' + partial.code);
+      assertTrue((partial.install?.missing ?? []).some((item) => item.id === 'hook') && (partial.install?.missing ?? []).some((item) => item.id === 'rules'), '缺项应点名 hook 与 rules: ' + JSON.stringify((partial.install?.missing ?? []).map((item) => item.id)));
+      assertTrue((partial.recovery ?? []).some((line) => line.includes('fcomet init')) && (partial.recovery ?? []).some((line) => line.includes('--installer')), '不完整停因恢复指引应给出 fcomet init 与 --installer');
     },
   },
 

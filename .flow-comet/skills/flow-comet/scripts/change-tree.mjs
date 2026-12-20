@@ -45,6 +45,10 @@ import { RUNTIME_STATE_PATH, writeJsonAtomic } from './state-schema.mjs';
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const DEFAULT_BRANCH_PREFIX = 'change/';
 const INSTALL_TIMEOUT_MS = 600000;
+const INSTALLED_FACE_SOURCE = 'installed-face';
+const GUARD_SCRIPT_NAME = 'comet-hook-guard.mjs';
+const MANAGED_AGENTS_START = '<!-- Managed by flow-comet prepare-env -->';
+const MANAGED_AGENTS_END = '<!-- /Managed by flow-comet prepare-env -->';
 
 // 判定结果码：稳定契约（调用方与报文都按它分派，不解析中文措辞）。
 export const CHANGE_TREE_CODES = Object.freeze({
@@ -913,6 +917,209 @@ function seedLocalFlowKitIntoTree({ projectRoot, treeRoot }) {
   }
 }
 
+function readInstalledFaceText(file) {
+  try { return fs.readFileSync(file, 'utf8'); } catch { return null; }
+}
+
+function extractManagedAgentsBlock(text) {
+  const start = text.indexOf(MANAGED_AGENTS_START);
+  if (start < 0) return null;
+  const end = text.indexOf(MANAGED_AGENTS_END, start);
+  if (end < 0) return null;
+  return text.slice(start, end + MANAGED_AGENTS_END.length);
+}
+
+function stripManagedAgentsBlock(text) {
+  const start = text.indexOf(MANAGED_AGENTS_START);
+  if (start < 0) return text;
+  const end = text.indexOf(MANAGED_AGENTS_END, start);
+  if (end < 0) return text;
+  let after = end + MANAGED_AGENTS_END.length;
+  if (text.startsWith('\r\n', after)) after += 2;
+  else if (text[after] === '\n') after += 1;
+  return text.slice(0, start) + text.slice(after);
+}
+
+// Codex hooks.json 的守卫路径是安装时写死的目标根绝对路径，复制进树必须改写到树内的
+// 对应安装位置（树的 .agents/skills/flow-comet/scripts/ 下），否则树的钩子仍在守主仓。
+function rewriteManagedGuardCommand(command, treeGuardPath) {
+  if (typeof command !== 'string' || !command.includes(GUARD_SCRIPT_NAME)) return command;
+  const replacement = '"' + treeGuardPath + '"';
+  return command.replace(/"([^"]*comet-hook-guard\.mjs)"|'([^']*comet-hook-guard\.mjs)'|([^\s"']*comet-hook-guard\.mjs)/g, () => replacement);
+}
+
+function rewriteCodexHookCommands(value, treeGuardPath) {
+  if (Array.isArray(value)) return value.map((item) => rewriteCodexHookCommands(item, treeGuardPath));
+  if (value === null || typeof value !== 'object') return value;
+  const rewritten = {};
+  for (const [key, item] of Object.entries(value)) {
+    rewritten[key] = (key === 'command' || key === 'command_windows') && typeof item === 'string'
+      ? rewriteManagedGuardCommand(item, treeGuardPath)
+      : rewriteCodexHookCommands(item, treeGuardPath);
+  }
+  return rewritten;
+}
+
+function seedCodexHooks({ projectRoot, treeRoot, platform, copied, problems }) {
+  const source = path.join(projectRoot, '.codex', 'hooks.json');
+  const destination = path.join(treeRoot, '.codex', 'hooks.json');
+  const relative = path.relative(treeRoot, destination).split(path.sep).join('/');
+  const sourceText = readInstalledFaceText(source);
+  if (sourceText === null) return;
+  let parsed;
+  try {
+    parsed = JSON.parse(sourceText);
+  } catch (error) {
+    problems.push(relative + ' 解析失败：' + String(error?.message ?? error));
+    return;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    problems.push(relative + ' 顶层不是 JSON 对象');
+    return;
+  }
+  const treeGuardPath = path.join(platformSkillRoot(treeRoot, platform), 'scripts', GUARD_SCRIPT_NAME);
+  try {
+    fs.mkdirSync(path.dirname(destination), { recursive: true });
+    fs.writeFileSync(destination, JSON.stringify(rewriteCodexHookCommands(parsed, treeGuardPath), null, 2) + '\n', 'utf8');
+    copied.push(relative);
+  } catch (error) {
+    problems.push(relative + ' 写入失败：' + String(error?.message ?? error));
+  }
+}
+
+function seedAgentsManagedBlock({ projectRoot, treeRoot, copied, problems }) {
+  const source = path.join(projectRoot, 'AGENTS.md');
+  const destination = path.join(treeRoot, 'AGENTS.md');
+  const relative = path.relative(treeRoot, destination).split(path.sep).join('/');
+  const sourceText = readInstalledFaceText(source);
+  if (sourceText === null) return;
+  const destinationText = readInstalledFaceText(destination);
+  try {
+    if (destinationText === null) {
+      fs.copyFileSync(source, destination);
+      copied.push(relative);
+      return;
+    }
+    const block = extractManagedAgentsBlock(sourceText);
+    if (block === null || destinationText.includes(block)) return;
+    const stripped = stripManagedAgentsBlock(destinationText);
+    const merged = (stripped.trim() ? stripped.trim() + '\n\n' : '') + block.trim() + '\n';
+    fs.writeFileSync(destination, merged, 'utf8');
+    copied.push(relative + '（托管区）');
+  } catch (error) {
+    problems.push(relative + ' 合并失败：' + String(error?.message ?? error));
+  }
+}
+
+// 标准安装布局（npm i -g flow-comet + fcomet init）没有项目本地安装器，但主仓已有整套平台安装面。
+// 建树时把这张面复制进被忽略的树（只复制 flow-comet* 技能目录与各平台必需的具体文件，不搬
+// worktrees/依赖/其他技能），再走同一套安装面检查——缺主仓面或复制后仍缺项时仍按停因返回。
+function seedInstalledFaceIntoTree({ projectRoot, treeRoot, platform }) {
+  const copied = [];
+  const problems = [];
+  const copyFaceFile = (source, destination) => {
+    const relative = path.relative(treeRoot, destination).split(path.sep).join('/');
+    try {
+      if (!pathExists(source)) return;
+      fs.mkdirSync(path.dirname(destination), { recursive: true });
+      fs.copyFileSync(source, destination);
+      copied.push(relative);
+    } catch (error) {
+      problems.push(relative + ' 复制失败：' + String(error?.message ?? error));
+    }
+  };
+  const sourceSkillsDir = path.dirname(platformSkillRoot(projectRoot, platform));
+  const destinationSkillsDir = path.dirname(platformSkillRoot(treeRoot, platform));
+  let skillNames = [];
+  try {
+    skillNames = fs.readdirSync(sourceSkillsDir, { withFileTypes: true })
+      .map((entry) => entry.name)
+      .filter((name) => name === 'flow-comet' || name.startsWith('flow-comet-'))
+      .filter((name) => { try { return fs.statSync(path.join(sourceSkillsDir, name)).isDirectory(); } catch { return false; } })
+      .sort();
+  } catch { /* 主仓没有该平台技能目录：按缺少已装面处理 */ }
+  const mainSkillPresent = skillNames.includes('flow-comet');
+  for (const name of skillNames) {
+    const relative = path.relative(treeRoot, path.join(destinationSkillsDir, name)).split(path.sep).join('/');
+    try {
+      copyTreePortable(path.join(sourceSkillsDir, name), path.join(destinationSkillsDir, name));
+      copied.push(relative);
+    } catch (error) {
+      problems.push(relative + ' 复制失败：' + String(error?.message ?? error));
+    }
+  }
+  if (platform === 'claude-code') {
+    copyFaceFile(
+      path.join(projectRoot, '.claude', 'rules', 'flow-comet-orchestration.md'),
+      path.join(treeRoot, '.claude', 'rules', 'flow-comet-orchestration.md')
+    );
+    copyFaceFile(
+      path.join(projectRoot, '.claude', 'settings.local.json'),
+      path.join(treeRoot, '.claude', 'settings.local.json')
+    );
+  } else if (platform === 'codex') {
+    seedCodexHooks({ projectRoot, treeRoot, platform, copied, problems });
+    copyFaceFile(path.join(projectRoot, '.codex', 'config.toml'), path.join(treeRoot, '.codex', 'config.toml'));
+    seedAgentsManagedBlock({ projectRoot, treeRoot, copied, problems });
+  } else {
+    seedAgentsManagedBlock({ projectRoot, treeRoot, copied, problems });
+  }
+  return { mainSkillPresent, copied, problems };
+}
+
+function seedInstallSurfaceFromInstalledFace({ projectRoot, treeRoot, platform, resolved }) {
+  const seeded = seedInstalledFaceIntoTree({ projectRoot, treeRoot, platform });
+  const flowKitSeed = seedLocalFlowKitIntoTree({ projectRoot, treeRoot });
+  const after = evaluateInstallSurface({ treeRoot, platform });
+  const notes = [
+    '未找到安装器（' + resolved.code + '）：改用主仓已装安装面复制（平台 ' + platform + '，复制 ' + seeded.copied.length + ' 项）',
+    ...seeded.problems.map((problem) => '复制问题：' + problem),
+  ];
+  const output = notes.join('\n');
+  if (after.ok) {
+    return {
+      ok: true,
+      source: INSTALLED_FACE_SOURCE,
+      checks: after.checks,
+      missing: [],
+      message: '安装面已从主仓已装面复制（' + after.checks.length + ' 项；未找到安装器）',
+      output,
+    };
+  }
+  const hostInit = '在主仓先跑安装补齐已装面：fcomet init --target ' + quotePath(projectRoot) + ' --platform ' + platform + '（源仓形态：node scripts/prepare-env.mjs --target ' + quotePath(projectRoot) + ' --platform ' + platform + '）';
+  if (!seeded.mainSkillPresent) {
+    return {
+      ok: false,
+      code: resolved.code,
+      source: null,
+      checks: after.checks,
+      missing: after.missing,
+      message: resolved.message + '；主仓也没有可复制的已装安装面（缺 ' + PLATFORM_SKILL_ROOTS[platform] + '）',
+      recovery: [hostInit, ...resolved.recovery],
+      output,
+    };
+  }
+  const missingText = after.missing.map((item) => item.id + '（' + item.path + '）').join('、');
+  const recovery = [
+    hostInit,
+    '或显式指路安装器：create … --installer <prepare-env.mjs 绝对路径>',
+    '补好主仓安装面后重跑：create … --resume（复用既有树，不重建）',
+  ];
+  if (flowKitSeed.reason === 'copy-failed') {
+    recovery.push('本地 flow-kit 复制失败（' + flowKitSeed.detail + '）：确认主仓 flow-kit 可读，或手动复制到 ' + path.join(treeRoot, 'flow-kit'));
+  }
+  return {
+    ok: false,
+    code: CHANGE_TREE_CODES.INSTALL_SURFACE_INCOMPLETE,
+    source: INSTALLED_FACE_SOURCE,
+    checks: after.checks,
+    missing: after.missing,
+    message: '未找到安装器，主仓已装安装面复制后仍缺 ' + after.missing.length + ' 项：' + missingText,
+    recovery,
+    output,
+  };
+}
+
 // 安装面：新建时必装；恢复时先看现有安装面——齐了就不重装（不白改一遍已能用的树），不齐才修。
 async function ensureInstallSurface(options = {}) {
   const { projectRoot, treeRoot, platform, action } = options;
@@ -921,12 +1128,13 @@ async function ensureInstallSurface(options = {}) {
     return { ok: true, source: 'existing', checks: existing.checks, missing: [], message: '安装面已齐（未重装）', output: null };
   }
   const resolved = resolveInstallerCommand({ projectRoot, installer: options.installer });
-  const installCommand = resolved.ok
-    ? 'node ' + quotePath(resolved.file) + ' --target ' + quotePath(treeRoot) + ' --platform ' + platform
-    : null;
   if (!resolved.ok) {
-    return { ok: false, code: resolved.code, source: null, checks: existing.checks, missing: existing.missing, message: resolved.message, recovery: resolved.recovery, output: null };
+    if (isNonEmptyString(options.installer)) {
+      return { ok: false, code: resolved.code, source: null, checks: existing.checks, missing: existing.missing, message: resolved.message, recovery: resolved.recovery, output: null };
+    }
+    return seedInstallSurfaceFromInstalledFace({ projectRoot, treeRoot, platform, resolved });
   }
+  const installCommand = 'node ' + quotePath(resolved.file) + ' --target ' + quotePath(treeRoot) + ' --platform ' + platform;
   const flowKitSeed = seedLocalFlowKitIntoTree({ projectRoot, treeRoot });
   const run = runProcessCapture(process.execPath, [resolved.file, '--target', treeRoot, '--platform', platform], {
     cwd: projectRoot,
