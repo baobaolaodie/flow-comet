@@ -714,6 +714,29 @@ function resolveRegion(baseSlice, mainRepl, treeRepl) {
 // 同一锚点上的新增：两边都往同一处插内容时取并集（新增不是冲突）；同一个 key 被两边插成不同内容
 // 才是冲突。插入顺序跟文件的既定顺序走：LESSONS 按编号递增排在末尾（先主仓后树），CHANGELOG 新行在最上面
 // （先树后主仓）；其余文本先主仓后树——不论哪种，都是「同一个文件的既定顺序」，不是随便挑的。
+const FENCE_LINE_SHAPE = /^\s{0,3}(`{3,}|~{3,})(.*)$/;
+
+// 行序列里的代码围栏块按整块参与跨侧去重：围栏行（``` / ~~~）在块首块尾会重复出现，逐行按次数相减会
+// 拆掉另一侧块的首尾围栏（两个不同的代码块只剩一个完整块）。非代码围栏行与其它种类仍以单个单元计。
+function insertionChunks(units, kind) {
+  if (kind !== 'lines' && kind !== 'context' && kind !== 'changelog') return units.map((unit) => [unit]);
+  const chunks = [];
+  let fence = null;
+  for (const unit of units) {
+    if (fence === null) {
+      const marker = FENCE_LINE_SHAPE.exec(unit.text);
+      chunks.push([unit]);
+      if (marker !== null) fence = { char: marker[1][0], length: marker[1].length };
+      continue;
+    }
+    chunks[chunks.length - 1].push(unit);
+    const marker = FENCE_LINE_SHAPE.exec(unit.text);
+    if (marker !== null && marker[1][0] === fence.char
+      && marker[1].length >= fence.length && marker[2].trim() === '') fence = null;
+  }
+  return chunks;
+}
+
 function unionInsertions(slot, conflicts, kind) {
   const treeUnits = slot.tree ?? [];
   const mainUnits = slot.main ?? [];
@@ -730,22 +753,24 @@ function unionInsertions(slot, conflicts, kind) {
     if (!seen.has(unit.key)) { seen.set(unit.key, unit.text); return; }
     if (seen.get(unit.key) !== unit.text) conflictKeys.push(unit.key);
   };
-  // 先原样保留先一侧的序列（包括同一侧的重复行）；再合并后一侧，只去掉“已被先一侧添加过”的等价条目。
-  for (const unit of first) {
-    noteKey(unit);
-    const id = unit.key + '\u0000' + unit.text;
+  const chunkId = (chunk) => chunk.map((unit) => unit.key + '\u0000' + unit.text).join('\u0001');
+  // 先原样保留先一侧的序列（包括同一侧的重复行）；再合并后一侧，只去掉整段等价（同一单元或同一代码块）
+  // 的新增——等价新增两边都出现时保留一份，不同块之间不按行相减，避免删掉某一块的围栏/正文行。
+  for (const chunk of insertionChunks(first, kind)) {
+    for (const unit of chunk) noteKey(unit);
+    const id = chunkId(chunk);
     firstCounts.set(id, (firstCounts.get(id) ?? 0) + 1);
-    result.push(unit);
+    result.push(...chunk);
   }
-  for (const unit of second) {
-    noteKey(unit);
-    const id = unit.key + '\u0000' + unit.text;
+  for (const chunk of insertionChunks(second, kind)) {
+    for (const unit of chunk) noteKey(unit);
+    const id = chunkId(chunk);
     const remaining = firstCounts.get(id) ?? 0;
     if (remaining > 0) {
       firstCounts.set(id, remaining - 1);
       continue;
     }
-    result.push(unit);
+    result.push(...chunk);
   }
   if (conflictKeys.length > 0) {
     conflicts.push({
@@ -987,10 +1012,15 @@ export function planLessonRenumber(options = {}) {
     }
   }
   const seenTreeIdentities = new Set();
+  const seenTreeNumbers = new Set();
   for (const entry of treeParsed.entries) {
     const identity = lessonEntryIdentity(entry.heading);
     if (seenTreeIdentities.has(identity)) addProblem('树里 LESSONS 条目身份重复（无法区分同标题条目）：' + (identity || entry.label));
     seenTreeIdentities.add(identity);
+    if (seenTreeNumbers.has(entry.number)) {
+      addProblem('树里 LESSONS 编号重复（同号两条无法判断续编归属）：' + entry.label);
+    }
+    seenTreeNumbers.add(entry.number);
   }
   // 种子里已有的条目按稳定身份认领：标题未改时用身份（去编号的标题）直接认领；标题改过时，
   // 编号仍指向未认领的种子条目且只有唯一改标题候选，才认作既有条目的编辑（不续编）。
@@ -1474,6 +1504,28 @@ function testOnlyMutationHook() {
 
 const DEFAULT_BRANCH_PREFIX = 'change/';
 
+// 后续命令（重跑 / 删树 / 恢复建树）是否必须显式带 --branch-prefix：主仓 state 里配的前缀是重跑时的
+// 缺省来源；本次生效前缀与它不同时（例如 state 用 feat/、本次显式选了 change/）必须把生效前缀写进命令，
+// 否则命令会按 state 的 feat/ 去找另一棵树。自定义前缀照旧始终写出；state 缺失或与缺省一致时省略。
+function storedBranchPrefix(mainRoot) {
+  if (!isNonEmptyString(mainRoot)) return null;
+  const read = readStateAt(mainRoot);
+  if (read.state !== null && isNonEmptyString(read.state.branchPrefix)) return read.state.branchPrefix.trim();
+  return null;
+}
+
+function branchPrefixFlagArgs(mainRoot, branchPrefix) {
+  if (!isNonEmptyString(branchPrefix)) return [];
+  let effective;
+  try { effective = normalizeBranchPrefix(branchPrefix); } catch { return []; }
+  if (effective !== DEFAULT_BRANCH_PREFIX) return ['--branch-prefix', effective];
+  const stored = storedBranchPrefix(mainRoot);
+  if (stored === null) return [];
+  let implied;
+  try { implied = normalizeBranchPrefix(stored); } catch { implied = null; }
+  return implied === effective ? [] : ['--branch-prefix', effective];
+}
+
 const FACE_SPECS = Object.freeze([
   { name: 'CONTEXT', kind: 'context' },
   { name: 'LESSONS', kind: 'lessons' },
@@ -1483,13 +1535,13 @@ const FACE_SPECS = Object.freeze([
 function runRetryArgs(changeId, mainRoot, options = {}) {
   const args = ['run', changeId, '--root', mainRoot];
   if (isNonEmptyString(options.tree)) args.push('--tree', options.tree);
-  if (isNonEmptyString(options.branchPrefix) && options.branchPrefix !== DEFAULT_BRANCH_PREFIX) args.push('--branch-prefix', options.branchPrefix);
+  args.push(...branchPrefixFlagArgs(mainRoot, options.branchPrefix));
   return args;
 }
 
 function removeTreeCommandArgs(changeId, mainRoot, options = {}) {
   const args = ['remove-tree', changeId, '--root', mainRoot];
-  if (isNonEmptyString(options.branchPrefix) && options.branchPrefix !== DEFAULT_BRANCH_PREFIX) args.push('--branch-prefix', options.branchPrefix);
+  args.push(...branchPrefixFlagArgs(mainRoot, options.branchPrefix));
   args.push('--yes');
   return args;
 }
@@ -1566,7 +1618,8 @@ function kindForPath(relativePath) {
 }
 
 // 合并面：产品必需面 + docs + 种子清单「带进并带回」列 + 树里新建的 ADR。
-// 每条记下三份来源（种子 / 主仓 / 树）；主仓没有种子也没有的是新文件，主仓有而种子没有的不能合（停下）。
+// 每条记下三份来源（种子 / 主仓 / 树）；种子缺面时留给 buildHandbackPlan 用 git 分叉提交补 base：
+// 两侧都在的是 base-missing（取不到分叉提交才停），只有一侧在的标出缺 base 交给同一回退分类。
 function buildMergePlan({ mainRoot, treeRoot, seedDir, seedList, faces }) {
   const rels = new Map();
   for (const face of faces) rels.set(face.rel, face.kind);
@@ -1605,15 +1658,17 @@ function buildMergePlan({ mainRoot, treeRoot, seedDir, seedList, faces }) {
     if (!hasMain && !hasTree) continue;
     if (hasTree && !hasMain) {
       if (!hasBase) {
-        files.push({ rel, kind, action: 'create', mainFile, treeFile, baseFile: null });
+        files.push({ rel, kind, action: 'tree-only-no-base', mainFile, treeFile, baseFile: null });
         continue;
       }
       files.push({ rel, kind, action: 'main-deleted', mainFile, treeFile, baseFile });
       continue;
     }
     if (hasMain && !hasTree) {
-      // 主仓独有、种子与树都没有的面不是本次交接的写面：保持原样。
-      if (!hasBase) continue;
+      if (!hasBase) {
+        files.push({ rel, kind, action: 'main-only-no-base', mainFile, treeFile, baseFile: null });
+        continue;
+      }
       files.push({ rel, kind, action: 'tree-deleted', mainFile, treeFile, baseFile });
       continue;
     }
@@ -1655,10 +1710,11 @@ function resolveTreeRoot({ mainRoot, branch, explicit, changeId, branchPrefix })
   }
   const worktree = listWorktrees(mainRoot).find((item) => item.branch === branch) ?? null;
   if (worktree === null) {
+    const prefixArgs = branchPrefixFlagArgs(mainRoot, branchPrefix).join(' ');
     throw stop(HANDBACK_CODES.TREE_MISSING, '没有登记在分支 ' + branch + ' 上的树', [
       '查看登记：git worktree list',
       '树不存在时先按建树命令恢复：node <技能副本>/scripts/change-tree.mjs create ' + changeId + ' --root ' + quotePath(mainRoot)
-        + (isNonEmptyString(branchPrefix) && branchPrefix !== DEFAULT_BRANCH_PREFIX ? ' --branch-prefix ' + branchPrefix : '') + ' --resume',
+        + (prefixArgs === '' ? '' : ' ' + prefixArgs) + ' --resume',
       '已经收尾过（树已删）时不需要再跑交接',
     ]);
   }
@@ -1752,18 +1808,41 @@ export async function buildHandbackPlan(options = {}) {
   const treeHead = gitText(['rev-parse', 'HEAD'], treeRoot).trim();
   const mainHead = gitText(['rev-parse', 'HEAD'], mainRoot).trim();
   const mergePlan = buildMergePlan({ mainRoot, treeRoot, seedDir, seedList: seedRead.list, faces });
-  // 种子快照只收主仓被忽略的面：项目跟踪 .specs 时，共享面文件根本不进种子。缺一面时退到 git 的三方
-  // 基点（主仓 HEAD 与树 HEAD 的分叉提交）——它就是树开始时主仓的那一份；两者都取不到才停手。
+  // 种子快照只收主仓被忽略的面：项目跟踪 .specs 时，共享面文件根本不进种子。缺 base 时退到 git 的三方
+  // 基点（主仓 HEAD 与树 HEAD 的分叉提交）——它就是树开始时主仓的那一份。两侧都在的取不到才停手；
+  // 只有一侧在的先看分叉提交里有没有：有则按分叉提交比较（单侧未改删除生效 / 改过则删除对编辑冲突），
+  // 没有则是单侧新建（树侧新建照常带回，主仓单独新增保持原样）。
   let gitBase = null;
-  const baseMissing = mergePlan.filter((file) => file.action === 'base-missing');
-  if (baseMissing.length > 0) {
+  const needsGitBase = mergePlan.some((file) => file.action === 'base-missing'
+    || file.action === 'tree-only-no-base' || file.action === 'main-only-no-base');
+  if (needsGitBase) {
     const commit = mergeBaseCommit({ mainRoot, treeRoot, mainHead, treeHead });
     const unresolved = [];
-    for (const file of baseMissing) {
-      const bytes = commit === null ? null : readGitMergeBaseBytes({ repoRoot: mainRoot, commit, rel: file.rel });
-      if (bytes === null) { unresolved.push(file.rel); continue; }
-      file.action = 'merge';
-      file.baseBytes = bytes;
+    const used = [];
+    for (const file of mergePlan) {
+      if (file.action === 'base-missing') {
+        const bytes = commit === null ? null : readGitMergeBaseBytes({ repoRoot: mainRoot, commit, rel: file.rel });
+        if (bytes === null) { unresolved.push(file.rel); continue; }
+        file.action = 'merge';
+        file.baseBytes = bytes;
+        used.push(file.rel);
+        continue;
+      }
+      if (file.action === 'tree-only-no-base') {
+        const bytes = commit === null ? null : readGitMergeBaseBytes({ repoRoot: mainRoot, commit, rel: file.rel });
+        if (bytes === null) { file.action = 'create'; continue; }
+        file.action = 'main-deleted';
+        file.baseBytes = bytes;
+        used.push(file.rel);
+        continue;
+      }
+      if (file.action === 'main-only-no-base') {
+        const bytes = commit === null ? null : readGitMergeBaseBytes({ repoRoot: mainRoot, commit, rel: file.rel });
+        if (bytes === null) { file.action = 'untouched'; continue; }
+        file.action = 'tree-deleted';
+        file.baseBytes = bytes;
+        used.push(file.rel);
+      }
     }
     if (unresolved.length > 0) {
       throw stop(HANDBACK_CODES.MERGE_BASE_MISSING, '这些文件主仓与树都有、但种子快照里没有，无法判断谁改了什么：' + unresolved.join('、') + '；git 的三方基点也取不到（主仓与树不在同一个仓库，或分叉提交里没有这些文件）', [
@@ -1771,11 +1850,14 @@ export async function buildHandbackPlan(options = {}) {
         '或人工合并后把主仓文件对齐，再重跑',
       ]);
     }
-    gitBase = { commit, files: baseMissing.map((file) => file.rel) };
-    for (const face of faces) {
-      const resolved = mergePlan.find((entry) => entry.rel === face.rel);
-      if (resolved !== undefined && Buffer.isBuffer(resolved.baseBytes)) face.baseBytes = resolved.baseBytes;
+    for (let index = mergePlan.length - 1; index >= 0; index -= 1) {
+      if (mergePlan[index].action === 'untouched') mergePlan.splice(index, 1);
     }
+    if (used.length > 0) gitBase = { commit, files: used };
+  }
+  for (const face of faces) {
+    const resolved = mergePlan.find((entry) => entry.rel === face.rel);
+    if (resolved !== undefined && Buffer.isBuffer(resolved.baseBytes)) face.baseBytes = resolved.baseBytes;
   }
   const lessonsFace = faces.find((face) => face.kind === 'lessons') ?? null;
   const renumber = planLessonRenumber({
@@ -1789,8 +1871,8 @@ export async function buildHandbackPlan(options = {}) {
     priorMapping: Array.isArray(priorMapping) ? priorMapping : null,
   });
   if (!renumber.ok) {
-    throw stop(HANDBACK_CODES.LESSONS_NUMBERING, '主仓 LESSONS 编号不可续编：' + renumber.problems.join('；'), [
-      '先修主仓 .specs/LESSONS.md 的编号（连续、无重复），再重跑交接',
+    throw stop(HANDBACK_CODES.LESSONS_NUMBERING, 'LESSONS 编号不可续编：' + renumber.problems.join('；'), [
+      '先修主仓或树里 LESSONS 的编号（连续、无重复），再重跑交接',
       '本脚本不手改编号，也不接受编号重复',
     ]);
   }
@@ -1896,6 +1978,17 @@ function sha256Buffer(buffer) {
   return createHash('sha256').update(buffer).digest('hex');
 }
 
+// 单侧删除的基线比较：字节一致即未改；文本文件容忍仅行尾形态不同（与三方合并按行判定的口径一致），
+// 二进制文件只认字节一致。
+function matchesDeletionBase(surviving, base) {
+  if (Buffer.compare(surviving, base) === 0) return true;
+  if (isBinaryBuffer(surviving) || isBinaryBuffer(base)) return false;
+  const left = decodeText(surviving.toString('utf8'));
+  const right = decodeText(base.toString('utf8'));
+  return left.bom === right.bom && left.lines.length === right.lines.length
+    && left.lines.every((line, index) => line === right.lines[index]);
+}
+
 export async function applyMergePlan(options = {}) {
   const plan = options.plan ?? {};
   const files = Array.isArray(plan.mergePlan) ? plan.mergePlan : [];
@@ -1917,7 +2010,7 @@ export async function applyMergePlan(options = {}) {
       // 主仓删了、树里还在：树与基线一致时以主仓删除为准（不重建）；树也改过则删除与编辑冲突。
       const treeBytes = fs.readFileSync(file.treeFile);
       const baseBytes = Buffer.isBuffer(file.baseBytes) ? file.baseBytes : fs.readFileSync(file.baseFile);
-      if (Buffer.compare(treeBytes, baseBytes) !== 0) {
+      if (!matchesDeletionBase(treeBytes, baseBytes)) {
         conflicts.push({ rel: file.rel, kind: 'delete-vs-edit', keys: [file.rel], base: '<种子基线>', main: '<主仓已删除>', tree: '<树侧已修改>' });
         continue;
       }
@@ -1928,7 +2021,7 @@ export async function applyMergePlan(options = {}) {
       // 树删了、主仓还在：主仓与基线一致时安全删除；主仓也改过则删除与编辑冲突。
       const mainBytes = fs.readFileSync(file.mainFile);
       const baseBytes = Buffer.isBuffer(file.baseBytes) ? file.baseBytes : fs.readFileSync(file.baseFile);
-      if (Buffer.compare(mainBytes, baseBytes) !== 0) {
+      if (!matchesDeletionBase(mainBytes, baseBytes)) {
         conflicts.push({ rel: file.rel, kind: 'delete-vs-edit', keys: [file.rel], base: '<种子基线>', main: '<主仓已修改>', tree: '<树侧已删除>' });
         continue;
       }

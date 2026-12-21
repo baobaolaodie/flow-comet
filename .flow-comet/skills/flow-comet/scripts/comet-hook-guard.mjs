@@ -127,13 +127,18 @@ function collectPowerShellAssignments(command, masked, ignoredText) {
     const line = statement.trim();
     const match = /^\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:'([^']*)'|"([^"]*)")\s*;?$/.exec(line);
     if (!match) return;
+    const name = match[1].toLowerCase();
     const singleQuoted = match[2] !== undefined;
     const value = singleQuoted ? match[2] : match[3];
     if (value === '') return;
     // 双引号在 PowerShell 里会插值 $ 变量/子表达式并解释反引号转义：值已不是字面量，不能当已知路径
-    // 展开（fail-closed：变量保持未解析，由写目标检查按原样拦）。单引号与无插值的双引号仍按字面量。
-    if (!singleQuoted && /[$`]/.test(value)) return;
-    const name = match[1].toLowerCase();
+    // 展开（fail-closed：变量保持未解析，由写目标检查按原样拦）。同一变量一旦出现这类赋值，此前收集的
+    // 字面量候选全部作废（记为未解析、后续字面量赋值也不再放开），不能回退到旧值。单引号与无插值的双引号仍按字面量。
+    if (!singleQuoted && /[$`]/.test(value)) {
+      assignments.set(name, null);
+      return;
+    }
+    if (assignments.get(name) === null) return;
     const values = assignments.get(name);
     if (values === undefined) assignments.set(name, [value]);
     else if (!values.includes(value)) values.push(value);
@@ -169,7 +174,7 @@ function expandPowerShellVariables(raw, assignments) {
   let match;
   while ((match = variableRe.exec(raw)) !== null) {
     const values = assignments.get((match[1] ?? match[2]).toLowerCase());
-    if (values === undefined) continue;
+    if (values === undefined || values === null) continue;
     const prefix = raw.slice(0, match.index);
     const suffix = raw.slice(match.index + match[0].length);
     const results = [];

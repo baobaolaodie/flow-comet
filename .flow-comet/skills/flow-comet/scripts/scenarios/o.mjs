@@ -654,6 +654,23 @@ export const ENTRIES = [
       assertExit(codexDqEscaped, 0);
       assertOut(codexDqEscaped, '"decision":"block"');
       assertOut(codexDqEscaped, '允许范围: .specs/');
+      // 先字面量后插值重赋值：同名变量此前的字面量候选必须作废，不能回退到旧白名单路径。
+      const codexDqReassigned = runHook(['before_tool', '--platform', 'codex'], dir, {
+        session_id: 'sess-codex',
+        tool_name: 'Bash',
+        tool_input: {
+          command: [
+            "$p = '" + codexSpecs + "'",
+            "$suffix = '../../src/reassigned-interpolated.mjs'",
+            '$p = ".specs/$suffix"',
+            "Set-Content -Path $p -Value x",
+          ].join('\n'),
+        },
+      });
+      assertExit(codexDqReassigned, 0);
+      assertOut(codexDqReassigned, '"decision":"block"');
+      assertOut(codexDqReassigned, '允许范围: .specs/');
+      assertNotOut(codexDqReassigned, codexSpecs);
       // `$env:` 一类带冒号的引用不按普通变量匹配：即使 `$env` 被赋值也不改写。
       const codexEnvDrive = runHook(['before_tool', '--platform', 'codex'], dir, {
         session_id: 'sess-codex',
@@ -1421,6 +1438,46 @@ export const ENTRIES = [
       });
       assertTrue(fenceMerged.ok === true && fenceMerged.text.includes('- 树新增'), '两侧同锚点新增应自动合并');
       assertTrue(fenceMerged.text.split('```').length - 1 === 2, '同一侧插入的重复围栏行必须保留两次：\n' + fenceMerged.text);
+      // 两侧各加不同代码块（块首/块尾围栏行相同）：两个块都必须完整保留，不能按行相减拆掉后一块的围栏。
+      const twoBlocks = mergeThreeWay({
+        base: fenceBase,
+        main: fenceBase + '```\nconsole.log(1);\n```\n',
+        tree: fenceBase + '```\nconsole.log(2);\n```\n',
+        kind: 'lines',
+      });
+      assertTrue(twoBlocks.ok === true, '两侧各加不同代码块应能合并：' + JSON.stringify({ ok: twoBlocks.ok, conflicts: twoBlocks.conflicts }));
+      assertTrue(twoBlocks.text.includes('```\nconsole.log(1);\n```') && twoBlocks.text.includes('```\nconsole.log(2);\n```'),
+        '两侧不同代码块都必须完整保留：\n' + String(twoBlocks.text));
+      assertTrue((twoBlocks.text.match(/^```$/gm) ?? []).length === 4,
+        '两个代码块各自的围栏行应保留四条：\n' + String(twoBlocks.text));
+      const twoLangBlocks = mergeThreeWay({
+        base: fenceBase,
+        main: fenceBase + '```js\nconsole.log(1);\n```\n',
+        tree: fenceBase + '```js\nconsole.log(2);\n```\n',
+        kind: 'lines',
+      });
+      assertTrue(twoLangBlocks.ok === true
+        && twoLangBlocks.text.includes('```js\nconsole.log(1);\n```')
+        && twoLangBlocks.text.includes('```js\nconsole.log(2);\n```'),
+      '两侧带语言标记的不同代码块也必须完整保留：\n' + String(twoLangBlocks.text));
+      // 一侧重复围栏行（裸围栏开/闭）同样完整；两侧加相同单行仍去重为一次。
+      const repeatedOneSide = mergeThreeWay({
+        base: fenceBase,
+        main: fenceBase + '```\nconsole.log(1);\n```\n',
+        tree: fenceBase + '- 树新增\n',
+        kind: 'lines',
+      });
+      assertTrue(repeatedOneSide.ok === true && repeatedOneSide.text.includes('```\nconsole.log(1);\n```')
+        && repeatedOneSide.text.split('```').length - 1 === 2,
+      '同一侧插入的裸围栏块必须完整保留：\n' + String(repeatedOneSide.text));
+      const sameAddition = mergeThreeWay({
+        base: fenceBase,
+        main: fenceBase + '- 共同新增\n',
+        tree: fenceBase + '- 共同新增\n',
+        kind: 'lines',
+      });
+      assertTrue(sameAddition.ok === true && sameAddition.text.split('- 共同新增').length - 1 === 1,
+        '两侧添加相同单行应去重保留一次：\n' + String(sameAddition.text));
       // 替换区域内的插入不得被跳过：base A/B/C，主仓以 X 替换 A/B，树在 A/B 之间插入 note。
       const interiorInsertion = mergeThreeWay({
         base: 'A\nB\nC\n',
@@ -1466,11 +1523,11 @@ export const ENTRIES = [
 
       // ② 续编：树里新增条目按主仓当前最大号往后排，并留旧号到新号的映射。
       const mainLessons = '# LESSONS\n\n### L-001 甲\n\n### L-002 乙\n\n### L-003 丙\n';
-      const treeLessons = '# LESSONS\n\n### L-001 甲\n\n### L-002 乙\n\n### L-003 丙\n\n### L-001 树里新条目\n';
+      const treeLessons = '# LESSONS\n\n### L-001 甲\n\n### L-002 乙\n\n### L-003 丙\n\n### L-006 树里新条目\n';
       const plan = planLessonRenumber({ mainLessons, treeLessons, baseLessons: mainLessons });
       assertTrue(plan.ok === true, '编号连续的主仓应可续编');
       assertTrue(plan.maxBefore === 3 && plan.maxAfter === 4, '续编应从主仓最大号往后一位');
-      assertTrue(plan.mapping.length === 1 && plan.mapping[0].old === 'L-001' && plan.mapping[0].new === 'L-004', '映射应为旧号到新号');
+      assertTrue(plan.mapping.length === 1 && plan.mapping[0].old === 'L-006' && plan.mapping[0].new === 'L-004', '映射应为旧号到新号');
       // 已经交回过的条目：种子快照里没有、主仓里已有同一条（上一趟交回的），对齐主仓号而不是再占新号。
       const handedBack = planLessonRenumber({
         mainLessons,
@@ -1502,6 +1559,12 @@ export const ENTRIES = [
       const ambiguousPlan = planLessonRenumber({ mainLessons: editedBase, treeLessons: ambiguousTree, baseLessons: editedBase });
       assertTrue(ambiguousPlan.ok === false && ambiguousPlan.problems.some((line) => String(line).includes('歧义')),
         '多条候选共享同一被改条目身份时应判歧义并拒绝续编：' + JSON.stringify(ambiguousPlan.problems));
+      // 树里新增条目复用既有种子条目的编号（同号两条）：计划阶段判重复并拒绝，避免把既有条目一起改号。
+      const duplicateNumberBase = '# LESSONS\n\n### L-001 Alpha\n\n正文\n\n';
+      const duplicateNumberTree = duplicateNumberBase + '### L-001 Beta\n\n正文\n\n';
+      const duplicateNumberPlan = planLessonRenumber({ mainLessons: duplicateNumberBase, treeLessons: duplicateNumberTree, baseLessons: duplicateNumberBase });
+      assertTrue(duplicateNumberPlan.ok === false && duplicateNumberPlan.problems.some((line) => String(line).includes('重复')),
+        '树里新增条目与既有条目同号应判重复并拒绝续编：' + JSON.stringify(duplicateNumberPlan.problems));
 
       // ③ 改号面：树里的 .specs 记录与变更日志要改，种子快照与归档遗留清单不改。
       assertTrue(isRenumberExcluded('.specs/demo/.seed/.specs/LESSONS.md') === true, '种子快照不得改号');
@@ -2198,6 +2261,24 @@ export const ENTRIES = [
       assertTrue(removed.status === 'removed', '收尾完成后应删树: ' + JSON.stringify({ code: removed.code, message: removed.message }));
       assertTrue(!fs.existsSync(worktree), '树目录应已删除');
       assertTrue(removed.branchKept === true, '删树后分支与提交应保留');
+
+      // 主仓 state 配的是 feat/，本次显式选缺省 change/ 处理 change/demo 树：后续命令必须显式保留
+      // --branch-prefix change/，否则会按 state 里的 feat/ 去找另一棵树。
+      writeFile(repo, '.flow-comet/flow-comet-state.json', JSON.stringify({ branchPrefix: 'feat/' }, null, 2) + '\n');
+      const defaultChecklist = buildChecklist({ changeId: 'demo', mainRoot: repo, branchPrefix: 'change/' });
+      assertTrue(defaultChecklist.removeTree.command.includes('--branch-prefix change/'),
+        '显式缺省前缀与主仓 state 不同时清单删树命令应保留生效前缀：' + defaultChecklist.removeTree.command);
+      const defaultTree = path.join(repo, '.claude', 'worktrees', 'demo-change');
+      const defaultAdded = git(['worktree', 'add', '-q', '-b', 'change/demo', defaultTree, 'dev'], repo);
+      assertTrue(defaultAdded.status === 0, '缺省前缀树夹具应能登记工作树: ' + defaultAdded.out);
+      const defaultUnconfirmed = await removeHandbackTree({ root: repo, change: 'demo', branchPrefix: 'change/' });
+      assertTrue(defaultUnconfirmed.code === HANDBACK_CODES.CONFIRMATION_REQUIRED
+        && defaultUnconfirmed.recovery.some((line) => String(line).includes('--branch-prefix change/')),
+      '显式缺省前缀应带进删树确认命令：' + JSON.stringify(defaultUnconfirmed.recovery));
+      const defaultIncomplete = await removeHandbackTree({ root: repo, change: 'demo', branchPrefix: 'change/', yes: true });
+      assertTrue(defaultIncomplete.code === HANDBACK_CODES.JOURNAL_INCOMPLETE
+        && defaultIncomplete.recovery.some((line) => String(line).includes('--branch-prefix change/')),
+      '显式缺省前缀应带进未完成重跑命令：' + JSON.stringify(defaultIncomplete.recovery));
 
       // ⑥ 交付计划：自定义默认分支且没有 origin/HEAD 时解析器回退到当前分支，PR 目标不能与分支同名。
       const deliveryRepo = path.join(dir, 'delivery-repo');
