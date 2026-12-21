@@ -86,6 +86,7 @@ import {
   backupDirName,
   buildChecklist,
   createBackup,
+  deliveryPlan,
   describeBackupUsage,
   formatBackupStamp,
   formatStopLines,
@@ -1238,6 +1239,25 @@ export const ENTRIES = [
       });
       assertTrue(lessonConflict.ok === false, '同一条目被两边改应停下');
       assertTrue(String(lessonConflict.conflicts[0].keys.join(',')).includes('entry:L-001'), '冲突应点名到条目');
+      // 同一侧重复的相同行必须保留：两处代码围栏共用的结束围栏 \`\`\` 不能被跨侧去重吞掉。
+      const fenceBase = '# 记录\n\n正文\n';
+      const fenceMerged = mergeThreeWay({
+        base: fenceBase,
+        main: fenceBase + '```js\nconsole.log(1);\n```\n',
+        tree: fenceBase + '- 树新增\n',
+        kind: 'lines',
+      });
+      assertTrue(fenceMerged.ok === true && fenceMerged.text.includes('- 树新增'), '两侧同锚点新增应自动合并');
+      assertTrue(fenceMerged.text.split('```').length - 1 === 2, '同一侧插入的重复围栏行必须保留两次：\n' + fenceMerged.text);
+      // 替换区域内的插入不得被跳过：base A/B/C，主仓以 X 替换 A/B，树在 A/B 之间插入 note。
+      const interiorInsertion = mergeThreeWay({
+        base: 'A\nB\nC\n',
+        main: 'X\nC\n',
+        tree: 'A\nnote\nB\nC\n',
+        kind: 'lines',
+      });
+      assertTrue(interiorInsertion.ok === false || String(interiorInsertion.text ?? '').includes('note'),
+        '替换区域内的插入不得静默丢失（应冲突或带 note）：' + JSON.stringify(interiorInsertion));
       // 行尾：按主仓形态写回（主仓 CRLF 时结果保持 CRLF）。
       const crlfBase = '# 记录\r\n\r\n- 一\r\n';
       const crlfMerged = mergeThreeWay({ base: crlfBase, main: crlfBase + '- 主仓\r\n', tree: crlfBase + '- 树\r\n', kind: 'lines' });
@@ -1245,6 +1265,30 @@ export const ENTRIES = [
       assertTrue(crlfMerged.text.split('\n').length - 1 === crlfMerged.text.split('\r\n').length - 1, '合并结果不得混入裸 LF');
       const roundTrip = joinUnits(splitUnits(crlfBase, 'lines'));
       assertTrue(roundTrip === crlfBase, '按单元切分再拼回应逐字节一致（含行尾与末尾换行）');
+      // 块状单元（LESSONS 条目 / docs 段）块内的换行也按选定行尾序列化：CRLF 不进裸 LF，LF 保持 LF。
+      const crlfLessonsRound = '# LESSONS\r\n\r\n### L-001 · [proc] 甲\r\n第一行\r\n第二行\r\n\r\n### L-002 · [proc] 乙\r\n正文\r\n';
+      const crlfDocRound = '## 段一\r\n第一行\r\n第二行\r\n\r\n## 段二\r\n正文\r\n';
+      const lfDoc = '## 段一\n第一行\n第二行\n\n## 段二\n正文\n';
+      const hasBareLf = (text) => /(^|[^\r])\n/.test(text);
+      assertTrue(joinUnits(splitUnits(crlfLessonsRound, 'lessons')) === crlfLessonsRound, 'CRLF LESSONS 块切分后应逐字节复原');
+      assertTrue(joinUnits(splitUnits(crlfDocRound, 'sections')) === crlfDocRound, 'CRLF docs 段切分后应逐字节复原');
+      assertTrue(joinUnits(splitUnits(lfDoc, 'sections')) === lfDoc, 'LF docs 段序列化保持 LF');
+      const crlfLessonsMerged = mergeThreeWay({
+        base: crlfLessonsRound,
+        main: crlfLessonsRound,
+        tree: crlfLessonsRound + '### L-003 · [proc] 丙\r\n正文\r\n',
+        kind: 'lessons',
+      });
+      const crlfDocMerged = mergeThreeWay({
+        base: crlfDocRound,
+        main: crlfDocRound + '## 段三\r\n主仓段\r\n',
+        tree: crlfDocRound + '## 段四\r\n树段\r\n',
+        kind: 'sections',
+      });
+      assertTrue(crlfLessonsMerged.ok === true && !hasBareLf(crlfLessonsMerged.text) && crlfLessonsMerged.text.includes('### L-003'),
+        'CRLF LESSONS 合并结果块内不得混入裸 LF：\n' + crlfLessonsMerged.text);
+      assertTrue(crlfDocMerged.ok === true && !hasBareLf(crlfDocMerged.text) && crlfDocMerged.text.includes('主仓段') && crlfDocMerged.text.includes('树段'),
+        'CRLF docs 段合并结果块内不得混入裸 LF：\n' + crlfDocMerged.text);
       assertTrue(unitKey('lessons', '### L-007 题目') === 'entry:L-007', '教训条目按编号取 key');
       assertTrue(unitKey('context', '| 术语 | 说明 |').startsWith('row:术语'), '决策/术语表按首列取 key');
 
@@ -1268,6 +1312,24 @@ export const ENTRIES = [
       assertTrue(validateLessonsNumbering('### L-001 甲\n\n### L-003 丙\n').ok === false, '编号不连续应判不合法');
       assertTrue(validateLessonsNumbering('### L-001 甲\n\n### L-002 乙\n').ok === true, '连续编号应判合法');
       assertTrue(parseLessonEntries(treeLessons).entries.length === 4, '条目解析应数得清');
+      // 改标题的既有种子条目按稳定身份（种子编号/标题身份）识别为编辑，不当成新条目续编；
+      // 真正新增的条目照旧按主仓最大号续编；身份有歧义时在写盘前停下。
+      const editedBase = '# LESSONS\n\n### L-001 Alpha\n\n正文\n\n### L-002 Beta\n\n正文\n\n';
+      const editedTree = '# LESSONS\n\n### L-001 Alpha corrected\n\n正文\n\n### L-002 Beta\n\n正文\n\n';
+      const editedPlan = planLessonRenumber({ mainLessons: editedBase, treeLessons: editedTree, baseLessons: editedBase });
+      assertTrue(editedPlan.ok === true && editedPlan.mapping.length === 0, '既有条目的标题编辑不应被续编成新号：' + JSON.stringify(editedPlan));
+      const editedMerged = mergeThreeWay({ base: editedBase, main: editedBase, tree: editedTree, kind: 'lessons' });
+      assertTrue(editedMerged.ok === true && editedMerged.text.includes('### L-001 Alpha corrected')
+        && validateLessonsNumbering(editedMerged.text).ok === true,
+      '标题编辑在主仓未改时应合并成功且编号合法：\n' + String(editedMerged.text));
+      const appendedTree = editedTree + '### L-004 Gamma\n\n正文\n\n';
+      const appendedPlan = planLessonRenumber({ mainLessons: editedBase, treeLessons: appendedTree, baseLessons: editedBase });
+      assertTrue(appendedPlan.ok === true && JSON.stringify(appendedPlan.mapping) === JSON.stringify([{ old: 'L-004', new: 'L-003', title: 'Gamma' }]),
+        '真正新增条目仍按主仓最大号续编：' + JSON.stringify(appendedPlan));
+      const ambiguousTree = editedBase.replace('### L-001 Alpha\n\n正文\n\n', '### L-001 Alpha corrected\n\n正文\n\n### L-001 Gamma\n\n正文\n\n');
+      const ambiguousPlan = planLessonRenumber({ mainLessons: editedBase, treeLessons: ambiguousTree, baseLessons: editedBase });
+      assertTrue(ambiguousPlan.ok === false && ambiguousPlan.problems.some((line) => String(line).includes('歧义')),
+        '多条候选共享同一被改条目身份时应判歧义并拒绝续编：' + JSON.stringify(ambiguousPlan.problems));
 
       // ③ 改号面：树里的 .specs 记录与变更日志要改，种子快照与归档遗留清单不改。
       assertTrue(isRenumberExcluded('.specs/demo/.seed/.specs/LESSONS.md') === true, '种子快照不得改号');
@@ -1279,15 +1341,34 @@ export const ENTRIES = [
       writeFile(tree, '.specs/CHANGELOG.md', '- 记 L-002 的教训\n');
       writeFile(tree, '.specs/demo/.seed/.specs/NOTES.md', '见 L-002 的处置。\n');
       writeFile(tree, '.specs/archive/2026-01-01-demo/KNOWN-ISSUES.md', '见 L-002 的遗留项。\n');
+      writeFile(tree, '.specs/demo/.handback/journal.json', '{"mapping":[{"old":"L-002","new":"L-004"}]}\n');
+      writeFile(tree, 'CHANGELOG.md', '见 L-002 的根变更日志。\n');
+      writeFile(tree, 'LESSONS.md', '# LESSONS\n\n### L-002 根条目\n\n正文\n');
+      writeFile(tree, 'docs/guide.md', '见 L-002 的文档引用。\n');
+      writeFile(tree, 'notes/extra.md', '见 L-002 的带进并带回条目。\n');
+      writeFile(tree, 'src/other.txt', '见 L-002 的非合并面。\n');
       const targets = selectRenumberTargets(tree).map((file) => posix(path.relative(tree, file)));
       assertTrue(targets.includes('.specs/demo/NOTES.md') && targets.includes('.specs/CHANGELOG.md'), '改号目标应包含记录面与变更日志');
       assertTrue(targets.includes('.specs/archive/2026-01-01-demo/CHANGE.md') === false, '不存在的文件不应进目标');
-      const applied = await applyLessonRenumber({ treeRoot: tree, mapping: [{ old: 'L-002', new: 'L-004' }] });
-      assertTrue(applied.files === 2, '应改两个文件（种子快照与归档清单跳过），实际 ' + applied.files);
+      for (const rel of ['CHANGELOG.md', 'LESSONS.md', 'docs/guide.md']) {
+        assertTrue(targets.includes(rel), '改号目标应包含根级/文档合并面：' + rel);
+      }
+      assertTrue(targets.includes('notes/extra.md') === false && targets.includes('src/other.txt') === false,
+        '未声明的带进并带回与非合并面不应进默认目标：' + JSON.stringify(targets));
+      const seedListForRenumber = { 'in-and-back': ['notes/extra.md'] };
+      const targetsWithSeed = selectRenumberTargets(tree, { seedList: seedListForRenumber }).map((file) => posix(path.relative(tree, file)));
+      assertTrue(targetsWithSeed.includes('notes/extra.md'), '带进并带回清单里的文件应参与改号：' + JSON.stringify(targetsWithSeed));
+      const applied = await applyLessonRenumber({ treeRoot: tree, mapping: [{ old: 'L-002', new: 'L-004' }], seedList: seedListForRenumber });
+      assertTrue(applied.files === 6, '应改六个文件（根级面/文档/带进并带回，种子/日志/归档清单跳过），实际 ' + applied.files);
       assertTrue(fs.readFileSync(path.join(tree, '.specs', 'demo', 'NOTES.md'), 'utf8').includes('L-004'), '树内记录引用应改写');
       assertTrue(fs.readFileSync(path.join(tree, '.specs', 'CHANGELOG.md'), 'utf8').includes('L-004'), '变更日志里的编号应同步');
+      assertTrue(fs.readFileSync(path.join(tree, 'CHANGELOG.md'), 'utf8').includes('L-004') && fs.readFileSync(path.join(tree, 'docs', 'guide.md'), 'utf8').includes('L-004')
+        && fs.readFileSync(path.join(tree, 'notes', 'extra.md'), 'utf8').includes('L-004'), '根变更日志/文档/带进并带回引用应改写');
+      assertTrue(fs.readFileSync(path.join(tree, 'LESSONS.md'), 'utf8').includes('### L-004 根条目'), '根 LESSONS 标题编号应改写');
       assertTrue(fs.readFileSync(path.join(tree, '.specs', 'demo', '.seed', '.specs', 'NOTES.md'), 'utf8').includes('L-002'), '种子快照引用不得改写');
       assertTrue(fs.readFileSync(path.join(tree, '.specs', 'archive', '2026-01-01-demo', 'KNOWN-ISSUES.md'), 'utf8').includes('L-002'), '归档遗留清单不得改写');
+      assertTrue(fs.readFileSync(path.join(tree, '.specs', 'demo', '.handback', 'journal.json'), 'utf8').includes('L-002'), '交接日志不得改写');
+      assertTrue(fs.readFileSync(path.join(tree, 'src', 'other.txt'), 'utf8').includes('L-002'), '非合并面不应被改号');
 
       // ④ 重跑不丢映射：首跑把树里撞车的 L-045 续编成 L-047；改号落盘后重跑，计划本身算不出映射
       //    （新旧号已经相同）——journal 里已完成的续编步骤是权威，映射要复用而不是被空数组覆盖。
@@ -1556,6 +1637,23 @@ export const ENTRIES = [
         '停下时主仓 CONTEXT 只应有外部写者的追加（未被写坏）：\n' + stoppedContext);
       assertTrue(!stoppedContext.includes('treeterm'), '停下时不得把树里的内容写进主仓 CONTEXT');
       assertTrue(fs.existsSync(hbTree), '停下时不删树');
+      // 重跑复用已完成备份前必须核对校验清单摘要：截断成仍可复算通过的单行清单（验证覆盖已丢失）
+      // 与 journal 记录的摘要不一致时不得复用，也不得继续合并写主仓。
+      const hbBackupRoot = path.join(hbMain, '.specs', 'backups');
+      const hbBackupDirs = fs.readdirSync(hbBackupRoot);
+      assertTrue(hbBackupDirs.length === 1, '停手时应恰好留一份备份：' + hbBackupDirs.join(', '));
+      const hbBackupDir = path.join(hbBackupRoot, hbBackupDirs[0]);
+      const hbChecksumsFile = path.join(hbBackupDir, 'CHECKSUMS.txt');
+      const hbChecksumsOriginal = fs.readFileSync(hbChecksumsFile, 'utf8');
+      const hbFirstRow = hbChecksumsOriginal.split(/\r?\n/).find((line) => line.trim() !== '') ?? '';
+      fs.writeFileSync(hbChecksumsFile, hbFirstRow + '\n');
+      assertTrue(verifyBackup(hbBackupDir).ok === true, '单行截断清单本身仍可复算通过（夹具前提）');
+      const tamperedReuse = await runHandback({ root: hbMain, change: 'demo' });
+      assertTrue(tamperedReuse.status === 'stopped' && tamperedReuse.code === HANDBACK_CODES.CHECKSUM_MISMATCH,
+        '备份清单摘要与 journal 不一致时不得复用或继续合并：' + JSON.stringify({ code: tamperedReuse.code, message: tamperedReuse.message }));
+      assertTrue(fs.readFileSync(hbContext, 'utf8') === stoppedContext, '摘要不符停手时不得改写主仓 CONTEXT');
+      assertTrue(fs.readdirSync(hbBackupRoot).length === 1, '摘要不符停手时不得另写或删除备份');
+      fs.writeFileSync(hbChecksumsFile, hbChecksumsOriginal);
       const secondWriter = contextWriter(1);
       const runRecovered = await runHandback({ root: hbMain, change: 'demo', hooks: secondWriter.hooks });
       assertTrue(runRecovered.status === 'completed' && runRecovered.exitCode === 0,
@@ -1834,6 +1932,10 @@ export const ENTRIES = [
       fs.appendFileSync(path.join(backup.dir, 'main', '.specs', 'CONTEXT.md'), '被改过\n');
       const tampered = verifyBackup(backup.dir);
       assertTrue(tampered.ok === false && String(tampered.problems[0]).includes('校验和不符'), '内容变了应判校验和不符');
+      const emptyBackup = path.join(dir, 'empty-checksums-backup');
+      writeFile(emptyBackup, 'CHECKSUMS.txt', '');
+      const emptyVerify = verifyBackup(emptyBackup);
+      assertTrue(emptyVerify.ok === false && String(emptyVerify.problems[0]).includes('空'), '空校验和清单不得判通过：' + JSON.stringify(emptyVerify));
 
       // ③ 列举与用量：只认本脚本的命名；备份不自动删（同名再写一次应停下，不覆盖）。
       const items = await listBackups(main);
@@ -1870,6 +1972,18 @@ export const ENTRIES = [
       assertTrue(changedKi.includes('已变'), '遗留清单被改时必须报出来（不应发生）');
       assertTrue(checklist.removeTree.requiresConfirmation === true && checklist.removeTree.command.includes('--yes'), '清单应给出需确认的删树命令');
       assertTrue(checklist.removeTree.branchKept === true, '删树命令应说明分支保留');
+      const spacedRoot = path.join(dir, 'My Project');
+      fs.mkdirSync(spacedRoot, { recursive: true });
+      const spacedChecklist = buildChecklist({ changeId: 'demo', mainRoot: spacedRoot });
+      assertTrue(spacedChecklist.removeTree.command.includes('--root "' + spacedRoot + '" --yes'),
+        '含空白的主仓根路径在清单删树命令里应加引号：' + spacedChecklist.removeTree.command);
+      const spacedTree = path.join(dir, 'My Tree Dir');
+      const spacedStop = await runHandback({ root: spacedRoot, change: 'demo', branchPrefix: 'feat/', tree: spacedTree });
+      assertTrue(spacedStop.status === 'stopped', '非仓库根应停下');
+      assertTrue(spacedStop.nextCommand.includes('--root "' + spacedRoot + '"')
+        && spacedStop.nextCommand.includes('--tree "' + spacedTree + '"')
+        && spacedStop.nextCommand.includes('--branch-prefix feat/'),
+      '失败重试命令应保留原树选择与分支前缀，并对含空白路径加引号：' + spacedStop.nextCommand);
 
       // ⑤ 删树前置：先确认、再要求收尾清单完成；完成后才删（分支保留）。
       const unconfirmed = await removeHandbackTree({ root: main, change: 'demo' });
@@ -1890,9 +2004,18 @@ export const ENTRIES = [
       const worktree = path.join(repo, '.claude', 'worktrees', 'demo');
       const added = git(['worktree', 'add', '-b', 'feat/demo', worktree, 'dev'], repo);
       assertTrue(added.status === 0, '夹具应能登记工作树: ' + added.out);
+      const customChecklist = buildChecklist({ changeId: 'demo', mainRoot: repo, branchPrefix: 'feat/' });
+      assertTrue(customChecklist.removeTree.command.includes('--branch-prefix feat/'),
+        '自定义分支前缀应带进清单删树命令：' + customChecklist.removeTree.command);
+      const unconfirmedPrefix = await removeHandbackTree({ root: repo, change: 'demo', branchPrefix: 'feat/' });
+      assertTrue(unconfirmedPrefix.code === HANDBACK_CODES.CONFIRMATION_REQUIRED
+        && unconfirmedPrefix.recovery.some((line) => String(line).includes('--branch-prefix feat/')),
+      '自定义分支前缀应带进删树确认命令：' + JSON.stringify(unconfirmedPrefix.recovery));
       writeFile(worktree, '.specs/demo/.handback/journal.json', JSON.stringify({ change: 'demo', steps: [], lastCompleted: null }, null, 2));
       const noChecklist = await removeHandbackTree({ root: repo, change: 'demo', branchPrefix: 'feat/', yes: true });
       assertTrue(noChecklist.code === HANDBACK_CODES.JOURNAL_INCOMPLETE, '收尾清单没完成不得删树: ' + noChecklist.code);
+      assertTrue(noChecklist.recovery.some((line) => String(line).includes('--branch-prefix feat/')),
+        '自定义分支前缀应带进未完成重跑命令：' + JSON.stringify(noChecklist.recovery));
       assertTrue(fs.existsSync(worktree), '停下时树必须还在');
       writeFile(worktree, '.specs/demo/.handback/journal.json', JSON.stringify({
         change: 'demo',
@@ -1903,6 +2026,21 @@ export const ENTRIES = [
       assertTrue(removed.status === 'removed', '收尾完成后应删树: ' + JSON.stringify({ code: removed.code, message: removed.message }));
       assertTrue(!fs.existsSync(worktree), '树目录应已删除');
       assertTrue(removed.branchKept === true, '删树后分支与提交应保留');
+
+      // ⑥ 交付计划：自定义默认分支且没有 origin/HEAD 时解析器回退到当前分支，PR 目标不能与分支同名。
+      const deliveryRepo = path.join(dir, 'delivery-repo');
+      fs.mkdirSync(deliveryRepo, { recursive: true });
+      assertTrue(git(['init', '-q'], deliveryRepo).status === 0, '交付夹具应能初始化仓库');
+      git(['symbolic-ref', 'HEAD', 'refs/heads/trunk'], deliveryRepo);
+      writeFile(deliveryRepo, 'README.md', '# delivery\n');
+      git(['add', 'README.md'], deliveryRepo);
+      assertTrue(git(['-c', 'user.email=fixture@example.com', '-c', 'user.name=fixture', 'commit', '-q', '-m', 'base'], deliveryRepo).status === 0, '交付夹具应能提交');
+      const customDelivery = deliveryPlan({ mainRoot: deliveryRepo, branch: 'change/demo' });
+      assertTrue(customDelivery.base === null && customDelivery.prTarget === null,
+        '目标分支与特性分支同名时应拒收 PR 目标：' + JSON.stringify(customDelivery));
+      assertTrue(JSON.stringify(customDelivery.commands) === JSON.stringify(['git push -u origin change/demo']),
+        '拒收 PR 目标时只保留 push 命令：' + JSON.stringify(customDelivery.commands));
+      assertTrue(String(customDelivery.note).includes('目标分支'), '应在交付提示里请用户选择目标分支：' + customDelivery.note);
     },
   },
   // ---------- 引擎提示面：目标/根/cwd · 安装面 · 交接锁 · 备份阈值与候选 · 收尾提示 ----------

@@ -22,6 +22,7 @@ import {
   CHANGE_TREE_SCRIPT,
   HANDBACK_CHANGELOG_BASE,
   HANDBACK_CONTEXT_BASE,
+  HANDBACK_LESSONS_BASE,
   HANDBACK_SCRIPT,
   REPO_ROOT,
   STATE_SCRIPT,
@@ -225,6 +226,32 @@ function writeTrackedHandbackScenario(baseDir, change, archiveName) {
   writeFile(tree, '.specs/LESSONS.md', lessonsBase + '### L-003 · [proc] 树条目\n树正文\n\n');
   writeFile(tree, '.specs/CHANGELOG.md', changelogBase + '| 2026-12-14 | demo | 树行 | — | — |\n');
   return { main, tree };
+}
+
+// 自定义分支前缀的收尾交接夹具：树分支按 feat/<id> 建（验证跟进命令带上有效前缀）。
+function writePrefixedHandbackScenario(baseDir, change, branchPrefix) {
+  const main = path.join(baseDir, 'prefixed-main');
+  const tree = path.join(baseDir, 'prefixed-tree');
+  const archiveName = '2026-12-14-' + change;
+  writeFile(main, '.gitignore', '.specs/\n.flow-comet/\n');
+  writeFile(main, '.specs/CONTEXT.md', HANDBACK_CONTEXT_BASE);
+  writeFile(main, '.specs/LESSONS.md', HANDBACK_LESSONS_BASE);
+  writeFile(main, '.specs/CHANGELOG.md', HANDBACK_CHANGELOG_BASE);
+  writeFile(main, '.flow-comet/change-seed-list.json', JSON.stringify({ 'only-in': [], 'in-and-back': [] }, null, 2) + '\n');
+  initRepo(main, 'dev');
+  commitAll(main, 'base');
+  gitRun(main, ['worktree', 'add', '-q', '-b', branchPrefix + change, tree]);
+  writeTreeState(tree, { activeChange: null, status: 'completed' });
+  const seedDir = path.join(tree, '.specs', 'archive', archiveName, '.seed');
+  writeFile(seedDir, '.specs/CONTEXT.md', HANDBACK_CONTEXT_BASE);
+  writeFile(seedDir, '.specs/LESSONS.md', HANDBACK_LESSONS_BASE);
+  writeFile(seedDir, '.specs/CHANGELOG.md', HANDBACK_CHANGELOG_BASE);
+  writeFile(tree, '.specs/archive/' + archiveName + '/SUMMARY.md', '# SUMMARY\n\n树内交接\n');
+  writeFile(tree, '.specs/archive/' + archiveName + '/KNOWN-ISSUES.md', '# KNOWN-ISSUES\n\n无\n');
+  writeFile(tree, '.specs/CONTEXT.md', HANDBACK_CONTEXT_BASE + '| treeterm | 树术语 |\n');
+  writeFile(tree, '.specs/LESSONS.md', HANDBACK_LESSONS_BASE);
+  writeFile(tree, '.specs/CHANGELOG.md', HANDBACK_CHANGELOG_BASE);
+  return { main, tree, change, archiveName, seedDir };
 }
 
 function runStateIn(root, args, env = {}) {
@@ -1087,6 +1114,70 @@ const RAW_ENTRIES = [
       const forcedTrackedContext = readText(path.join(forcedTracked.main, '.specs', 'CONTEXT.md'));
       assertTrue(forcedTrackedContext.includes('| mainterm | 主仓后来加的术语 |') && forcedTrackedContext.includes('| treeterm | 树术语 |'),
         '强制 EPERM 回退下收尾应合并主仓与树两侧（git 分叉提交 base）');
+
+      // 文件缺席语义：主仓删了而树未改的文件不被重建；树删了而主仓未改的文件被安全删除；
+      // 主仓独有且基线/树都没有的文件保持原样。
+      const mainDeleted = writeHandbackScenario(path.join(dir, 'absence-main-deleted'));
+      writeFile(mainDeleted.seedDir, 'docs/old-main.md', '基线内容\n');
+      writeFile(mainDeleted.tree, 'docs/old-main.md', '基线内容\n');
+      const mainDeletedRun = runCli(HANDBACK_SCRIPT, ['run', mainDeleted.change, '--root', mainDeleted.main, '--json'], mainDeleted.main);
+      assertExit(mainDeletedRun, 0);
+      const mainDeletedResult = parseCommandJson(mainDeletedRun);
+      assertTrue(mainDeletedResult.status === 'completed', '主仓删除未改文件应照常完成其余交接：' + JSON.stringify({ code: mainDeletedResult.code, message: mainDeletedResult.message }));
+      assertTrue(!fs.existsSync(path.join(mainDeleted.main, 'docs', 'old-main.md')),
+        '主仓已删除且树与基线一致的文件不得被重建');
+      assertTrue(Array.isArray(mainDeletedResult.merge.files)
+        && mainDeletedResult.merge.files.some((row) => row.rel === 'docs/old-main.md' && row.action === 'unchanged'),
+      '主仓删除应记为未重建（unchanged）：' + JSON.stringify(mainDeletedResult.merge && mainDeletedResult.merge.files));
+
+      const treeDeleted = writeHandbackScenario(path.join(dir, 'absence-tree-deleted'));
+      writeFile(treeDeleted.main, 'docs/old-tree.md', '基线内容\n');
+      writeFile(treeDeleted.seedDir, 'docs/old-tree.md', '基线内容\n');
+      writeFile(treeDeleted.main, 'docs/main-only.md', '主仓独有内容\n');
+      const treeDeletedRun = runCli(HANDBACK_SCRIPT, ['run', treeDeleted.change, '--root', treeDeleted.main, '--json'], treeDeleted.main);
+      assertExit(treeDeletedRun, 0);
+      const treeDeletedResult = parseCommandJson(treeDeletedRun);
+      assertTrue(treeDeletedResult.status === 'completed', '树侧删除未改文件应照常完成其余交接：' + JSON.stringify({ code: treeDeletedResult.code, message: treeDeletedResult.message }));
+      assertTrue(!fs.existsSync(path.join(treeDeleted.main, 'docs', 'old-tree.md')),
+        '树已删除且主仓与基线一致的文件应被安全删除');
+      assertTrue(Array.isArray(treeDeletedResult.merge.files)
+        && treeDeletedResult.merge.files.some((row) => row.rel === 'docs/old-tree.md' && row.action === 'deleted')
+        && Array.isArray(treeDeletedResult.merge.written) && treeDeletedResult.merge.written.includes('docs/old-tree.md'),
+      '合并不应结果漏记删除面：' + JSON.stringify(treeDeletedResult.merge));
+      assertTrue(readText(path.join(treeDeleted.main, 'docs', 'main-only.md')) === '主仓独有内容\n',
+        '主仓独有且基线与树都没有的文件应保持原样');
+      const treeDeletedJournal = JSON.parse(readText(path.join(treeDeleted.tree, '.specs', treeDeleted.change, '.handback', 'journal.json')));
+      assertTrue(treeDeletedJournal.steps.some((step) => step.id === 'merge' && step.status === 'completed'),
+        '树侧删除完成后 journal 应记合并步完成：' + JSON.stringify(treeDeletedJournal.steps));
+
+      // 自定义分支前缀的真实交接：后续删树命令（nextCommand 与清单）都必须带上有效前缀。
+      const prefixed = writePrefixedHandbackScenario(path.join(dir, 'prefixed'), 'demo', 'feat/');
+      const prefixedRun = runCli(HANDBACK_SCRIPT, ['run', 'demo', '--root', prefixed.main, '--branch-prefix', 'feat/', '--json'], prefixed.main);
+      assertExit(prefixedRun, 0);
+      const prefixedResult = parseCommandJson(prefixedRun);
+      assertTrue(prefixedResult.status === 'completed' && prefixedResult.branch === 'feat/demo' && prefixedResult.branchPrefix === 'feat/',
+        '自定义分支前缀应按 feat/ 找到并处理树：' + JSON.stringify({ status: prefixedResult.status, code: prefixedResult.code, message: prefixedResult.message, branch: prefixedResult.branch }));
+      assertTrue(String(prefixedResult.nextCommand).includes('--branch-prefix feat/'),
+        '后续删树命令应保留生效的分支前缀：' + prefixedResult.nextCommand);
+      assertTrue(String(prefixedResult.checklist.removeTree.command).includes('--branch-prefix feat/'),
+        '清单里的删树命令应保留生效的分支前缀：' + prefixedResult.checklist.removeTree.command);
+
+      // 既有条目的标题编辑（主仓未改）应合并成功、不续编、编号合法。
+      const editFixture = writeHandbackScenario(path.join(dir, 'lesson-heading-edit'));
+      const editBaseText = '# LESSONS\n\n### L-001 Alpha\n\n正文\n\n';
+      const editTreeText = '# LESSONS\n\n### L-001 Alpha corrected\n\n正文\n\n';
+      writeFile(editFixture.seedDir, '.specs/LESSONS.md', editBaseText);
+      writeFile(editFixture.main, '.specs/LESSONS.md', editBaseText);
+      writeFile(editFixture.tree, '.specs/LESSONS.md', editTreeText);
+      const editRun = runCli(HANDBACK_SCRIPT, ['run', editFixture.change, '--root', editFixture.main, '--json'], editFixture.main);
+      assertExit(editRun, 0);
+      const editResult = parseCommandJson(editRun);
+      assertTrue(editResult.status === 'completed' && Array.isArray(editResult.renumber.mapping) && editResult.renumber.mapping.length === 0,
+        '标题编辑不应被续编成新号：' + JSON.stringify({ status: editResult.status, code: editResult.code, message: editResult.message, renumber: editResult.renumber }));
+      const editLessonsText = readText(path.join(editFixture.main, '.specs', 'LESSONS.md'));
+      assertTrue(editLessonsText.includes('### L-001 Alpha corrected') && editLessonsText.includes('### L-001'),
+        '主仓应写入标题编辑且保留 L-001 编号：\n' + editLessonsText);
+      assertTrue(editResult.lessons !== null && editResult.lessons.after === 1, '标题编辑后编号校验应通过且最大号为 1：' + JSON.stringify(editResult.lessons));
     },
   },
 
@@ -1147,6 +1238,49 @@ const RAW_ENTRIES = [
       const runningStopped = runCli(HANDBACK_SCRIPT, ['run', running.change, '--root', running.main], running.main);
       assertExit(runningStopped, 2);
       assertOut(runningStopped, 'STOP: change-not-finished');
+
+      // 删除对编辑冲突：一侧删了、另一侧改了同一文件时停手且不写主仓。
+      const mainDeleteConflict = writeHandbackScenario(path.join(dir, 'delete-conflict-main'));
+      writeFile(mainDeleteConflict.seedDir, 'docs/old-conflict.md', '基线内容\n');
+      writeFile(mainDeleteConflict.tree, 'docs/old-conflict.md', '树侧改写\n');
+      const mainDeleteStopped = runCli(HANDBACK_SCRIPT, ['run', mainDeleteConflict.change, '--root', mainDeleteConflict.main], mainDeleteConflict.main);
+      assertExit(mainDeleteStopped, 2);
+      assertOut(mainDeleteStopped, 'STOP: merge-conflict');
+      assertOut(mainDeleteStopped, 'docs/old-conflict.md');
+      assertOut(mainDeleteStopped, 'delete-vs-edit');
+      assertTrue(!fs.existsSync(path.join(mainDeleteConflict.main, 'docs', 'old-conflict.md')), '删除对编辑冲突不得重建主仓文件');
+      assertTrue(readText(path.join(mainDeleteConflict.main, '.specs', 'CONTEXT.md')) === HANDBACK_CONTEXT_BASE,
+        '删除对编辑冲突停手时主仓 CONTEXT 不得被改写');
+
+      const treeDeleteConflict = writeHandbackScenario(path.join(dir, 'delete-conflict-tree'));
+      writeFile(treeDeleteConflict.main, 'docs/old-conflict.md', '主仓改写\n');
+      writeFile(treeDeleteConflict.seedDir, 'docs/old-conflict.md', '基线内容\n');
+      const treeDeleteStopped = runCli(HANDBACK_SCRIPT, ['run', treeDeleteConflict.change, '--root', treeDeleteConflict.main], treeDeleteConflict.main);
+      assertExit(treeDeleteStopped, 2);
+      assertOut(treeDeleteStopped, 'STOP: merge-conflict');
+      assertOut(treeDeleteStopped, 'docs/old-conflict.md');
+      assertOut(treeDeleteStopped, 'delete-vs-edit');
+      assertTrue(readText(path.join(treeDeleteConflict.main, 'docs', 'old-conflict.md')) === '主仓改写\n',
+        '删除对编辑冲突不得删除主仓已改写的文件');
+      assertTrue(readText(path.join(treeDeleteConflict.main, '.specs', 'CONTEXT.md')) === HANDBACK_CONTEXT_BASE,
+        '删除对编辑冲突停手时主仓 CONTEXT 不得被改写');
+
+      // 条目身份歧义：在改号/备份写盘前停下，主仓与树的 LESSONS 均保持原样。
+      const ambiguous = writeHandbackScenario(path.join(dir, 'lesson-ambiguous'));
+      const ambiguousBase = '# LESSONS\n\n### L-001 Alpha\n\n正文\n\n';
+      const ambiguousTree = '# LESSONS\n\n### L-001 Alpha corrected\n\n正文\n\n### L-001 Gamma\n\n正文\n\n';
+      writeFile(ambiguous.seedDir, '.specs/LESSONS.md', ambiguousBase);
+      writeFile(ambiguous.main, '.specs/LESSONS.md', ambiguousBase);
+      writeFile(ambiguous.tree, '.specs/LESSONS.md', ambiguousTree);
+      const ambiguousRun = runCli(HANDBACK_SCRIPT, ['run', ambiguous.change, '--root', ambiguous.main], ambiguous.main);
+      assertExit(ambiguousRun, 2);
+      assertOut(ambiguousRun, 'STOP: lessons-numbering');
+      assertTrue(readText(path.join(ambiguous.main, '.specs', 'LESSONS.md')) === ambiguousBase,
+        '身份歧义停手不得改写主仓 LESSONS');
+      assertTrue(readText(path.join(ambiguous.tree, '.specs', 'LESSONS.md')) === ambiguousTree,
+        '身份歧义停手不得改写树的 LESSONS');
+      assertTrue(!fs.existsSync(path.join(ambiguous.main, '.specs', 'backups')),
+        '身份歧义应在任何备份/改写之前停下');
     },
   },
 

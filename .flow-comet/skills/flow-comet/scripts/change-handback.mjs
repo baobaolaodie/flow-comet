@@ -119,7 +119,16 @@ function quotePath(value) {
 }
 
 function rerunCommand(args) {
-  return 'node ' + quotePath(SCRIPT_PATH) + ' ' + args.join(' ');
+  const parts = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = String(args[index]);
+    parts.push(arg);
+    if ((arg === '--root' || arg === '--tree') && index + 1 < args.length) {
+      parts.push(quotePath(args[index + 1]));
+      index += 1;
+    }
+  }
+  return 'node ' + quotePath(SCRIPT_PATH) + ' ' + parts.join(' ');
 }
 
 function pathExists(value) {
@@ -525,7 +534,7 @@ export function joinUnits(parts = {}) {
   const units = Array.isArray(parts.units) ? parts.units : [];
   const eol = parts.eol === '\r\n' ? '\r\n' : '\n';
   const head = parts.bom === true ? '\uFEFF' : '';
-  const body = units.map((unit) => unit.text).join(eol);
+  const body = units.map((unit) => String(unit.text).replace(eol === '\r\n' ? /\r?\n/g : /\r\n/g, eol)).join(eol);
   const tail = parts.finalNewline === true && units.length > 0 ? eol : '';
   return head + body + tail;
 }
@@ -715,21 +724,29 @@ function unionInsertions(slot, conflicts, kind) {
   const second = treeFirst ? mainUnits : treeUnits;
   const result = [];
   const seen = new Map();
-  const ids = new Set();
+  const firstCounts = new Map();
   const conflictKeys = [];
-  const push = (unit) => {
-    const id = unit.key + '\u0000' + unit.text;
-    if (ids.has(id)) return;
-    if (seen.has(unit.key)) {
-      if (seen.get(unit.key) !== unit.text) conflictKeys.push(unit.key);
-      return;
-    }
-    ids.add(id);
-    seen.set(unit.key, unit.text);
-    result.push(unit);
+  const noteKey = (unit) => {
+    if (!seen.has(unit.key)) { seen.set(unit.key, unit.text); return; }
+    if (seen.get(unit.key) !== unit.text) conflictKeys.push(unit.key);
   };
-  for (const unit of first) push(unit);
-  for (const unit of second) push(unit);
+  // 先原样保留先一侧的序列（包括同一侧的重复行）；再合并后一侧，只去掉“已被先一侧添加过”的等价条目。
+  for (const unit of first) {
+    noteKey(unit);
+    const id = unit.key + '\u0000' + unit.text;
+    firstCounts.set(id, (firstCounts.get(id) ?? 0) + 1);
+    result.push(unit);
+  }
+  for (const unit of second) {
+    noteKey(unit);
+    const id = unit.key + '\u0000' + unit.text;
+    const remaining = firstCounts.get(id) ?? 0;
+    if (remaining > 0) {
+      firstCounts.set(id, remaining - 1);
+      continue;
+    }
+    result.push(unit);
+  }
   if (conflictKeys.length > 0) {
     conflicts.push({
       kind: 'same-key-added',
@@ -786,8 +803,17 @@ function mergeUnitLists(baseUnits, mainUnits, treeUnits, kind) {
     }
     flushInsertions(pos);
     const baseSlice = baseUnits.slice(region.start, region.end);
-    const mainRepl = materialize(region.hunks.filter((hunk) => hunk.side === 'main'), region, baseUnits);
-    const treeRepl = materialize(region.hunks.filter((hunk) => hunk.side === 'tree'), region, baseUnits);
+    // 替换区域内的插入也属于该区域：并入对应一侧的重排结果，由区域判定决定取舍或停手，不得静默丢弃。
+    const interiorHunks = [];
+    for (const [anchor, slot] of insertions) {
+      if (anchor <= region.start || anchor >= region.end) continue;
+      if (Array.isArray(slot.main) && slot.main.length > 0) interiorHunks.push({ side: 'main', bStart: anchor, bEnd: anchor, units: slot.main });
+      if (Array.isArray(slot.tree) && slot.tree.length > 0) interiorHunks.push({ side: 'tree', bStart: anchor, bEnd: anchor, units: slot.tree });
+      insertions.delete(anchor);
+    }
+    const regionHunks = region.hunks.concat(interiorHunks);
+    const mainRepl = materialize(regionHunks.filter((hunk) => hunk.side === 'main'), region, baseUnits);
+    const treeRepl = materialize(regionHunks.filter((hunk) => hunk.side === 'tree'), region, baseUnits);
     const resolved = resolveRegion(baseSlice, mainRepl, treeRepl);
     if (resolved.conflict === true) {
       conflicts.push({
@@ -930,23 +956,72 @@ export function planLessonRenumber(options = {}) {
   const treeParsed = parseLessonEntries(String(options.treeLessons ?? ''));
   const baseParsed = parseLessonEntries(String(options.baseLessons ?? ''));
   const problems = [];
+  const addProblem = (message) => { if (!problems.includes(message)) problems.push(message); };
   const seenMain = new Set();
   const mainByIdentity = new Map();
   let maxBefore = 0;
   for (const entry of mainParsed.entries) {
-    if (seenMain.has(entry.number)) problems.push('主仓 LESSONS 编号重复：' + entry.label);
+    if (seenMain.has(entry.number)) addProblem('主仓 LESSONS 编号重复：' + entry.label);
     seenMain.add(entry.number);
     maxBefore = Math.max(maxBefore, entry.number);
     const identity = lessonEntryIdentity(entry.heading);
-    if (!mainByIdentity.has(identity)) mainByIdentity.set(identity, entry);
+    if (mainByIdentity.has(identity)) {
+      addProblem('主仓 LESSONS 条目身份不唯一（无法判断交接归属）：' + (identity || entry.label));
+    } else {
+      mainByIdentity.set(identity, entry);
+    }
   }
-  const baseIdentities = new Set(baseParsed.entries.map((entry) => lessonEntryIdentity(entry.heading)));
+  const baseByIdentity = new Map();
+  const baseByNumber = new Map();
+  for (const entry of baseParsed.entries) {
+    const identity = lessonEntryIdentity(entry.heading);
+    if (baseByIdentity.has(identity)) {
+      addProblem('种子 LESSONS 条目身份不唯一（无法识别改标题）：' + (identity || entry.label));
+    } else {
+      baseByIdentity.set(identity, entry);
+    }
+    if (baseByNumber.has(entry.number)) {
+      addProblem('种子 LESSONS 编号重复（无法识别续编归属）：' + entry.label);
+    } else {
+      baseByNumber.set(entry.number, entry);
+    }
+  }
+  const seenTreeIdentities = new Set();
+  for (const entry of treeParsed.entries) {
+    const identity = lessonEntryIdentity(entry.heading);
+    if (seenTreeIdentities.has(identity)) addProblem('树里 LESSONS 条目身份重复（无法区分同标题条目）：' + (identity || entry.label));
+    seenTreeIdentities.add(identity);
+  }
+  // 种子里已有的条目按稳定身份认领：标题未改时用身份（去编号的标题）直接认领；标题改过时，
+  // 编号仍指向未认领的种子条目且只有唯一改标题候选，才认作既有条目的编辑（不续编）。
+  const baseClaimedNumbers = new Set();
+  for (const entry of treeParsed.entries) {
+    const identity = lessonEntryIdentity(entry.heading);
+    if (!baseByIdentity.has(identity)) continue;
+    const baseEntry = baseByIdentity.get(identity);
+    if (baseEntry.number !== entry.number) {
+      addProblem('树里条目与种子同标题条目的编号不一致（身份歧义）：' + entry.label + ' / 种子 ' + baseEntry.label);
+      continue;
+    }
+    baseClaimedNumbers.add(baseEntry.number);
+  }
+  const editCandidates = new Map();
+  for (const entry of treeParsed.entries) {
+    const identity = lessonEntryIdentity(entry.heading);
+    if (baseByIdentity.has(identity) || mainByIdentity.has(identity)) continue;
+    const baseEntry = baseByNumber.get(entry.number);
+    if (baseEntry === undefined || baseClaimedNumbers.has(baseEntry.number)) continue;
+    editCandidates.set(baseEntry.number, (editCandidates.get(baseEntry.number) ?? 0) + 1);
+  }
+  for (const [number, count] of editCandidates) {
+    if (count > 1) addProblem('种子条目 ' + 'L-' + pad3(number) + ' 对应多条改标题候选（身份歧义）：无法判断哪条是编辑、哪条是新增');
+  }
   const plannedMapping = [];
   const assigned = new Map();
   let next = maxBefore;
   for (const entry of treeParsed.entries) {
     const identity = lessonEntryIdentity(entry.heading);
-    if (baseIdentities.has(identity)) continue;
+    if (baseByIdentity.has(identity)) continue;
     const existing = mainByIdentity.get(identity);
     if (existing !== undefined) {
       if (existing.number !== entry.number) {
@@ -954,10 +1029,26 @@ export function planLessonRenumber(options = {}) {
       }
       continue;
     }
+    const baseEntry = baseByNumber.get(entry.number);
+    if (baseEntry !== undefined && !baseClaimedNumbers.has(baseEntry.number)) {
+      if (editCandidates.get(baseEntry.number) === 1) {
+        baseClaimedNumbers.add(baseEntry.number);
+        continue;
+      }
+      if (editCandidates.get(baseEntry.number) > 1) continue;
+    }
     if (assigned.has(identity)) continue;
     next += 1;
     assigned.set(identity, next);
     if (next !== entry.number) plannedMapping.push({ old: entry.label, new: 'L-' + pad3(next), title: identity });
+  }
+  const mappedOld = new Map();
+  for (const row of plannedMapping) {
+    if (mappedOld.has(row.old) && mappedOld.get(row.old) !== row.new) {
+      addProblem('树里多个条目共用同一旧编号但映射目标不同（身份歧义）：' + row.old);
+    } else {
+      mappedOld.set(row.old, row.new);
+    }
   }
   const priorMapping = Array.isArray(options.priorMapping) ? options.priorMapping : null;
   const reused = priorMapping !== null
@@ -1021,7 +1112,8 @@ export function validateLessonsNumbering(text) {
   return { ok: problems.length === 0, problems, max, numbers: parsed.entries.map((entry) => entry.number) };
 }
 
-// 改号的目标面：树里的 .specs/**（含归档副本文档与 CHANGELOG），跳过种子快照与归档遗留清单。
+// 改号的目标面：树里的 .specs/**（含归档副本文档与 CHANGELOG）、根目录的项目级三面与 docs/、
+// 以及种子清单「带进并带回」列指向的文件；跳过种子快照、交接日志与归档遗留清单。
 export function isRenumberExcluded(relativePath) {
   const rel = String(relativePath ?? '').replaceAll('\\', '/');
   if (rel.split('/').includes(SEED_DIRNAME)) return true;
@@ -1031,29 +1123,58 @@ export function isRenumberExcluded(relativePath) {
   return false;
 }
 
-export function selectRenumberTargets(treeRoot) {
+export function selectRenumberTargets(treeRoot, options = {}) {
   const root = path.resolve(String(treeRoot));
-  const specs = path.join(root, '.specs');
   const targets = [];
-  const walk = (dir) => {
+  const seen = new Set();
+  const addFile = (rel) => {
+    const normalized = String(rel ?? '').replaceAll('\\', '/');
+    if (isRenumberExcluded(normalized)) return;
+    const full = path.join(root, ...normalized.split('/'));
+    if (seen.has(full) || !isFile(full)) return;
+    seen.add(full);
+    const text = readTextIfExists(full);
+    if (text !== null && /(?<![A-Za-z0-9])L-\d{3}(?!\d)/.test(text)) targets.push(full);
+  };
+  const walk = (dir, relBase) => {
     let entries;
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const entry of entries) {
       const full = path.join(dir, entry.name);
-      const rel = toPosix(path.relative(root, full));
+      const rel = relBase === '' ? entry.name : relBase + '/' + entry.name;
       if (entry.isDirectory()) {
         if (isRenumberExcluded(rel + '/')) continue;
-        walk(full);
+        walk(full, rel);
         continue;
       }
       if (!entry.isFile()) continue;
-      if (isRenumberExcluded(rel)) continue;
-      const text = readTextIfExists(full);
-      if (text !== null && /(?<![A-Za-z0-9])L-\d{3}(?!\d)/.test(text)) targets.push({ file: full, rel });
+      addFile(rel);
     }
   };
-  if (isDirectoryPath(specs)) walk(specs);
-  return targets.map((item) => item.file);
+  const specs = path.join(root, '.specs');
+  if (isDirectoryPath(specs)) walk(specs, '.specs');
+  for (const spec of FACE_SPECS) addFile(spec.name + '.md');
+  const docs = path.join(root, 'docs');
+  if (isDirectoryPath(docs)) walk(docs, 'docs');
+  const seedList = options !== null && typeof options === 'object' ? options.seedList : null;
+  if (seedList !== null && typeof seedList === 'object' && Array.isArray(seedList['in-and-back'])) {
+    for (const entry of seedList['in-and-back']) {
+      const raw = String(entry ?? '');
+      const rel = raw.replace(/\/+$/, '');
+      if (rel === '') continue;
+      if (!raw.endsWith('/')) {
+        if (!isExcludedSeedPath(rel)) addFile(rel);
+        continue;
+      }
+      const dir = path.join(root, ...rel.split('/'));
+      if (!isDirectoryPath(dir)) continue;
+      for (const sub of walkFiles(dir)) {
+        const fileRel = rel + '/' + sub;
+        if (!isExcludedSeedPath(fileRel)) addFile(fileRel);
+      }
+    }
+  }
+  return targets;
 }
 
 export async function applyLessonRenumber(options = {}) {
@@ -1061,7 +1182,7 @@ export async function applyLessonRenumber(options = {}) {
   const mapping = Array.isArray(options.mapping) ? options.mapping : [];
   const result = { mapping, files: 0, references: 0, changed: [] };
   if (mapping.length === 0) return result;
-  for (const file of selectRenumberTargets(treeRoot)) {
+  for (const file of selectRenumberTargets(treeRoot, options)) {
     const text = fs.readFileSync(file, 'utf8');
     const next = rewriteLessonRefs(text, mapping);
     if (next === text) continue;
@@ -1110,6 +1231,7 @@ export function verifyBackup(dir) {
   const file = path.join(root, 'CHECKSUMS.txt');
   const text = readTextIfExists(file);
   if (text === null) return { ok: false, problems: ['缺少校验和文件：' + file], rows: [] };
+  if (text.trim() === '') return { ok: false, problems: ['校验和清单为空：' + file], rows: [] };
   const rows = [];
   const problems = [];
   for (const line of text.split(/\r?\n/)) {
@@ -1304,6 +1426,34 @@ export async function writeGuardedFile(options = {}) {
   return { ok: false, code: HANDBACK_CODES.MAIN_CHANGING, attempts, message: '主仓文件反复被改，停下不写：' + file };
 }
 
+// 删主仓文件：删前复算哈希，且删除只作用于读到的这一份（被改 / 消失即停，不误删别人的更新）；
+// 并发占用（Windows 上文件被写者占用时删不掉）沿用有限次重试，耗尽按并发停手。
+async function deleteGuardedFile(options = {}) {
+  const file = path.resolve(String(options.file ?? ''));
+  const rel = String(options.rel ?? path.basename(file));
+  const expectedSha = String(options.expectedSha ?? '');
+  const attempts = Number.isInteger(options.attempts) && options.attempts > 0 ? options.attempts : DEFAULT_ATTEMPTS;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    const bytes = readBytesIfExists(file);
+    if (bytes === null || sha256Buffer(bytes) !== expectedSha) {
+      return { ok: false, code: HANDBACK_CODES.MERGE_CONFLICT, attempts: attempt, conflicts: [{ rel, kind: 'delete-vs-edit', keys: [rel] }] };
+    }
+    try {
+      await fsp.unlink(file);
+    } catch (error) {
+      if (!isConcurrentMainWriteError(error)) throw error;
+      if (attempt < attempts) continue;
+      return { ok: false, code: HANDBACK_CODES.MAIN_CHANGING, attempts: attempt, message: '主仓文件在删除时反复被并发占用，停下不删：' + file };
+    }
+    if (pathExists(file)) {
+      if (attempt < attempts) continue;
+      return { ok: false, code: HANDBACK_CODES.WRITE_VERIFY_FAILED, attempts: attempt };
+    }
+    return { ok: true, deleted: true, attempts: attempt };
+  }
+  return { ok: false, code: HANDBACK_CODES.MAIN_CHANGING, attempts, message: '主仓文件在删除时反复被并发占用，停下不删：' + file };
+}
+
 // 测试钩子（仅测试用途，不是用户功能）：FLOW_COMET_HANDBACK_TEST_MUTATE=once|always 时，让写前护栏的
 // beforeWrite 接缝像外部写者一样改主仓目标文件——once 只在每个文件的首次尝试前改一次，always 每次
 // 尝试前都改（触发重算耗尽 → main-file-churning）。环境变量未设或取值不是这两个时返回 null，默认行为不变。
@@ -1329,6 +1479,20 @@ const FACE_SPECS = Object.freeze([
   { name: 'LESSONS', kind: 'lessons' },
   { name: 'CHANGELOG', kind: 'changelog' },
 ]);
+
+function runRetryArgs(changeId, mainRoot, options = {}) {
+  const args = ['run', changeId, '--root', mainRoot];
+  if (isNonEmptyString(options.tree)) args.push('--tree', options.tree);
+  if (isNonEmptyString(options.branchPrefix) && options.branchPrefix !== DEFAULT_BRANCH_PREFIX) args.push('--branch-prefix', options.branchPrefix);
+  return args;
+}
+
+function removeTreeCommandArgs(changeId, mainRoot, options = {}) {
+  const args = ['remove-tree', changeId, '--root', mainRoot];
+  if (isNonEmptyString(options.branchPrefix) && options.branchPrefix !== DEFAULT_BRANCH_PREFIX) args.push('--branch-prefix', options.branchPrefix);
+  args.push('--yes');
+  return args;
+}
 
 function faceCandidates(name) {
   return ['.specs/' + name + '.md', name + '.md'];
@@ -1438,9 +1602,19 @@ function buildMergePlan({ mainRoot, treeRoot, seedDir, seedList, faces }) {
     const hasMain = isFile(mainFile);
     const hasTree = isFile(treeFile);
     const hasBase = baseFile !== null && isFile(baseFile);
-    if (!hasTree) continue;
-    if (!hasMain) {
-      files.push({ rel, kind, action: 'create', mainFile, treeFile, baseFile: hasBase ? baseFile : null });
+    if (!hasMain && !hasTree) continue;
+    if (hasTree && !hasMain) {
+      if (!hasBase) {
+        files.push({ rel, kind, action: 'create', mainFile, treeFile, baseFile: null });
+        continue;
+      }
+      files.push({ rel, kind, action: 'main-deleted', mainFile, treeFile, baseFile });
+      continue;
+    }
+    if (hasMain && !hasTree) {
+      // 主仓独有、种子与树都没有的面不是本次交接的写面：保持原样。
+      if (!hasBase) continue;
+      files.push({ rel, kind, action: 'tree-deleted', mainFile, treeFile, baseFile });
       continue;
     }
     if (!hasBase) {
@@ -1471,7 +1645,7 @@ function resolveSeedDir(treeRoot, changeId, archiveName) {
   return null;
 }
 
-function resolveTreeRoot({ mainRoot, branch, explicit, changeId }) {
+function resolveTreeRoot({ mainRoot, branch, explicit, changeId, branchPrefix }) {
   if (isNonEmptyString(explicit)) {
     const root = path.resolve(String(explicit));
     if (!isDirectoryPath(root)) {
@@ -1483,7 +1657,8 @@ function resolveTreeRoot({ mainRoot, branch, explicit, changeId }) {
   if (worktree === null) {
     throw stop(HANDBACK_CODES.TREE_MISSING, '没有登记在分支 ' + branch + ' 上的树', [
       '查看登记：git worktree list',
-      '树不存在时先按建树命令恢复：node <技能副本>/scripts/change-tree.mjs create ' + changeId + ' --root ' + quotePath(mainRoot) + ' --resume',
+      '树不存在时先按建树命令恢复：node <技能副本>/scripts/change-tree.mjs create ' + changeId + ' --root ' + quotePath(mainRoot)
+        + (isNonEmptyString(branchPrefix) && branchPrefix !== DEFAULT_BRANCH_PREFIX ? ' --branch-prefix ' + branchPrefix : '') + ' --resume',
       '已经收尾过（树已删）时不需要再跑交接',
     ]);
   }
@@ -1499,7 +1674,7 @@ export async function buildHandbackPlan(options = {}) {
   const prefixSource = isNonEmptyString(options.branchPrefix) ? options.branchPrefix.trim() : ((await readBranchPrefix(mainRoot)) ?? DEFAULT_BRANCH_PREFIX);
   const branchPrefix = normalizeBranchPrefix(prefixSource);
   const branch = treeBranchName(branchPrefix, changeId);
-  const treeRoot = resolveTreeRoot({ mainRoot, branch, explicit: options.tree, changeId });
+  const treeRoot = resolveTreeRoot({ mainRoot, branch, explicit: options.tree, changeId, branchPrefix });
   const treeState = readStateAt(treeRoot);
   if (treeState.unreadable) {
     throw stop(HANDBACK_CODES.TREE_STATE_UNREADABLE, '树内 state 读不出来：' + stateFilePath(treeRoot), ['先确认该文件内容或从备份恢复，再交接']);
@@ -1738,6 +1913,28 @@ export async function applyMergePlan(options = {}) {
       pending.push({ file, action: 'create', bytes });
       continue;
     }
+    if (file.action === 'main-deleted') {
+      // 主仓删了、树里还在：树与基线一致时以主仓删除为准（不重建）；树也改过则删除与编辑冲突。
+      const treeBytes = fs.readFileSync(file.treeFile);
+      const baseBytes = Buffer.isBuffer(file.baseBytes) ? file.baseBytes : fs.readFileSync(file.baseFile);
+      if (Buffer.compare(treeBytes, baseBytes) !== 0) {
+        conflicts.push({ rel: file.rel, kind: 'delete-vs-edit', keys: [file.rel], base: '<种子基线>', main: '<主仓已删除>', tree: '<树侧已修改>' });
+        continue;
+      }
+      results.push({ rel: file.rel, action: 'unchanged' });
+      continue;
+    }
+    if (file.action === 'tree-deleted') {
+      // 树删了、主仓还在：主仓与基线一致时安全删除；主仓也改过则删除与编辑冲突。
+      const mainBytes = fs.readFileSync(file.mainFile);
+      const baseBytes = Buffer.isBuffer(file.baseBytes) ? file.baseBytes : fs.readFileSync(file.baseFile);
+      if (Buffer.compare(mainBytes, baseBytes) !== 0) {
+        conflicts.push({ rel: file.rel, kind: 'delete-vs-edit', keys: [file.rel], base: '<种子基线>', main: '<主仓已修改>', tree: '<树侧已删除>' });
+        continue;
+      }
+      pending.push({ file, action: 'delete', expectedSha: sha256Buffer(mainBytes) });
+      continue;
+    }
     const mainBytes = fs.readFileSync(file.mainFile);
     const treeBytes = fs.readFileSync(file.treeFile);
     // base 的两条来路：种子快照里的那份文件，或计划阶段从 git 分叉提交取到的字节（种子缺这一面时）。
@@ -1761,6 +1958,7 @@ export async function applyMergePlan(options = {}) {
     pending.push({ file, action: 'merge', text: merged.text, expectedSha: sha256Buffer(mainBytes), baseText, treeText });
   }
   if (conflicts.length > 0) return { ok: false, conflicts, files: results, written: [] };
+  const writtenRels = () => results.filter((row) => row.action === 'updated' || row.action === 'created' || row.action === 'deleted').map((row) => row.rel);
   for (const item of pending) {
     if (item.action === 'create') {
       fs.mkdirSync(path.dirname(item.file.mainFile), { recursive: true });
@@ -1771,10 +1969,21 @@ export async function applyMergePlan(options = {}) {
     if (item.action === 'binary-write') {
       const currentSha = isFile(item.file.mainFile) ? sha256File(item.file.mainFile) : null;
       if (currentSha !== item.expectedSha) {
-        return { ok: false, conflicts: [{ rel: item.file.rel, kind: 'main-changed', keys: [item.file.rel] }], files: results, written: [] };
+        return { ok: false, conflicts: [{ rel: item.file.rel, kind: 'main-changed', keys: [item.file.rel] }], files: results, written: writtenRels() };
       }
       await fsp.writeFile(item.file.mainFile, item.bytes);
       results.push({ rel: item.file.rel, action: 'updated', sha256: sha256Buffer(item.bytes), binary: true });
+      continue;
+    }
+    if (item.action === 'delete') {
+      const removed = await deleteGuardedFile({ file: item.file.mainFile, rel: item.file.rel, expectedSha: item.expectedSha });
+      if (!removed.ok) {
+        const conflictRows = Array.isArray(removed.conflicts) && removed.conflicts.length > 0
+          ? removed.conflicts.map((conflict) => ({ rel: item.file.rel, kind: conflict.kind, keys: conflict.keys }))
+          : [{ rel: item.file.rel, kind: 'main-changed', keys: [item.file.rel] }];
+        return { ok: false, conflicts: conflictRows, files: results, written: writtenRels(), code: removed.code };
+      }
+      results.push({ rel: item.file.rel, action: 'deleted', sha256: null });
       continue;
     }
     const guard = await writeGuardedFile({
@@ -1792,13 +2001,13 @@ export async function applyMergePlan(options = {}) {
           ? guard.conflicts.map((conflict) => ({ rel: item.file.rel, kind: conflict.kind, keys: conflict.keys, base: conflict.base, main: conflict.main, tree: conflict.tree }))
           : [{ rel: item.file.rel, kind: 'main-changed', keys }],
         files: results,
-        written: results.filter((row) => row.action === 'updated' || row.action === 'created').map((row) => row.rel),
+        written: writtenRels(),
         code: guard.code,
       };
     }
     results.push({ rel: item.file.rel, action: guard.written ? 'updated' : 'unchanged', sha256: guard.sha ?? null });
   }
-  return { ok: true, conflicts: [], files: results, written: results.filter((row) => row.action === 'updated' || row.action === 'created').map((row) => row.rel) };
+  return { ok: true, conflicts: [], files: results, written: writtenRels() };
 }
 
 // ---------- 清单、交付与失败报文 ----------
@@ -1810,7 +2019,10 @@ export function deliveryPlan(options = {}) {
   const remotes = listBranches(mainRoot, 'refs/remotes');
   const originHead = gitText(['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], mainRoot).trim();
   const base = resolveArchiveMergeBase({ originHead, localBranches: locals, remoteBranches: remotes, currentBranch: branch });
-  const baseName = base === null ? null : base.base;
+  const resolvedBase = base === null ? null : base.base;
+  // PR 的目标分支必须与特性分支不同：解析器在判不出默认分支时会回退成当前分支（归档门的
+  // 告警抑制语义保持不变，这里只在交付计划里拒收同分支目标，留给用户选目标分支）。
+  const baseName = resolvedBase !== null && resolvedBase !== branch ? resolvedBase : null;
   const commands = ['git push -u origin ' + branch];
   if (baseName !== null) {
     commands.push('gh pr create --base ' + baseName + ' --head ' + branch + ' --title "<type>(<scope>): <subject>" --body "<本次 change 的摘要>"');
@@ -1822,7 +2034,9 @@ export function deliveryPlan(options = {}) {
     mergeMode: 'squash',
     commands,
     branchKept: true,
-    note: '推送与建 PR 是交付动作，由 agent 在用户确认后执行；删树后分支与提交仍保留',
+    note: baseName === null
+      ? '推送与建 PR 是交付动作，由 agent 在用户确认后执行；未能解析出与分支不同的默认分支，请用户选择 PR 目标分支后再建 PR；删树后分支与提交仍保留'
+      : '推送与建 PR 是交付动作，由 agent 在用户确认后执行；删树后分支与提交仍保留',
   };
 }
 
@@ -1860,7 +2074,9 @@ export function buildChecklist(result = {}) {
   for (const row of result.merge !== null && result.merge !== undefined && Array.isArray(result.merge.files) ? result.merge.files : []) {
     if (row.action === 'created' || row.action === 'updated') copiedBack.push({ rel: row.rel, sha256: row.sha256 ?? null, bytes: null, source: 'merge' });
   }
-  const removeCommand = rerunCommand(['remove-tree', String(result.changeId ?? ''), '--root', String(result.mainRoot ?? ''), '--yes']);
+  const removeCommand = rerunCommand(removeTreeCommandArgs(String(result.changeId ?? ''), String(result.mainRoot ?? ''), {
+    branchPrefix: isNonEmptyString(result.branchPrefix) ? result.branchPrefix : null,
+  }));
   return {
     copiedBack,
     backup: result.backup === null || result.backup === undefined ? null : {
@@ -1975,6 +2191,17 @@ export function formatStopLines(result = {}) {
 export async function runHandback(options = {}) {
   const mainRoot = path.resolve(String(options.root ?? options.mainRoot ?? process.cwd()));
   const changeId = assertChangeId(options.change ?? options.changeId);
+  const requestedTree = isNonEmptyString(options.tree) ? path.resolve(String(options.tree)) : null;
+  let fallbackPrefix = null;
+  if (isNonEmptyString(options.branchPrefix)) {
+    try { fallbackPrefix = normalizeBranchPrefix(options.branchPrefix); } catch { fallbackPrefix = null; }
+  }
+  if (fallbackPrefix === null) {
+    const storedPrefix = await readBranchPrefix(mainRoot);
+    if (isNonEmptyString(storedPrefix)) {
+      try { fallbackPrefix = normalizeBranchPrefix(storedPrefix); } catch { fallbackPrefix = null; }
+    }
+  }
   const result = {
     status: 'stopped',
     code: null,
@@ -2019,7 +2246,8 @@ export async function runHandback(options = {}) {
     result.code = known ? error.code : 'unexpected-error';
     result.message = known ? error.message : String((error && error.message) || error);
     result.recovery = known ? error.recovery : ['这是意外错误（不是判定结果）：先看报文与 journal，再决定下一步'];
-    result.nextCommand = rerunCommand(['run', changeId, '--root', mainRoot]);
+    if (!isNonEmptyString(result.branchPrefix) && fallbackPrefix !== null) result.branchPrefix = fallbackPrefix;
+    result.nextCommand = rerunCommand(runRetryArgs(changeId, mainRoot, { tree: requestedTree, branchPrefix: result.branchPrefix }));
     result.checklist = buildChecklist(result);
     return result;
   };
@@ -2052,7 +2280,26 @@ export async function runHandback(options = {}) {
 
     // 备份：任何机械改写之前的起点；已存在且校验通过就复用，不重复写。
     const priorBackup = completedStep(journal, 'backup');
-    if (priorBackup !== null && priorBackup.detail && isDirectoryPath(String(priorBackup.detail.dir ?? '')) && verifyBackup(priorBackup.detail.dir).ok) {
+    const priorBackupDir = priorBackup !== null && priorBackup.detail ? String(priorBackup.detail.dir ?? '') : '';
+    if (priorBackup !== null && priorBackupDir !== '' && isDirectoryPath(priorBackupDir)) {
+      const verified = verifyBackup(priorBackupDir);
+      if (!verified.ok) {
+        throw stop(HANDBACK_CODES.CHECKSUM_MISMATCH, '已完成的备份本次复算不一致：' + String(verified.problems[0] ?? ''), [
+          '不要继续合并；先检查备份目录与磁盘状态',
+          '核对备份文件未被改动后重跑（本脚本不覆盖既有备份）',
+        ]);
+      }
+      const recordedSha = isNonEmptyString(priorBackup.detail.checksumsSha) ? priorBackup.detail.checksumsSha : null;
+      const manifestFile = path.join(path.resolve(priorBackupDir), 'CHECKSUMS.txt');
+      const manifestSha = isFile(manifestFile) ? sha256File(manifestFile) : null;
+      if (recordedSha === null || manifestSha === null || manifestSha !== recordedSha) {
+        throw stop(HANDBACK_CODES.CHECKSUM_MISMATCH, recordedSha === null
+          ? '已完成备份的 journal 缺校验清单摘要，无法确认可复用：' + priorBackupDir
+          : '已完成备份的校验清单摘要与 journal 记录不一致：' + priorBackupDir, [
+          '不要继续合并；先检查备份目录与磁盘状态',
+          '核对备份未被截断或改动后重跑（本脚本不覆盖既有备份）',
+        ]);
+      }
       result.backup = { ...priorBackup.detail, verified: true, reused: true };
     } else {
       try {
@@ -2083,7 +2330,7 @@ export async function runHandback(options = {}) {
     const priorRenumber = completedStep(journal, 'renumber');
     if (plan.renumber.reused !== true) {
       try {
-        const applied = await applyLessonRenumber({ treeRoot, changeId, mapping: plan.renumber.freshMapping });
+        const applied = await applyLessonRenumber({ treeRoot, changeId, mapping: plan.renumber.freshMapping, seedList: plan.seedList });
         await saveJournal('renumber', 'completed', { ...applied, mapping: plan.renumber.mapping });
         result.renumber = { ...plan.renumber, applied };
       } catch (error) {
@@ -2167,7 +2414,7 @@ export async function runHandback(options = {}) {
     result.exitCode = 0;
     result.code = null;
     result.message = '收尾的机械部分已完成；删树需要用户确认';
-    result.nextCommand = rerunCommand(['remove-tree', changeId, '--root', mainRoot, '--yes']);
+    result.nextCommand = rerunCommand(removeTreeCommandArgs(changeId, mainRoot, { branchPrefix: plan.branchPrefix }));
     if (options.deleteTree === true) {
       const removed = await removeHandbackTree({ root: mainRoot, change: changeId, branchPrefix: plan.branchPrefix, yes: true });
       result.deleteTree = removed;
@@ -2212,7 +2459,7 @@ export async function removeHandbackTree(options = {}) {
       message: '删树是不可逆动作：分支与提交保留，树目录与其中未交回的内容会消失',
       recovery: [
         '先确认收尾清单（搬回 / 备份 / git status / 映射 / 冲突 / 归档遗留清单未改）',
-        '确认后执行：' + rerunCommand(['remove-tree', changeId, '--root', mainRoot, '--yes']),
+        '确认后执行：' + rerunCommand(removeTreeCommandArgs(changeId, mainRoot, { branchPrefix })),
       ],
     };
   }
@@ -2236,7 +2483,7 @@ export async function removeHandbackTree(options = {}) {
       treePath: worktree.path,
       code: HANDBACK_CODES.JOURNAL_INCOMPLETE,
       message: '收尾的机械部分还没完成（journal 里没有清单步骤）——先跑交接再删树',
-      recovery: ['执行：' + rerunCommand(['run', changeId, '--root', mainRoot])],
+      recovery: ['执行：' + rerunCommand(runRetryArgs(changeId, mainRoot, { branchPrefix }))],
     };
   }
   const removed = await removeTree({ root: mainRoot, change: changeId, branchPrefix, yes: true });
@@ -2345,7 +2592,8 @@ function printRun(result) {
     const created = files.filter((row) => row.action === 'created').length;
     const updated = files.filter((row) => row.action === 'updated').length;
     const unchanged = files.filter((row) => row.action === 'unchanged').length;
-    console.log('MERGE: 新建 ' + created + ' / 修改 ' + updated + ' / 未变 ' + unchanged);
+    const deleted = files.filter((row) => row.action === 'deleted').length;
+    console.log('MERGE: 新建 ' + created + ' / 修改 ' + updated + ' / 未变 ' + unchanged + (deleted > 0 ? ' / 删除 ' + deleted : ''));
   }
   if (result.renumber !== null) {
     const mapping = Array.isArray(result.renumber.mapping) ? result.renumber.mapping : [];
@@ -2354,7 +2602,11 @@ function printRun(result) {
   console.log('CONFLICTS: ' + (Array.isArray(result.conflicts) && result.conflicts.length > 0 ? result.conflicts.length + ' 处（已停）' : '无'));
   if (result.checklist !== null) for (const line of renderChecklistLines(result.checklist)) console.log(line);
   if (result.delivery !== null) {
-    console.log('DELIVERY: ' + String(result.delivery.branch) + ' -> PR -> ' + String(result.delivery.prTarget) + '（合并方式 ' + String(result.delivery.mergeMode) + '；分支与提交保留）');
+    if (result.delivery.prTarget === null) {
+      console.log('DELIVERY: ' + String(result.delivery.branch) + ' -> PR 目标分支待选择（' + String(result.delivery.note) + '）');
+    } else {
+      console.log('DELIVERY: ' + String(result.delivery.branch) + ' -> PR -> ' + String(result.delivery.prTarget) + '（合并方式 ' + String(result.delivery.mergeMode) + '；分支与提交保留）');
+    }
     for (const command of result.delivery.commands) console.log('DELIVERY CMD: ' + command);
   }
   if (result.deleteTree !== null) console.log('TREE REMOVED: ' + String(result.deleteTree.treePath));
