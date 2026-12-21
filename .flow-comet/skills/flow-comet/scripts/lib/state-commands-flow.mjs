@@ -1,8 +1,7 @@
 // state 命令族 · 流程面（单一归属）：init / status / next / select / record / advance。
-// 本模块只编排各判定族的共享实现（state-io · state-determine · state-branch · state-evolve-hint ·
+// 本模块只编排各判定族的共享实现（state-io · state-determine · 分支辅助（runGitCapture）· state-evolve-hint ·
 // state-intelscan · state-skillmarkers 与既有共享模块），不复制任何判据；argv = 进程参数原样
 // （位置参数取值形态与入口分派前一致）。
-import { execFileSync } from 'child_process';
 import { promises as fs } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -17,9 +16,9 @@ import { evidencePayloadProblems, looksLikeObjectLiteral, toPersistedProtocolPat
 import { formatLocalTimestamp, nowTimestamp } from '../time-utils.mjs';
 import { probeProject, classify, printDetection, validateContext, printGenerationGuide } from '../context-init.mjs';
 import { fileExists, findActiveChange, readState, writeState, specsDir, runRootDir, hasExactSpecsEntry, resolveChangeLocation, inFlightChangeName, stateFile, recoveryActionTextAt } from './state-io.mjs';
+import { runGitCapture } from './git-capture.mjs';
 import { hasNodeSkillDeclaration, verifySkillLoadMarkers, verifyTemplateDeclaration } from './state-skillmarkers.mjs';
 import { determineNode, normalAdvanceExempt } from './state-determine.mjs';
-import { isInsideWorkTree, gitBranchName, branchExists, printBranchLine } from './state-branch.mjs';
 import { printEvolveDueHint } from './state-evolve-hint.mjs';
 import { reportIntelScanDrift } from './state-intelscan.mjs';
 // 命令文本的唯一实现（平台化脚本根 + 整条路径加引号）：运行期 PREFLIGHT 与 handoff result /
@@ -30,10 +29,67 @@ import { commandContext, declarationCommands, protocolContextArgs, scriptCommand
 // 一致。常量落在中立模块（state-explain）而不是门禁族——本模块只为一句措辞去依赖整个上游门禁面
 // 是一条反向边——为此状态命令族不再 import 门禁族。
 import { COORDINATOR_NOTICE } from './state-explain.mjs';
+// 引擎提示面消费的事实源（全部是纯读导出，导入即用，不产生第二条根链）：平台安装面的相对路径
+// 与根比较取根解析模块、交接锁与共享集取 claim 模块、安装面齐全度与树路径形状取建树模块、
+// 备份列举 / 用量 / 交接日志 / 停因报文取收尾模块——提示里出现的事实只在这几处定义一次。
+import { PLATFORM_SKILL_ROOTS, platformSkillRoot, sameRootPath } from './change-root.mjs';
+import { SHARED_FILE_FACE, readHandoverLock } from './change-claim.mjs';
+import {
+  detectPlatformTraces,
+  evaluateInstallSurface,
+  platformWorktreeRelativePath,
+  resolveInstallerCommand,
+  seedSnapshotDir,
+  worktreePath,
+} from '../change-tree.mjs';
+import { checklistCategoryLabels, describeBackupUsage, formatStopLines, listBackups, readJournal } from '../change-handback.mjs';
 
 // 本模块位于 <技能包>/scripts/lib：脚本目录由自身位置推导一次（与 guard-evidence-gates 同形态）。
 // 「自己在哪」是本模块可提供的事实，平台化与引号形态本身留在 state-explain。
 const scriptsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+// E1 分支模式辅助（git 调用统一走共享 runGitCapture）：仓库检测 / 当前分支 / 本地分支存在性 / 状态行。
+function isInsideWorkTree() {
+  try {
+    const out = runGitCapture(['rev-parse', '--is-inside-work-tree'], { cwd: runRootDir() });
+    return String(out).trim() === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function gitBranchName() {
+  try {
+    const out = runGitCapture(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: runRootDir() });
+    return String(out).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+function branchExists(name) {
+  try {
+    const out = runGitCapture(['branch', '--format', '%(refname:short)'], { cwd: runRootDir() });
+    return String(out).split('\n').map((line) => line.trim()).includes(name);
+  } catch {
+    return false;
+  }
+}
+
+// 当前分支名；非 git 仓库 / detached HEAD 失败 → BRANCH: none；activeChange 不一致 → WARN 不 BLOCK。
+function printBranchLine(activeChange, branchPrefix = 'change/') {
+  const branch = gitBranchName();
+  if (branch === null) {
+    console.log('BRANCH: none');
+    return;
+  }
+  const expected = branchPrefix + activeChange;
+  const consistent = branch === expected;
+  console.log('BRANCH: ' + branch + ' | 一致性: ' + (consistent ? 'ok' : 'mismatch'));
+  if (!consistent) {
+    console.error('WARN: 分支与 activeChange 不一致——先 git checkout ' + expected + ' 再继续');
+  }
+}
 
 // --json-file 路径校验:解析后必须位于项目根内(拒绝相对/绝对形式的越界路径,
 // 如 ../..、其他盘符——防读取任意文件内容进 evidence)。runRoot 内的绝对路径合法
@@ -438,6 +494,385 @@ function printPreflightLine(nodeId) {
   console.log('PREFLIGHT: ' + structuralPreflightHint(nodeId));
 }
 
+// ---------- 引擎提示面：目标 / 根 / cwd · 安装面 · 交接锁 · 备份阈值 · 收尾 ----------
+// 长上下文里 agent 会漏读技能册，而下面这几件事它自己推不出来：此刻按哪个根判定、树里的安装面
+// 全不全、交接锁被谁持有、备份攒到多少份、收尾清单与删树怎么走。故提示由引擎在 status / next 与
+// 节点入口 / 出口打印，不只写在册子里。三条纪律：
+//   · 提示不改退出码、不写 state、不替代门禁：本段只 console；某一面读不出来就按「该面不可用」
+//     打一行，任何一份可选提示都不得让 status / next / 门禁失败；
+//   · 事实只取单一来源：根由调用方传入（状态命令族与守卫族各自持有自己的运行根），安装面判据取
+//     建树模块、交接锁取 claim 模块、备份列举 / 用量 / 交接日志 / 停因报文取收尾模块、脚本路径
+//     与引号取状态命令族共用的命令装配——这里不写第二份备份命名、锁形态或清单措辞；
+//   · 命令形态可照抄：参数取本次真实值，不写尖括号占位（bash 会把它们当重定向）。
+//
+// 提示行不得含花括号：status 的 JSON 块按首个 { 到末个 } 截取（既有消费方就是这样解析的），一条
+// 带花括号的提示会把整块 JSON 判坏，故本段对外文本一律剥掉花括号。
+
+const BACKUP_MAX_COUNT_ENV = 'FLOW_COMET_BACKUP_MAX_COUNT';
+const BACKUP_MAX_BYTES_ENV = 'FLOW_COMET_BACKUP_MAX_BYTES';
+const DEFAULT_BACKUP_MAX_COUNT = 5;
+const DEFAULT_BACKUP_MAX_BYTES = 200 * 1024 * 1024;
+// 树路径里 change 段的占位：只用于取路径形状，不进任何命令与报文。
+const TREE_PATH_PLACEHOLDER = 'x';
+
+function promptErrorText(error) {
+  const text = error && typeof error.message === 'string' ? error.message : String(error);
+  return text.replace(/[{}]/g, '');
+}
+
+function foldPathText(value) {
+  return process.platform === 'win32' || process.platform === 'darwin' ? value.toLowerCase() : value;
+}
+
+function formatBytes(value) {
+  const bytes = Number(value);
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0B';
+  for (const [unit, size] of [['GB', 1024 ** 3], ['MB', 1024 ** 2], ['KB', 1024]]) {
+    if (bytes >= size) {
+      const text = (bytes / size).toFixed(1);
+      return (text.endsWith('.0') ? text.slice(0, -2) : text) + unit;
+    }
+  }
+  return String(Math.round(bytes)) + 'B';
+}
+
+// 阈值取值：降级不静默——非法值回落默认并在 stderr 点名该变量（提示不改退出码，所以只做可见告警）。
+function parseBackupLimit(name, fallback) {
+  const raw = process.env[name];
+  if (typeof raw !== 'string' || raw.trim() === '') return { value: fallback, warning: null };
+  const text = raw.trim();
+  if (!/^[0-9]+$/.test(text)) {
+    return { value: fallback, warning: 'WARN: ' + name + ' 取值 "' + text + '" 不是非负整数——按默认 ' + String(fallback) + ' 处理' };
+  }
+  const value = Number(text);
+  if (!Number.isSafeInteger(value)) {
+    return { value: fallback, warning: 'WARN: ' + name + ' 取值 "' + text + '" 超出安全整数范围——按默认 ' + String(fallback) + ' 处理' };
+  }
+  return { value, warning: null };
+}
+
+// 备份阈值（默认 5 份 / 200MB）：数量与体积各一个环境变量覆盖，两处都改才真的放宽或收紧。
+export function resolveBackupThresholds() {
+  const count = parseBackupLimit(BACKUP_MAX_COUNT_ENV, DEFAULT_BACKUP_MAX_COUNT);
+  const bytes = parseBackupLimit(BACKUP_MAX_BYTES_ENV, DEFAULT_BACKUP_MAX_BYTES);
+  return {
+    maxCount: count.value,
+    maxBytes: bytes.value,
+    warnings: [count.warning, bytes.warning].filter((warning) => warning !== null),
+  };
+}
+
+function backupLimitText(thresholds) {
+  return '阈值 ' + thresholds.maxCount + ' 份 / ' + formatBytes(thresholds.maxBytes)
+    + '（' + BACKUP_MAX_COUNT_ENV + ' / ' + BACKUP_MAX_BYTES_ENV + ' 可覆盖）';
+}
+
+// 候选 = 超过阈值的最旧若干份（列举顺序就是最旧在前）：先按份数删到不超过上限，再按体积从最旧继续。
+// 这里只算「该删哪些」，不删任何目录——删除由 backup-prune 在显式确认后执行。
+export function selectPruneCandidates(items = [], thresholds = {}) {
+  const list = Array.isArray(items) ? items.slice() : [];
+  const maxCount = Number.isInteger(thresholds.maxCount) && thresholds.maxCount >= 0 ? thresholds.maxCount : DEFAULT_BACKUP_MAX_COUNT;
+  const maxBytes = Number.isInteger(thresholds.maxBytes) && thresholds.maxBytes >= 0 ? thresholds.maxBytes : DEFAULT_BACKUP_MAX_BYTES;
+  const candidates = [];
+  while (list.length > maxCount) candidates.push(list.shift());
+  let bytes = list.reduce((total, item) => total + Number(item.bytes ?? 0), 0);
+  while (bytes > maxBytes && list.length > 0) {
+    const oldest = list.shift();
+    bytes -= Number(oldest.bytes ?? 0);
+    candidates.push(oldest);
+  }
+  return candidates.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+}
+
+// 树根识别：把根的尾段与建树模块的「平台目录 / worktrees / change」形状逐段比对（形状单源），命中
+// 即回推主仓根（去掉这三段）——与建树时放置 worktree 的位置是同一份事实，不另推导一套路径规则。
+function resolveTreeContext(root, changeName) {
+  const absolute = path.resolve(root);
+  const segments = absolute.split(path.sep).filter((segment) => segment !== '');
+  const shapes = [];
+  for (const platform of Object.keys(PLATFORM_SKILL_ROOTS)) {
+    const relative = platformWorktreeRelativePath(platform, changeName === null ? TREE_PATH_PLACEHOLDER : changeName).split('/');
+    shapes.push({ platform, tail: relative });
+    if (changeName === null) shapes.push({ platform, tail: relative.slice(0, 2) });
+  }
+  for (const { platform, tail } of shapes) {
+    if (segments.length <= tail.length) continue;
+    const offset = segments.length - tail.length;
+    const matched = tail.every((segment, index) => foldPathText(segments[offset + index]) === foldPathText(segment));
+    if (!matched) continue;
+    return { isTree: true, platform, mainRoot: path.resolve(absolute, '..', '..', '..') };
+  }
+  return { isTree: false, platform: null, mainRoot: null };
+}
+
+// 安装面（树内会话能不能被钩子拦住，取决于这一面齐不齐）：齐全度判据取建树模块，缺件时按它的
+// 判据逐项点名并把安装器命令一起给出（项目 scripts 或 node_modules 两种落点由它解析）。
+function surfaceLines(root) {
+  const platforms = detectPlatformTraces(root);
+  if (platforms.length === 0) {
+    const tops = Object.keys(PLATFORM_SKILL_ROOTS).map((platform) => PLATFORM_SKILL_ROOTS[platform].split('/')[0]);
+    return ['SURFACE: 无平台安装面痕迹（' + tops.join(' / ') + ' 都不在根内）——没有钩子，写入不被拦截'];
+  }
+  const evaluated = [];
+  for (const platform of platforms) {
+    try {
+      evaluated.push({ platform, ...evaluateInstallSurface({ treeRoot: root, platform }) });
+    } catch (error) {
+      evaluated.push({ platform, ok: false, checks: [], missing: [{ id: '检查失败：' + promptErrorText(error) }] });
+    }
+  }
+  const parts = evaluated.map((entry) => entry.platform + (entry.ok
+    ? ' 齐（' + entry.checks.length + ' 项）'
+    : ' 缺 ' + entry.missing.length + ' 项：' + entry.missing.map((item) => item.id).join('、')));
+  const lines = ['SURFACE: ' + parts.join(' · ')];
+  const broken = evaluated.filter((entry) => !entry.ok);
+  if (broken.length > 0) {
+    const installer = resolveInstallerCommand({ projectRoot: root });
+    const prefix = installer.ok
+      ? 'node "' + installer.file + '" --target "' + root + '" --platform '
+      : '先把安装器装到 node_modules/flow-comet 或项目 scripts/prepare-env.mjs，再执行 --target "' + root + '" --platform ';
+    lines.push('SURFACE: 缺件会让该根里的钩子与段形校验缺项——重装：'
+      + broken.map((entry) => entry.platform + ' → ' + prefix + entry.platform).join('；'));
+  }
+  return lines;
+}
+
+// 交接锁与共享集：锁的状态由 claim 模块判（过期即「文件在场但归属已失效」——判据是会话 id 与 30 分钟活动窗口，不是进程存活），
+// 本段只把它说成人话；共享集条目数取自同一常量。
+async function handoverLines(root) {
+  const sharedFiles = SHARED_FILE_FACE.files.length;
+  const sharedDirs = SHARED_FILE_FACE.dirs.length;
+  const sharedText = '共享集 ' + (sharedFiles + sharedDirs) + ' 项（产品必需面 文件 ' + sharedFiles + ' + 目录 ' + sharedDirs
+    + '；种子清单第二列在交接时并入）';
+  const read = await readHandoverLock(root);
+  if (read.state === 'absent') return ['HANDOVER: 无交接锁 · ' + sharedText];
+  if (read.state === 'valid') {
+    const lock = read.lock;
+    return [
+      'HANDOVER: 交接锁在场——' + String(lock.change) + ' 由会话 ' + String(lock.sessionId) + ' 持有（pid '
+        + String(lock.pid) + '，到期 ' + String(lock.expiresAt) + '）；交接期只放行共享集写入',
+      'HANDOVER: ' + sharedText,
+    ];
+  }
+  const reason = Array.isArray(read.problems) && read.problems.length > 0 ? String(read.problems[0].message) : '形态未判';
+  return ['HANDOVER: 交接锁 ' + read.state + '——' + reason + '；按恢复指引处理后重试', 'HANDOVER: ' + sharedText];
+}
+
+// 备份用量与最旧候选：份数 / 体积取收尾模块的列举与摘要（备份命名只有那一处），超过阈值才提删除。
+async function backupLines(root, thresholds) {
+  const items = await listBackups(root);
+  const usage = describeBackupUsage(items);
+  if (usage.count === 0) return [];
+  const lines = ['BACKUPS: ' + usage.count + ' 份 / ' + formatBytes(usage.bytes) + ' · ' + backupLimitText(thresholds)
+    + (usage.oldest === null ? '' : ' · 最旧 ' + usage.oldest)];
+  const candidates = selectPruneCandidates(items, thresholds);
+  if (candidates.length === 0) return lines;
+  lines.push('BACKUPS: 超过阈值——最旧候选 ' + candidates.length + ' 份：' + candidates.map((item) => item.name).join('、'));
+  lines.push('BACKUPS: 列候选 ' + scriptCommand({ scriptsDir, runRoot: root, script: 'workflow-state.mjs', args: ['backup-prune'] })
+    + '；确认后才删（加 --yes，只删列出的候选）——引擎不自动删');
+  return lines;
+}
+
+// 一段提示失败不拖垮整条命令：该面按「不可用」打一行（这是提示，不是门禁）。
+async function printPromptSection(lines, tag, produce) {
+  try {
+    const produced = await produce();
+    if (Array.isArray(produced)) lines.push(...produced);
+  } catch (error) {
+    lines.push(tag + ': 提示不可用（' + promptErrorText(error) + '）');
+  }
+}
+
+// 根与提示（调用方给自己的运行根）：status / next 与节点入口 / 出口共用同一实现——同一份事实若在
+// 两族各写一份文案，措辞与判据必然在演进时分叉。
+export async function printRunContextLines(options = {}) {
+  const root = path.resolve(typeof options.root === 'string' && options.root !== '' ? options.root : runRootDir());
+  const cwd = path.resolve(process.cwd());
+  const changeName = typeof options.changeName === 'string' && options.changeName !== '' ? options.changeName : null;
+  const script = typeof options.script === 'string' && options.script !== '' ? options.script : 'workflow-state.mjs';
+  const lines = ['TARGET: ' + (changeName === null ? '无在办 change' : changeName) + ' · ROOT: ' + root + ' · CWD: ' + cwd
+    + '（' + (sameRootPath(root, cwd) ? '同根' : '不同根——引擎按 ROOT 判定') + '）'];
+  await printPromptSection(lines, 'TREE', () => {
+    const tree = resolveTreeContext(root, changeName);
+    if (!tree.isTree) return [];
+    const skillRelative = PLATFORM_SKILL_ROOTS[tree.platform];
+    return [
+      'TREE: ' + root + '（' + tree.platform + ' 树 · 主仓根 ' + tree.mainRoot + '）',
+      'TREE: 树内命令形态 = cwd 在树 + 树内副本 + 树内协议：' + skillRelative + '/scripts/' + script
+        + '（协议 ' + skillRelative + '/reference/workflow-protocol.json）',
+    ];
+  });
+  await printPromptSection(lines, 'SURFACE', () => surfaceLines(root));
+  await printPromptSection(lines, 'HANDOVER', () => handoverLines(root));
+  const thresholds = resolveBackupThresholds();
+  for (const warning of thresholds.warnings) console.error(warning);
+  await printPromptSection(lines, 'BACKUPS', () => backupLines(root, thresholds));
+  for (const line of lines) console.log(line);
+}
+
+function quoteArg(value) {
+  return '"' + String(value) + '"';
+}
+
+// 编号映射取 journal 里最近一份带 mapping 的步骤详情（续编步骤是它唯一的写点）。
+function journalMapping(journal) {
+  const steps = Array.isArray(journal && journal.steps) ? journal.steps : [];
+  for (let index = steps.length - 1; index >= 0; index -= 1) {
+    const mapping = steps[index] && steps[index].detail ? steps[index].detail.mapping : null;
+    if (Array.isArray(mapping)) return mapping;
+  }
+  return [];
+}
+
+// 交接日志落点：树里优先（交接期间它是权威），主仓其次——树根按建树模块的路径形状推得，覆盖
+// 「阶段 2 在主仓跑命令、树还在」这一主形态。
+async function readCloseOutJournal({ root, mainRoot, changeName, tree }) {
+  const treeRoots = [];
+  if (tree.isTree) treeRoots.push(root);
+  else {
+    for (const platform of detectPlatformTraces(mainRoot)) {
+      const candidate = worktreePath(mainRoot, platform, changeName);
+      if (await fileExists(candidate)) { treeRoots.push(candidate); break; }
+    }
+  }
+  const treeRoot = treeRoots.length > 0 ? treeRoots[0] : null;
+  const journalRead = await readJournal({ treeRoot, mainRoot, change: changeName });
+  return { ...journalRead, treeRoot };
+}
+
+// 收尾提示：清单命令 + 删树确认 + 交接进度与编号映射。只打印，不改退出码、不写 state。
+// archiveRoute=true 时连「收尾清单与删树怎么走」一起给出——那是归档搬目录之后唯一的前进方向。
+export async function printCloseOutLines(options = {}) {
+  const root = path.resolve(typeof options.root === 'string' && options.root !== '' ? options.root : runRootDir());
+  const changeName = typeof options.changeName === 'string' && options.changeName !== '' ? options.changeName : null;
+  if (changeName === null) return;
+  const archiveRoute = options.archiveRoute === true;
+  const lines = [];
+  await printPromptSection(lines, 'CLOSE-OUT', async () => {
+    const tree = resolveTreeContext(root, changeName);
+    const mainRoot = tree.isTree ? tree.mainRoot : root;
+    const platform = tree.isTree ? tree.platform : detectPlatformTraces(root)[0];
+    const journalRead = await readCloseOutJournal({ root, mainRoot, changeName, tree });
+    const journalPresent = journalRead.journal !== null || journalRead.problems.length > 0;
+    // 交接与删树只属于有独立工作树的 change：树根本身、树目录仍在或交接日志在场才算有证据；
+    // 普通单检出归档不打印会因无树 / 无 .seed 而必然失败的 handback 与 remove-tree 命令。
+    const hasWorktree = tree.isTree || journalRead.treeRoot !== null || journalPresent;
+    const produced = [];
+    if (archiveRoute && hasWorktree) {
+      // 交接在主仓执行：树里的命令跑完就删树，故交接脚本取主仓那份副本（删树后它仍在）。
+      const skillRoot = typeof platform === 'string' ? platformSkillRoot(mainRoot, platform) : null;
+      const handbackScripts = skillRoot === null ? scriptsDir : path.join(skillRoot, 'scripts');
+      // 树里跑完命令就删树，且脚本路径是主仓相对形态：cwd 必须写明在主仓根，否则照抄会在树里找脚本。
+      // 清单类别与顺序由收尾实现派生（checklistCategoryLabels 取清单行序），这里不另抄一份类别文案或顺序。
+      produced.push('CLOSE-OUT: 收尾清单' + (tree.isTree ? '（在主仓根执行）' : '') + '由 ' + scriptCommand({
+        scriptsDir: handbackScripts,
+        runRoot: mainRoot,
+        script: 'change-handback.mjs',
+        args: ['run', changeName, '--root', quoteArg(mainRoot)],
+      }) + ' 输出（' + checklistCategoryLabels().join(' / ') + '）');
+      produced.push('CLOSE-OUT: 删树要你确认后执行' + (tree.isTree ? '（在主仓根执行）' : '') + ' ' + scriptCommand({
+        scriptsDir: handbackScripts,
+        runRoot: mainRoot,
+        script: 'change-handback.mjs',
+        args: ['remove-tree', changeName, '--root', quoteArg(mainRoot), '--yes'],
+      }) + '（分支与提交保留；引擎不自动删）');
+    }
+    if (!journalPresent) return produced;
+    if (journalRead.problems.length > 0) {
+      produced.push('JOURNAL: 交接日志读不出来——' + promptErrorText(journalRead.problems[0]));
+      return produced;
+    }
+    const journal = journalRead.journal;
+    const steps = Array.isArray(journal.steps) ? journal.steps : [];
+    const completed = steps.filter((step) => step && step.status === 'completed').map((step) => String(step.id));
+    produced.push('JOURNAL: 交接进行中——已完成 ' + (completed.length === 0 ? '无' : completed.join(' → '))
+      + '；最后完成步 ' + String(journal.lastCompleted === undefined || journal.lastCompleted === null ? '无' : journal.lastCompleted)
+      + '（失败重跑会复用已完成的步骤）');
+    const mapping = journalMapping(journal);
+    produced.push(mapping.length === 0
+      ? 'LESSONS: 无编号映射（树里没有新增条目，或交接还没走到续编步）'
+      : 'LESSONS: 编号映射 ' + mapping.map((row) => String(row && row.old) + '→' + String(row && row.new)).join('、'));
+    return produced;
+  });
+  for (const line of lines) console.log(line);
+}
+
+// backup-prune：默认只列候选（不删），--yes 才删列出的候选。删除是不可逆动作，故「不自动删」是
+// 判据不是建议——没有 --yes 时一律停在候选清单上，并按收尾模块同一套停因报文给出下一步。
+export async function runBackupPrune(argv = process.argv) {
+  const root = runRootDir();
+  let confirmed = false;
+  const args = argv.slice(3);
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === '--protocol') { index += 1; continue; }
+    if (typeof arg === 'string' && arg.startsWith('--protocol=')) continue;
+    if (arg === '--yes') { confirmed = true; continue; }
+    throw new Error('用法错误: backup-prune 只接受 --yes（默认只列候选，不删任何目录；收到 ' + String(arg) + '）');
+  }
+  const thresholds = resolveBackupThresholds();
+  for (const warning of thresholds.warnings) console.error(warning);
+  const items = await listBackups(root);
+  const usage = describeBackupUsage(items);
+  console.log('BACKUPS: ' + usage.count + ' 份 / ' + formatBytes(usage.bytes) + ' · ' + backupLimitText(thresholds)
+    + (usage.oldest === null ? '' : ' · 最旧 ' + usage.oldest));
+  const candidates = selectPruneCandidates(items, thresholds);
+  if (candidates.length === 0) {
+    console.log('CANDIDATES: 无（未超阈值）');
+    console.log('PRUNE: 未删除任何目录');
+    return;
+  }
+  const candidateBytes = candidates.reduce((total, item) => total + Number(item.bytes ?? 0), 0);
+  for (const item of candidates) console.log('CANDIDATE: ' + item.name + ' · ' + formatBytes(item.bytes) + ' · ' + item.dir);
+  // 交接锁在场时一律不删：交接期间的备份要留着供重跑复用（重跑会复用已完成的备份步骤），
+  // 而删除不可逆——这里 fail-closed，宁可让人先结束交接。
+  const lockRead = await readHandoverLock(root);
+  if (lockRead.state !== 'absent') {
+    const holder = lockRead.state === 'valid'
+      ? '在场（' + String(lockRead.lock.change) + ' 由会话 ' + String(lockRead.lock.sessionId) + ' 持有）'
+      : '状态 ' + lockRead.state;
+    console.error('BLOCKED: 交接锁' + holder + '——交接期间的备份要留着供重跑复用，未删任何目录');
+    console.error('恢复: 先结束交接（handover end）或等锁释放后再重跑；本命令只删上面列出的候选');
+    process.exitCode = 2;
+    return;
+  }
+  if (!confirmed) {
+    for (const line of formatStopLines({
+      code: 'backup-prune-confirmation-required',
+      message: '删除备份不可逆：只列出候选（' + candidates.length + ' 份 / ' + formatBytes(candidateBytes) + '），未删任何目录',
+      recovery: ['确认这些备份不再需要（或已复制到别处）后，重跑同一条命令并加 --yes——只删上面列出的候选，其余备份不动'],
+      nextCommand: scriptCommand({ scriptsDir, runRoot: root, script: 'workflow-state.mjs', args: ['backup-prune', '--yes'] }),
+    })) console.log(line);
+    process.exitCode = 2;
+    return;
+  }
+  const backupsParent = path.dirname(candidates[0].dir);
+  let removed = 0;
+  let removedBytes = 0;
+  for (const item of candidates) {
+    if (path.dirname(item.dir) !== backupsParent || path.basename(item.dir) !== item.name) {
+      console.error('BLOCKED: 候选目录与列举结果对不上（' + item.dir + '）——已停手，未删任何后续目录');
+      process.exitCode = 1;
+      return;
+    }
+    try {
+      await fs.rm(item.dir, { recursive: true });
+    } catch (error) {
+      console.error('ERROR: 删除 ' + item.dir + ' 失败：' + promptErrorText(error) + '——已停手，其余候选未删');
+      process.exitCode = 1;
+      return;
+    }
+    removed += 1;
+    removedBytes += Number(item.bytes ?? 0);
+    console.log('PRUNED: ' + item.name + ' · ' + formatBytes(item.bytes));
+  }
+  const remainingItems = await listBackups(root);
+  const remaining = describeBackupUsage(remainingItems);
+  console.log('PRUNED: ' + removed + ' 份 / ' + formatBytes(removedBytes));
+  console.log('BACKUPS: 剩余 ' + remaining.count + ' 份 / ' + formatBytes(remaining.bytes) + ' · ' + backupLimitText(thresholds)
+    + (remaining.oldest === null ? '' : ' · 最旧 ' + remaining.oldest));
+}
+
 // ---------- init 覆盖在途 change：默认阻断 + --replace 留档 ----------
 // 「进行中」的身份口径与 status / next / record 同一份（state.activeChange 非空 ∧ status ≠
 // 'completed'，判据 = state-io.inFlightChangeName）：只有**另一个** change 在办才进闸门——同 id
@@ -566,6 +1001,18 @@ async function gateInitOverInFlightChange({ protocolArgv, changeName, prevState,
   };
 }
 
+// 建树后的那一次 init：树里 .specs/<id>/ 只有种子快照（.seed），没有工件进度。同 id 重跑提示因此
+// 是预期提示而不是「已有进度」——判据只看目录里有没有种子快照之外的内容（种子目录名取建树模块）。
+async function isSeedSnapshotOnlyDir(dir, changeName) {
+  try {
+    const entries = await fs.readdir(dir);
+    const seedName = path.basename(seedSnapshotDir(runRootDir(), changeName));
+    return entries.length > 0 && entries.every((name) => name === seedName);
+  } catch {
+    return false;
+  }
+}
+
 // init <change-id> [--branch-prefix <prefix>] [--init-context|--init-skip]
 //      [--replace <在途 change> --reason <原因>]
 // protocolPath = 入口 resolveProtocol 解析出的协议路径（协议来源绑定的持久化取值）
@@ -676,9 +1123,15 @@ export async function runInit(protocol, argv, protocolPath) {
   try { await fs.access(path.join(specsDir(), changeName)); specsDirExists = true; } catch { /* 目录不存在 */ }
   if (prevState?.activeChange === changeName || specsDirExists) {
     console.error('WARN: change ' + changeName + ' 已存在——重跑 init 将重置节点状态（completedNodes/evidence 清空）。若需继续已有 change，请用 advance/select 而非重跑 init。');
+    // 建树后的首跑：目录里只有种子快照，这是预期提示而不是「已有进度」——把差异说出来，免得执行者
+    // 按提示去 advance/select 一个其实还没开始的 change。
+    if (specsDirExists && await isSeedSnapshotOnlyDir(path.join(specsDir(), changeName), changeName)) {
+      console.error('WARN: .specs/' + changeName + '/ 里只有种子快照（建树的起点，不是已有进度）——建树后的首跑出现这条提示属预期，'
+        + 'init 照常开始；种子目录随树内归档，交接复制回主仓时排除。');
+    }
   }
   // E1: branchMode 自动判定——git 仓库 → true；非 git 仓库 → false。git 命令一律以运行根为 cwd
-  //（state-branch 族统一取 runRootDir）——分支判定/创建与状态落点因此跟同一个根，不会一个走 cwd、
+  //（分支辅助族统一取 runRootDir）——分支判定/创建与状态落点因此跟同一个根，不会一个走 cwd、
   // 一个走变量根。
   const branchMode = isInsideWorkTree();
   const state = {
@@ -740,7 +1193,7 @@ export async function runInit(protocol, argv, protocolPath) {
     // (不 BLOCK;纯文件模式继续)并跳过分支创建——警告与行为一致(跳过时 BRANCH 行
     // 若仍声称分支已创建,即与实际矛盾)
     try {
-      execFileSync('git', ['rev-parse', 'HEAD'], { cwd: runRootDir(), stdio: 'pipe' });
+      runGitCapture(['rev-parse', 'HEAD'], { cwd: runRootDir() });
     } catch {
       emptyRepo = true;
     }
@@ -748,7 +1201,7 @@ export async function runInit(protocol, argv, protocolPath) {
       console.error('INIT EMPTY-REPO WARN: 仓库无提交(git 空仓库),无法创建 ' + expectedBranch + ' 分支——先 git commit 初始提交再 init 启用分支模式,或继续纯文件模式');
     } else if (currentBranch !== null && currentBranch !== expectedBranch && !branchExists(expectedBranch)) {
       try {
-        execFileSync('git', ['checkout', '-b', expectedBranch], { cwd: runRootDir(), stdio: 'pipe' });
+        runGitCapture(['checkout', '-b', expectedBranch], { cwd: runRootDir() });
       } catch {
         console.error('WARN: 创建分支 ' + expectedBranch + ' 失败——继续纯文件模式（分支功能降级；可稍后手动 git checkout -b ' + expectedBranch + '）');
       }
@@ -777,6 +1230,8 @@ export async function runStatus(protocol) {
     console.log(JSON.stringify({ status: 'no-change', message: 'No active change in .specs/' }, null, 2));
     // 到期提示属**项目级**元数据（与是否有 active change 无关）：无活跃 change 时同样按阈值输出
     await printEvolveDueHint(await readState());
+    // 根与备份同样是项目级事实：归档后（无在办 change）仍要看得见在哪、备份攒了多少
+    await printRunContextLines({ root: runRootDir(), changeName: null });
     return;
   }
   const state = await readState();
@@ -836,6 +1291,10 @@ export async function runStatus(protocol) {
   console.log('ROUTE: ' + formatRouteLine(nodeView));
   printBranchLine(changeName, state.branchPrefix ?? 'change/');
   await printEvolveDueHint(state);
+  // 提示面（不改退出码、不写 state）：目标 / 根 / cwd、树内安装面、交接锁与共享集、备份阈值与最旧候选
+  await printRunContextLines({ root: runRootDir(), changeName });
+  // 收尾提示：路由到 archive（搬目录前的最后一次提醒）或交接已经开始时给出清单命令与删树确认
+  await printCloseOutLines({ root: runRootDir(), changeName, archiveRoute: nodeView.routeNode === 'archive' });
   return;
 }
 
@@ -851,6 +1310,9 @@ export async function runNext(protocol) {
   // 位置门（同 status）：解析不到就 fail-closed，不打印 NODE / NEXT: done——那是「没有在办 change」
   // 或「已无待跑节点」的措辞，两者都在说假话。
   const location = await requireChangeLocation(changeName, state);
+  // 位置解析之后先把「我在哪、按哪个根判定」放到同屏（提示不改路由、不改退出码）：下面即使
+  // BLOCKED，执行者也先知道自己站在哪个根上、树里的安装面全不全。
+  await printRunContextLines({ root: runRootDir(), changeName });
   const completedArr = Array.isArray(state.completedNodes) ? state.completedNodes : [];
   // Fix 回退显式分支——必须早于「疑似未 exit」门禁与进行中漂移保护：
   // review/verify 驻留 + TASK 有 pending 修复任务（串行/并行）或未闭合家族出口签名时，把工作
@@ -932,6 +1394,8 @@ export async function runNext(protocol) {
   printWhyLine(nodeView);
   printPreflightLine(printNode);
   printBranchLine(changeName, state.branchPrefix ?? 'change/');
+  // 收尾提示与 status 同源：archive 路由给清单命令与删树确认，交接已开始则给进度与编号映射
+  await printCloseOutLines({ root: runRootDir(), changeName, archiveRoute: printNode === 'archive' });
   return;
 }
 

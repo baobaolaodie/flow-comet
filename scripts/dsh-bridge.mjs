@@ -2,21 +2,36 @@
 //
 // 职责（迁移既有 dsh 插件拦截经验）：
 //   1. 监听 tools/pre-execute（dsh 官方 waterfall 事件）。
-//   2. 会话项目判定：仅当会话 cwd 的最近 .git 项目根下存在
-//      .dsh/skills/flow-comet 目录时才处理；否则直接 next()——
-//      「窄监听」硬性契约：非 flow-comet 项目零拦截零开销。
-//   3. 参数映射：把 dsh 工具名归一化到 guard CLI 契约名（Write/Edit/Bash），
+//   2. 工具根定位（本文件的判定基准）：按本次工具的 **args.workdir**（Bash 类）或
+//      **文件目标**（Write/Edit/OPS 文件工具）定位工具根——workdir 先做 `/d/...` →
+//      `D:/...` 归一（Windows 上 Git-Bash 类 shell 的盘符拼写；不归一会被读成当前盘根
+//      下的 `\d\...`），再从该路径向上找**最近含 `.dsh/skills/flow-comet` 的根**；
+//      工具证据取不到（无 workdir / 相对路径 / 路径不在 flow-comet 项目里）时按会话根
+//      （session.header.cwd 的最近 .git 项目根）兜底。`cd` 不参与解析——不做 shell
+//      解析器，`cd` + 相对写是已接受的边界。
+//   3. 窄监听：工具根下必须存在 .dsh/skills/flow-comet（安装面）才处理；否则直接
+//      next()——「窄监听」硬性契约：非 flow-comet 项目零拦截零开销。
+//   4. 参数映射：把 dsh 工具名归一化到 guard CLI 契约名（Write/Edit/Bash），
 //      形状不符/缺关键字段 → WARN + fail-closed deny（不静默放行）。
-//   4. 包含性校验：Write/Edit 的 file_path 必须解析后位于项目根内——
+//   5. 包含性校验：Write/Edit 的 file_path 必须解析后位于**工具根**内——
 //      realpathSync.native 展开 Windows 8.3 短路径，越界直接
 //      deny；通过后传规范化长路径给 guard：
 //      避免短路径导致 guard 侧 target=null 跳过白名单判定 = fail-open）。
-//   5. 子进程调用项目本地 guard：node <项目根>/.dsh/skills/flow-comet/scripts/
-//      comet-hook-guard.mjs + stdin JSON {tool_name, tool_input}；
-//      spawn cwd 必须 = 会话项目根（相对 file_path 按 cwd 解析——
-//      cwd≠项目根会 fail-open；不得以设 env 替代 cwd）。协议文件天然在
-//      项目内（skill 包 reference/ 随树复制）——无需 FLOW_COMET_PROTOCOL 机制。
-//   5.5 身份信号透传（「D9 实现位置修订」/ ADR-014 决策 5）：spawn 时注入 env
+//   6. 子进程调用**工具根**里的 guard：node <工具根>/.dsh/skills/flow-comet/scripts/
+//      comet-hook-guard.mjs before_tool --platform dsh + stdin JSON {tool_name, tool_input}；
+//      spawn cwd 必须 = 工具根（相对 file_path 按 cwd 解析——cwd≠工具根会 fail-open；
+//      不得以设 env 替代 cwd）。同一次 spawn 里透传根、协议与会话身份：
+//        · FLOW_COMET_RUN_ROOT     = 工具根（引擎/守卫的根，不是会话根）；
+//        · FLOW_COMET_PROTOCOL     = 工具根内 reference/workflow-protocol.json
+//          （协议必须在根内：只改 runRoot 不够）。根内副本缺失时清掉继承值，
+//          交给守卫按其包根默认解析——不让陈旧或根外的协议混进判定；
+//        · FLOW_COMET_SESSION_ID   = session.header.id（claim 文件的键；拿不到不注入、不伪造）；
+//        · FLOW_COMET_SESSION_ROOT = session.header.cwd（会话根；守卫据此找
+//          `.flow-comet/claims/<session-id>.json`——claim 放会话根，不在工具根）。
+//   7. 流程态门：读**工具根**的 .flow-comet/flow-comet-state.json——
+//      无 activeChange / completed = 空闲放行，running = 继续白名单判定，
+//      解析失败 / 未知 status = fail-closed（不当空闲放行）。
+//   8. 身份信号透传（ADR-014 决策 5）：spawn 时注入 env
 //      FLOW_COMET_AGENT_DEPTH = agentDepth(exec) 的数字字符串（0 = 协调者/缺失，
 //      正整数 = 子代理）**并同时注入桥接通道标记 FLOW_COMET_AGENT_DEPTH_SOURCE =
 //      'dsh-bridge'**（2026-10-07 作用域收紧）：守卫要求标记与深度**同时在场**才接受
@@ -25,7 +40,7 @@
 //      身份判定与最小保护集的**整条判据由守卫独占实现**；
 //      桥接只搬运信号，不判保护集、不复制白名单逻辑（L-067 单一权威）。
 //      子代理因此不在桥接侧短路：一律过守卫（AC-20 豁免收窄）。
-//   6. 决策映射：exit 0 → next() 放行；exit 2 → deny（BLOCK 消息 + 恢复指引
+//   9. 决策映射：exit 0 → next() 放行；exit 2 → deny（BLOCK 消息 + 恢复指引
 //      透传）；其它/异常 → fail-closed deny + WARN。
 //
 // 0.2.2 / dsh-ops 适配（2026-11-06）：
@@ -35,12 +50,16 @@
 //   - PTC run_code 进程内的 node:fs 写不经过 tools/pre-execute：默认放行（已记录边界），
 //     不做隐藏开关，空闲与运行中一致。
 //
-// 明确不做的（旧 dsh 插件功能废弃）：
+// 明确不做的：
 //   - 不注册 fs/write-intent 槽位（single-slot 守卫瀑布无 deny 面，
 //     不 shadow 官方 dsh-fs-observation-policy）；
 //   - 不做 fs/observed 审计（v1 极薄）；
 //   - 不做技能注册/AGENTS.md 注入（安装器职责）；
-//   - 不做身份 / 保护集判定（守卫是唯一判定实现——本文件只透传 depth 信号）。
+//   - 不做身份 / 保护集 / claim 判定（守卫是唯一判定实现——本文件只透传 depth、
+//     session id 与会话根）；不写 claim / 交接锁（入口 marker 是唯一写者），
+//     也不在本文件拼 claim 目录或字段；
+//   - 不做 shell 解析：命令内的绝对路径不用于定位根（那是守卫的写入目标提取面），
+//     `cd` + 相对写按已接受边界记录。
 //
 // 纯 ESM、零第三方依赖，仅使用 Node.js 内置模块。dsh 官方插件形态：
 // ESM 模块导出 { name, apply }，ctx 由 dsh 注入。
@@ -52,15 +71,16 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 
 // 插件元信息：dsh 官方插件形态（name / apply；ctx 由 dsh 注入）。
-// 版本戳（DESIGN D7 / §9.3 契约）：与文件头 BRIDGE_VERSION 标记行同值——
-// 安装器与 bridge-check 双侧正则提取的锚点，标记行格式不得改动（§9.5 禁动）。
+// 版本戳（安装器与 bridge-check 的契约锚点）：与文件头 BRIDGE_VERSION 标记行同值——
+// 双侧按正则提取，标记行格式不得改动。
 // 值语义 = 当前发布版本（随发布同步更新，与技能包 INSTALLED_VERSION 同值——
 // bridge-check 的版本一致性检查据此判定 loader 与项目副本同版）。
 export const name = 'dsh-flow-comet-bridge';
 export const version = '1.8.1';
 
-// guard 在项目内的相对路径常量（随 skill 包分发）。
+// guard 与协议在工具根内的相对路径常量（随 skill 包分发；两者同一相对布局）。
 const HOOK_GUARD_REL = '.dsh/skills/flow-comet/scripts/comet-hook-guard.mjs';
+const PROTOCOL_REL = '.dsh/skills/flow-comet/reference/workflow-protocol.json';
 
 // 模块级幂等标记：同一进程内 apply() 被重复调用（热重载/多会话/插件重入）时
 // 跳过已注册的监听，避免重复监听（幂等防重入）。
@@ -179,7 +199,159 @@ export function mapToolInput(canonicalName, args) {
 }
 
 // ---------------------------------------------------------------------------
-// 项目根包含性：Write/Edit 的 file_path 必须解析后仍位于 projectRoot 内。
+// 工具根：这次工具调用按哪个根判定（本次工具证据 → 最近的 flow-comet 安装面根）。
+//
+// 为什么不让会话根当判定基准：dsh 的会话根（session.header.cwd）在会话建立时固定、
+// 切不了；但每条 Bash 类调用可以带 args.workdir，文件工具则带写入目标。「会话根在主仓、
+// 工具落在 change 树里」正是主仓会话驱动树内 change 的常规形态——判定基准若仍取会话根，
+// 树里的写入会被按主仓（可能是另一个 change）的白名单判。
+//
+// 根证据只有两类（不做 shell 解析：命令内的绝对路径不参与定位根）：
+//   · args.workdir（Bash 类工具；先归一 `/d/...` → `D:/...`）；
+//   · 文件目标（Write/Edit/OPS 文件工具；只认绝对路径——相对路径按会话根）。
+// 判定两步：① 绝对证据路径向上找最近含 `.dsh/skills/flow-comet` 的目录 = 工具根；
+//          ② 找不到 → 会话根兜底（会话根 = 会话 cwd 的最近 .git 项目根）。
+// 相对证据不切换根：它按会话根解析（相对写入目标与相对 workdir 都是），与守卫对相对
+// 写入目标的处理同向；相对 workdir 越界也不额外判（已接受的边界）。
+// ---------------------------------------------------------------------------
+// Windows 上 Git-Bash 类 shell 把 `D:\<剩余>` 写作 `/d/<剩余>`（dsh 的 workdir 实测
+// 就是这个形态）：不归一会被读成「当前盘根下的 \d\<剩余>」，实测直接 spawn ENOENT。
+// 形态严格限定单字母盘符根——放宽会把 /dev、/etc、/tmp 一类 POSIX 绝对路径误读成盘符路径。
+const DRIVE_ROOT_SPELLING_RE = /^\/([A-Za-z])(?=\/|$)/;
+
+export function normalizeToolWorkdir(value, { osPlatform = process.platform } = {}) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim().replace(/^["']|["']$/g, '');
+  if (trimmed === '') return null;
+  if (osPlatform !== 'win32') return trimmed;
+  const match = DRIVE_ROOT_SPELLING_RE.exec(trimmed);
+  if (match === null) return trimmed;
+  const drive = match[1].toUpperCase() + ':';
+  const rest = trimmed.slice(2);
+  return rest === '' ? drive + '/' : drive + rest;
+}
+
+// 会话 id：claim 文件的键（dsh 会话 header 的 id）。取值面与 sessionCwd 逐级同源；
+// 只认非空字符串（空串 / 缺失 / 非字符串 → null，调用方不注入 env、不伪造）。
+export function sessionId(exec) {
+  const candidates = [
+    exec?.agent?.session?.header?.id,
+    exec?.agent?.session?.id,
+    exec?.session?.header?.id,
+    exec?.session?.id,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim() !== '') return candidate.trim();
+  }
+  return null;
+}
+
+// 从起点向上找最近的 flow-comet 安装面根（本平台的窄监听判据 = 同一个谓词）。
+// 起点是文件目标时它自己不是目录，天然从父级开始；找不到 → null（调用方按会话根兜底）。
+export function locateFlowCometRoot(startPath) {
+  if (typeof startPath !== 'string' || startPath.trim() === '') return null;
+  let current = realpathExistingPath(path.resolve(startPath));
+  for (;;) {
+    if (existsSync(path.join(current, '.dsh', 'skills', 'flow-comet'))) return current;
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+// 本次工具证据（仅写面工具；形状不符不在此抛错——形状由参数映射步骤 fail-closed）。
+// Bash 类取 args.workdir；Write/Edit 取文件目标的第一个非空别名；OPS 单目标取 to / path。
+function toolEvidenceTarget(canonicalName, toolName, args, singleTargetOps) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return null;
+  if (canonicalName === 'Bash') {
+    if (typeof args.workdir === 'string' && args.workdir.trim() !== '') {
+      return { kind: 'workdir', value: args.workdir };
+    }
+    return null;
+  }
+  if (canonicalName === 'Write' || canonicalName === 'Edit') {
+    for (const key of ['file_path', 'filePath', 'path']) {
+      if (typeof args[key] === 'string' && args[key].trim() !== '') {
+        return { kind: 'file-target', value: args[key] };
+      }
+    }
+    return null;
+  }
+  if (singleTargetOps) {
+    const mapped = mapSingleTargetOpsFileTool(toolName, args);
+    if (mapped.ok) return { kind: 'file-target', value: mapped.target };
+  }
+  return null;
+}
+
+// 工具根解析（纯函数）：{ root, source, evidence, evidenceKind }。
+// source = 'workdir' | 'file-target' | 'session-root'；session-root 即兜底（不切换根）。
+export function resolveToolRoot({
+  sessionRoot = null,
+  canonicalName = null,
+  toolName = '',
+  args = null,
+  singleTargetOps = false,
+  osPlatform = process.platform,
+} = {}) {
+  const fallbackRoot =
+    typeof sessionRoot === 'string' && sessionRoot.trim() !== '' ? path.resolve(sessionRoot) : null;
+  const sessionFallback = {
+    root: fallbackRoot,
+    source: 'session-root',
+    evidence: null,
+    evidenceKind: null,
+  };
+  const evidence = toolEvidenceTarget(canonicalName, toolName, args, singleTargetOps);
+  if (evidence === null) return sessionFallback;
+  const normalized = evidence.kind === 'workdir'
+    ? normalizeToolWorkdir(evidence.value, { osPlatform })
+    : evidence.value.trim();
+  if (normalized === null || !path.isAbsolute(normalized)) return sessionFallback;
+  const located = locateFlowCometRoot(normalized);
+  if (located === null) return sessionFallback;
+  return { root: located, source: evidence.kind, evidence: normalized, evidenceKind: evidence.kind };
+}
+
+// 工具根内协议副本（守卫按同一相对布局解析；本文件只把根内副本指给它）：存在则返回
+// 路径，否则 null（缺失时清掉继承值——交给守卫按其包根默认解析，不让陈旧或根外的
+// 协议混进判定）。
+export function existingRootProtocol(root) {
+  const candidate = path.join(root, PROTOCOL_REL);
+  return existsSync(candidate) ? candidate : null;
+}
+
+// spawn env（纯函数，便于断言）：在父进程 env 上写根 / 协议 / 会话身份 / 身份深度信号。
+// 协议或会话身份缺失时**删掉**继承值：子进程按确定性回退（守卫包根默认协议、无 claim），
+// 不会因为父进程残留的陈旧值跑到别的根上判定。
+export function guardEnv({
+  baseEnv = process.env,
+  toolRoot = null,
+  protocolPath = null,
+  sessionIdValue = null,
+  sessionRootValue = null,
+  agentDepthValue = 0,
+} = {}) {
+  const env = {
+    ...(baseEnv || {}),
+    FLOW_COMET_AGENT_DEPTH: String(agentDepthValue),
+    // 通道标记与深度成对注入：标记值与本文件唯一注入点同址——守卫侧按精确等值校验，
+    // 标记不在场时维度变量不作数（继承形态不成立）。
+    FLOW_COMET_AGENT_DEPTH_SOURCE: 'dsh-bridge',
+  };
+  const assignOrDelete = (key, value) => {
+    if (typeof value === 'string' && value !== '') env[key] = value;
+    else delete env[key];
+  };
+  assignOrDelete('FLOW_COMET_RUN_ROOT', toolRoot);
+  assignOrDelete('FLOW_COMET_PROTOCOL', protocolPath);
+  assignOrDelete('FLOW_COMET_SESSION_ID', sessionIdValue);
+  assignOrDelete('FLOW_COMET_SESSION_ROOT', sessionRootValue);
+  return env;
+}
+
+// ---------------------------------------------------------------------------
+// 包含性：Write/Edit 的 file_path 必须解析后仍位于工具根内。
 // 插件侧对越界路径直接 fail-closed deny 是**前置层**（该调用不进 guard 子进程），
 // 不再是「补 guard fail-open」：guard 的写入目标解析已收敛为单一实现
 // resolveWriteTarget（comet-hook-guard.mjs），越界返回 insideRunRoot=false /
@@ -221,10 +393,10 @@ export function isPathInsideProjectRoot(projectRoot, filePath) {
 }
 
 // ---------------------------------------------------------------------------
-// 流程态门（DESIGN D1/D2——空闲态项目外写放行、运行态维持现状、解析失败/未知状态
-// fail-closed）。
+// 流程态门（读**工具根**的状态：空闲态根外写放行、运行态维持现状、解析失败/未知
+// 状态 fail-closed）。
 //
-// 语义锚定 guard comet-hook-guard.mjs L1882-1895 判定规则（DESIGN D3 复用，不另造一套）：
+// 语义锚定守卫的 active-change 门（同一规则，不另造一套）：
 //   ① 无 activeChange（无论 status；与「无 state 文件」同语义，覆盖旧 state 归档后）→ 放行
 //   ② running（status==='running' || undefined，且有 activeChange，fail-closed 向后兼容）→ 白名单校验
 //   ③ completed（归档后）→ 放行；其它 status → fail-closed
@@ -236,7 +408,7 @@ export function isPathInsideProjectRoot(projectRoot, filePath) {
 // 不静默当作无 state 放行）。
 // ---------------------------------------------------------------------------
 /**
- * Read the project flow state with UTF-8 BOM tolerance (mirrors guard readStateJson).
+ * Read the flow state of the tool root with UTF-8 BOM tolerance (mirrors guard readStateJson).
  * Returns { ok:false, reason:'no-state' } when the file is absent, or
  * { ok:false, reason:'parse-error' } on read/parse failure or non-object JSON
  * (fail-closed — never treated as idle), else { ok:true, state }.
@@ -286,6 +458,16 @@ export function judgeFlowState(readResult) {
   // ③ completed（归档后）-> idle；其它未知 status -> error（fail-closed）
   if (state.status === 'completed') return 'idle';
   return 'error';
+}
+
+// 入口 marker（claim / 交接）的写出口在守卫：空闲态普通调用保持直接放行；命令文本可能携带
+// marker 时必须把调用交给守卫处理。桥接不复制 marker 词法，只做保守的触发检测——多调用一次
+// 只会走守卫既有的空闲判定，不会引入相位限制。
+export function mayCarryEntryMarker(command) {
+  if (typeof command !== 'string' || command === '' || !command.includes('--root')) return false;
+  const claim = /(?:^|[\s;|&(){}'"#`])claim(?=[\s;|&(){}'"#`]|$)/.test(command);
+  const handover = /(?:^|[\s;|&(){}'"#`])handover(?=[\s;|&(){}'"#`]|$)/.test(command);
+  return claim || handover;
 }
 
 // ---------------------------------------------------------------------------
@@ -360,33 +542,36 @@ export function mapGuardExit(code, stderr, stdout) {
 
 // ---------------------------------------------------------------------------
 // 判定核心子进程调用（stdin JSON {tool_name, tool_input} -> exit code）
-// agentDepthValue = agentDepth(exec) 的归一化结果（0 = 协调者/缺失；正整数 = 子代理），
-// 以 env FLOW_COMET_AGENT_DEPTH 透传给守卫——守卫侧与载荷 agent_id 归并为同一判据。
+// guardContext = { toolRoot, protocolPath, sessionIdValue, sessionRootValue,
+//                  agentDepthValue, signal }：根 / 协议 / 会话身份与身份深度信号。
 // ---------------------------------------------------------------------------
-function runGuard(projectRoot, canonicalName, toolInput, signal, agentDepthValue) {
+function runGuard(guardContext, canonicalName, toolInput) {
   return new Promise((resolve) => {
-    const guardPath = resolveGuardPath(projectRoot);
+    const guardPath = resolveGuardPath(guardContext.toolRoot);
     const child = spawn(
       process.execPath,
-      [guardPath, 'before_tool'],
+      // 平台标记必须显式传 dsh：守卫按 argv 识别平台（缺省回落 claude-code）——
+      // 不传会让 dsh 会话的 claim.platform 记错，平台相关解析（根内安装面/恢复命令）也会按错平台找。
+      [guardPath, 'before_tool', '--platform', 'dsh'],
       {
-        // cwd 必须 = 会话项目根（硬性）：相对 file_path 按 cwd 解析，
-        // cwd≠项目根会 fail-open；不得以设 env 替代 cwd。
-        cwd: projectRoot,
+        // cwd 必须 = 工具根（硬性）：相对 file_path 按 cwd 解析，cwd≠工具根会 fail-open；
+        // 不得以设 env 替代 cwd。工具根同时是 RUN_ROOT 的取值——守卫的相对路径基准一致。
+        cwd: guardContext.toolRoot,
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
-        signal,
-        // 身份信号透传（「D9 实现位置修订」/ ADR-014 决策 5）：depth 以数字字符串注入
-        // 子进程 env，由守卫与载荷 agent_id 归并为**同一判据**（守卫是身份与保护集的
-        // 唯一判定实现——桥接不复制保护集判定、不复制白名单逻辑，L-067）。
-        // 通道标记（2026-10-07 作用域收紧）：与深度**成对**注入，作为「这次调用来自桥接」
-        // 的自证；守卫按精确等值校验——标记不在场时深度变量一律不作数（继承形态不成立）。
-        // 沿用既有 env 注入形态 {...process.env, VAR}（与 evolve.mjs 的协议 env 同形）。
-        env: {
-          ...process.env,
-          FLOW_COMET_AGENT_DEPTH: String(agentDepthValue),
-          FLOW_COMET_AGENT_DEPTH_SOURCE: 'dsh-bridge',
-        },
+        signal: guardContext.signal,
+        // 根 / 协议 / 会话身份 / 身份深度信号统一由 guardEnv 构造：环境变量里既有本次
+        // 判定的根与根内协议，也有会话身份（claim 的键与会话根）。身份与保护集的整条
+        // 判据由守卫独占实现——桥接不复制保护集判定、不复制白名单逻辑（单一权威）。
+        // 通道标记与深度**成对**注入：守卫按精确等值校验，标记不在场时深度不作数。
+        env: guardEnv({
+          baseEnv: process.env,
+          toolRoot: guardContext.toolRoot,
+          protocolPath: guardContext.protocolPath,
+          sessionIdValue: guardContext.sessionIdValue,
+          sessionRootValue: guardContext.sessionRootValue,
+          agentDepthValue: guardContext.agentDepthValue,
+        }),
       },
     );
     let stdout = '';
@@ -434,8 +619,8 @@ export function apply(ctx) {
   applied = true;
 
   ctx.on('tools/pre-execute', async (exec, next) => {
-    // 整链 try/catch（fail-closed 语义延伸）：从会话项目判定到 spawn 决策映射的任何
-    // 内部异常（如 spawn 异常竞态下 child.stdin.end 抛 TypeError）→ WARN + fail-closed
+    // 整链 try/catch（fail-closed 语义延伸）：从工具根判定到 spawn 决策映射的任何
+    // 未预期异常（如 spawn 异常竞态下 child.stdin.end 抛 TypeError）→ WARN + fail-closed
     // deny——不静默、不挂起、不放行（监听器未捕获异常对 dsh 未定义，可能挂起或 fail-open）。
     try {
       // 1. 工具名归一化：非 Write/Edit/Bash 且非受控例外不处理（放行）。
@@ -465,19 +650,37 @@ export function apply(ctx) {
         !(typeof args.cmd === 'string' && args.cmd.trim() !== '') &&
         !(typeof args.script === 'string' && args.script.trim() !== '');
 
-      // 2. 会话 cwd：无法确定 -> next()（窄监听 fail-open 于非判定场景）。
+      // 2. 会话根（兜底基准）：会话 cwd 的最近 .git 项目根，形态归一化为长形态
+      //    （realpath 展开 8.3 短路径——短形态根 + 长形态 file_path 会让守卫的词法
+      //    path.relative 解析出 target=null，白名单跳过 = 协调者写源码 fail-open）。
+      //    无法确定会话 cwd -> next()（窄监听 fail-open 于非判定场景）。
       const cwd = sessionCwd(exec);
       if (!cwd) {
         return next();
       }
+      const sessionRoot = realpathExistingPath(findProjectRoot(cwd));
 
-      // 3. 项目判定：最近 .git 祖先 = 项目根；根下必须存在 .dsh/skills/flow-comet
-      //    （安装器安装的项目级 skill）才处理；不存在 -> next()（窄监听硬性契约——
-      //    非 flow-comet 项目零拦截零开销）。
-      // 项目根同样归一化为长形态：短形态(8.3)项目根 + 长形态 file_path 会让 guard 的
-      // 词法 path.relative 解析出 target=null → 白名单跳过 = 协调者写源码 fail-open。
-      const projectRoot = realpathExistingPath(findProjectRoot(cwd));
-      if (!existsSync(path.join(projectRoot, '.dsh', 'skills', 'flow-comet'))) {
+      // 2.5 工具根：本次工具证据（Bash 类的 workdir / 写面工具的文件目标）→ 最近的
+      //     flow-comet 安装面根；证据取不到时按会话根兜底。会话根只作兜底——dsh 的
+      //     会话根切不了，而 workdir / 文件目标才是这次调用的真实落点。
+      const resolvedRoot = resolveToolRoot({
+        sessionRoot,
+        canonicalName,
+        toolName,
+        args,
+        singleTargetOps,
+      });
+      const toolRoot = resolvedRoot.root === null ? sessionRoot : resolvedRoot.root;
+      const rootSourceLabel =
+        resolvedRoot.source === 'workdir'
+          ? '工具 workdir'
+          : resolvedRoot.source === 'file-target'
+            ? '工具文件目标'
+            : '会话根兜底';
+
+      // 3. 窄监听：工具根下必须存在 .dsh/skills/flow-comet（安装器装的项目级 skill）
+      //    才处理；不存在 -> next()（窄监听硬性契约——非 flow-comet 项目零拦截零开销）。
+      if (!existsSync(path.join(toolRoot, '.dsh', 'skills', 'flow-comet'))) {
         return next();
       }
 
@@ -487,26 +690,20 @@ export function apply(ctx) {
       const agentDepthValue = agentDepth(exec);
       const isCoordinator = agentDepthValue === 0;
 
-      // 3.6 Bash 类工具的绝对 workdir 在项目根外：相对写入的真实落点与 guard 按项目根
-      //     解析的结果不一致（实测 fail-open）。按工具语义（有 workdir）判定而不是按别名，
-      //     避免换工具名绕过；仅绝对路径、仅协调者、仅运行态（空闲由 4.5 放行）。
-      //     相对 workdir 与命令内 cd 是已记录边界，不在此处误拦。
+      // 3.6 Bash 类工具的绝对 workdir 在工具根外：相对写入的真实落点与守卫按工具根解析的
+      //     结果不一致（实测 fail-open）。workdir 先按同一条归一规则（/d/... → D:/...）取
+      //     绝对形态，再判是否在根内——按工具语义（有 workdir）判定而不是按别名，避免换
+      //     工具名绕过；仅绝对路径、仅协调者、仅运行态（空闲由 4.5 放行）。workdir 自身
+      //     是工具根证据时必然在根内；落到会话根兜底时才可能越界。相对 workdir 与命令内
+      //     cd 是已记录边界，不在此处误拦。
+      const toolWorkdir = canonicalName === 'Bash' ? normalizeToolWorkdir(args?.workdir) : null;
       let workdirOutsideProject = false;
-      if (
-        isCoordinator &&
-        canonicalName === 'Bash' &&
-        args &&
-        typeof args === 'object' &&
-        !Array.isArray(args) &&
-        typeof args.workdir === 'string' &&
-        args.workdir.trim() !== '' &&
-        path.isAbsolute(args.workdir)
-      ) {
-        workdirOutsideProject = !isPathInsideProjectRoot(projectRoot, args.workdir);
+      if (isCoordinator && toolWorkdir !== null && path.isAbsolute(toolWorkdir)) {
+        workdirOutsideProject = !isPathInsideProjectRoot(toolRoot, toolWorkdir);
       }
 
       // 4. 参数映射（仅 canonical 写工具 + OPS 单目标）：形状不符/缺关键字段 ->
-      //    WARN + fail-closed deny。D5：形状 fail-closed 任意态生效（含空闲态）。
+      //    WARN + fail-closed deny。形状 fail-closed 在任意态生效（含空闲态）。
       let mapped = null;
       if ((canonicalName && !scriptPathOnly) || singleTargetOps) {
         mapped = canonicalName && !scriptPathOnly
@@ -524,21 +721,26 @@ export function apply(ctx) {
         }
       }
 
-      // 4.5 流程态门（DESIGN D1/D2，2026-08-20）——修复 v1「包含性校验无条件生效」的
-      //     设计偏差：空闲态的项目外写入本应对齐 CC/Codex 的 active-change 门语义放行，
-      //     却因无条件包含性校验被误 deny。现仅运行中的活跃 workflow 才参与包含性/guard
-      //     拦截；解析失败/未知状态 fail-closed 不视为空闲放行。
-      //     语义锚定 guard comet-hook-guard.mjs L1882-1895（①无 activeChange 放行 /
-      //     ② activeChange+running/undefined 走白名单校验 / ③ completed 放行、其它 fail-closed）
-      //     ——判定逻辑在 readFlowState/judgeFlowState 中以等价小工具复用（D3），注释锚定防漂移。
-      const flowState = judgeFlowState(readFlowState(projectRoot));
-      if (flowState === 'idle') {
+      // 4.5 流程态门（读**工具根**的状态）：空闲态的项目外写入对齐 CC/Codex 的
+      //     active-change 门语义放行（旧版无条件包含性校验会误 deny）；只有运行中的活跃
+      //     workflow 才参与包含性/guard 拦截；解析失败/未知状态 fail-closed，不视为空闲。
+      //     语义锚定守卫的 active-change 门（①无 activeChange 放行 / ② activeChange +
+      //     running|undefined 走白名单校验 / ③ completed 放行、其它 fail-closed）——
+      //     判定逻辑在 readFlowState/judgeFlowState 中以等价小工具复用，注释锚定防漂移。
+      const flowState = judgeFlowState(readFlowState(toolRoot));
+      const markerCandidate =
+        canonicalName === 'Bash' &&
+        mapped !== null &&
+        mapped.ok &&
+        mayCarryEntryMarker(mapped.input.command);
+      if (flowState === 'idle' && !markerCandidate) {
         // 空闲态（无 state / 无 activeChange / completed）：直接放行，跳过包含性 deny 与
-        // guard 白名单（D4——与 CC/Codex 一致，空闲态零拦截开销）。
+        // guard 白名单（与 CC/Codex 一致：空闲态零拦截开销）。带入口 marker 的命令除外：
+        // claim / 交接锁的写出口在守卫，必须调用守卫落盘后再按既有空闲规则放行。
         return next();
       }
       if (flowState === 'error') {
-        // 解析失败 / 状态异常：fail-closed deny，不得当空闲放行（D2/R2 缓解——防异常被静默放行）。
+        // 解析失败 / 状态异常：fail-closed deny，不得当空闲放行（防异常被静默放行）。
         const reason =
           'dsh-flow-comet-bridge: .flow-comet/flow-comet-state.json 解析失败或状态异常——fail-closed 拒绝';
         console.warn(reason);
@@ -547,7 +749,7 @@ export function apply(ctx) {
 
       // 4.6 运行态的受控例外：
       //     - run_code：默认放行（进程内直写是已记录边界；host 子调用仍逐个判定）；
-      //     - ops_bash 的绝对 workdir 在项目根外：拒绝（fail-open 缓解；相对 workdir、
+      //     - Bash 类的绝对 workdir 在工具根外：拒绝（fail-open 缓解；相对 workdir、
       //       命令内 cd、官方 bash/pwsh 是已记录边界）；
       //     - script_path：默认放行（脚本体不在命令文本里，共享解析器非 bash 专用）；
       //     - replace/batch：真多目标，按组拒绝；copy/move/remove 已在第 4 步映射为 Write。
@@ -555,7 +757,11 @@ export function apply(ctx) {
         const reason =
           'dsh-flow-comet-bridge: Bash 类工具（' +
           toolName +
-          '）的 workdir 解析到项目根之外，运行中无法保证写入目标与白名单判定一致——拒绝；请在项目内执行，或结束/归档当前流程';
+          '）的 workdir 解析到工具根 "' +
+          toolRoot +
+          '" 之外（' +
+          rootSourceLabel +
+          '），运行中无法保证写入目标与白名单判定一致——拒绝；请在目标根内执行（带绝对 workdir），或结束/归档当前流程';
         console.warn(reason);
         return { kind: 'deny', reason };
       }
@@ -597,13 +803,15 @@ export function apply(ctx) {
 
       // 5. 包含性校验（Write/Edit）：越界直接 deny，不进 guard。
       if (guardToolName === 'Write' || guardToolName === 'Edit') {
-        if (!isPathInsideProjectRoot(projectRoot, mapped.target)) {
+        if (!isPathInsideProjectRoot(toolRoot, mapped.target)) {
           const reason =
             'dsh-flow-comet-bridge: 写入目标 "' +
             mapped.target +
             '" 不在项目根 "' +
-            projectRoot +
-            '" 内——越界写入已拒绝，未进入 guard 判定';
+            toolRoot +
+            '" 内（工具根来源：' +
+            rootSourceLabel +
+            '）——越界写入已拒绝，未进入 guard 判定';
           console.warn(reason);
           return { kind: 'deny', reason };
         }
@@ -611,7 +819,7 @@ export function apply(ctx) {
         // resolveWriteTarget 只做词法 path.relative：短路径会被判为根外（targetRel=null），
         // 失败方向是「runRoot 外写入关断」下的**误 BLOCK**（fail-closed），不再是
         // target=null 跳过白名单判定的静默放行。
-        const normalizedTarget = realpathExistingPath(path.resolve(projectRoot, mapped.target));
+        const normalizedTarget = realpathExistingPath(path.resolve(toolRoot, mapped.target));
         mapped.target = normalizedTarget;
         mapped.input.file_path = normalizedTarget;
       }
@@ -619,9 +827,9 @@ export function apply(ctx) {
       // 5.5 代理身份信号：agentDepth(exec) > 0 = 子代理（执行者，已在 3.5 读出）。桥接**不再短路**——
       //     身份信号随守卫调用透传（env FLOW_COMET_AGENT_DEPTH + 通道标记
       //     FLOW_COMET_AGENT_DEPTH_SOURCE），身份判定与最小保护集
-      //     拦截的整条判据由守卫独占实现（「D9 实现位置修订」/ ADR-014 决策 5：保护集
-      //     判据不得出现第二份实现，L-067）。既有纪律保持：形状 fail-closed 与项目根
-      //     包含性校验在上方已执行——子代理也不得越界写项目根外 / 参数形状不符。
+      //     拦截的整条判据由守卫独占实现（ADR-014 决策 5：保护集
+      //     判据不得出现第二份实现，L-067）。既有纪律保持：形状 fail-closed 与工具根
+      //     包含性校验在上方已执行——子代理也不得越界写工具根外 / 参数形状不符。
       // 5.6 ops_move 的源端：path 会被 unlink，按 Write 语义单独判一次（目的端已在
       //     上方按 to 判过）。先做包含性校验，再在 guard 存在时跑同一 guard。
       let moveSource = null;
@@ -635,42 +843,49 @@ export function apply(ctx) {
           console.warn(reason);
           return { kind: 'deny', reason };
         }
-        if (!isPathInsideProjectRoot(projectRoot, sourceMapped.target)) {
+        if (!isPathInsideProjectRoot(toolRoot, sourceMapped.target)) {
           const reason =
             'dsh-flow-comet-bridge: ops_move 的源路径 "' +
             sourceMapped.target +
             '" 不在项目根 "' +
-            projectRoot +
-            '" 内——越界移动已拒绝，未进入 guard 判定';
+            toolRoot +
+            '" 内（工具根来源：' +
+            rootSourceLabel +
+            '）——越界移动已拒绝，未进入 guard 判定';
           console.warn(reason);
           return { kind: 'deny', reason };
         }
-        const normalizedSource = realpathExistingPath(path.resolve(projectRoot, sourceMapped.target));
+        const normalizedSource = realpathExistingPath(path.resolve(toolRoot, sourceMapped.target));
         sourceMapped.target = normalizedSource;
         sourceMapped.input.file_path = normalizedSource;
         moveSource = sourceMapped;
       }
 
-      // 6. 项目本地 guard 调用。guard 文件缺失（安装未完成/被删除）-> WARN +
+      // 6. 工具根里的 guard 调用。guard 文件缺失（安装未完成/被删除）-> WARN +
       //    next() 放行（不阻断非 flow-comet 语义）；spawn 异常（ENOENT 等）->
       //    fail-closed deny + WARN（与错误即阻断语义对齐）。
-      const guardPath = resolveGuardPath(projectRoot);
+      const guardPath = resolveGuardPath(toolRoot);
       if (!existsSync(guardPath)) {
         console.warn(
-          '[dsh-flow-comet-bridge] WARN: 项目本地 guard 缺失（安装未完成或已被删除）——放行: ' +
+          '[dsh-flow-comet-bridge] WARN: 工具根内的 guard 缺失（安装未完成或已被删除）——放行: ' +
             guardPath,
         );
         return next();
       }
+      // 根 / 协议 / 会话身份：根 = 工具根；协议 = 工具根内副本（根内缺失则清掉继承值，
+      // 交给守卫按其包根默认解析）；会话身份 = header 的 id 与会话根——claim 落在会话根、
+      // 键是 session id，守卫据此识别本次调用的会话目标（本文件只透传，不做归属判定）。
+      const guardContext = {
+        toolRoot,
+        protocolPath: existingRootProtocol(toolRoot),
+        sessionIdValue: sessionId(exec),
+        sessionRootValue: sessionRoot,
+        agentDepthValue,
+        signal: exec?.signal,
+      };
 
       if (moveSource) {
-        const sourceDecision = await runGuard(
-          projectRoot,
-          'Write',
-          moveSource.input,
-          exec?.signal,
-          agentDepthValue,
-        );
+        const sourceDecision = await runGuard(guardContext, 'Write', moveSource.input);
         if (sourceDecision.kind === 'deny') {
           return { kind: 'deny', reason: sourceDecision.reason };
         }
@@ -683,13 +898,7 @@ export function apply(ctx) {
         }
       }
 
-      const decision = await runGuard(
-        projectRoot,
-        guardToolName,
-        mapped.input,
-        exec?.signal,
-        agentDepthValue,
-      );
+      const decision = await runGuard(guardContext, guardToolName, mapped.input);
       if (decision.kind === 'allow') {
         return next();
       }

@@ -1,9 +1,10 @@
 /**
- * installer-loader.mjs — 桥接 loader 的版本比对与托管块注入（prepare-env 的逻辑层模块）
+ * installer-loader.mjs — 桥接 loader 的新鲜度判定与托管块注入（prepare-env 的逻辑层模块）
  *
  * 为什么版本比对与 cordis patch 同处一个模块：两者都作用于「$DSH_HOME 全局挂载的桥接 loader」
- * 这一条生命周期链——loader 覆盖前先报版本方向（首次安装 / 升级 / 降级 / 版本一致），再按同一个
- * loader 路径生成 cordis.patch.yml 的托管块；而托管块的插入与移除又共用同一幂等替换边界
+ * 这一条生命周期链——loader 覆盖前先报结论（首次安装 / 升级 / 降级 / 内容一致 /
+ * 同版本戳但正文不同），再按同一个 loader 路径生成 cordis.patch.yml 的托管块；而托管块的
+ * 插入与移除又共用同一幂等替换边界
  * （stripManagedBlock，AGENTS.md 托管区亦复用它）。拆成两处会让「loader 路径 → patch 引用」的
  * 对应关系失去单一落点，两处路径推导一旦漂移，patch 会静默指向不存在的文件。
  *
@@ -87,36 +88,75 @@ function compareBridgeVersions(a, b) {
 }
 
 /**
- * 覆盖前版本比对明示：从权威源 loader 与已装 loader 各提取版本戳，按数值序输出
- * 首次安装 / 升级 A→B / 降级 A→B / 版本一致 四类结论之一（人读、带 [flow-comet] 前缀）。
- * 任一侧提取失败（文件缺失/无标记行）→ 告警并跳过比对——不抛错、不中断安装；
- * 覆盖动作（copyFileSync）由调用方照常执行，幂等语义不变。
+ * 只读比对权威源 loader 与已装 loader，返回新鲜度结论对象（不写盘、不输出）。
+ *
+ * 跳过判据只认内容逐字一致（字节比较）：两侧内容相同 → upToDate=true（reason='identical'；
+ * 版本戳仅用于输出提示，提取失败时 version=null）。已装 loader 缺失 → upToDate=false,
+ * transition='fresh'。内容不同时提取两侧版本戳判定方向：升级 A→B / 降级 A→B /
+ * 同版本戳但正文不同（transition='same-version', reason='content-changed'——仍须覆盖）/
+ * 任一侧非法或不可提取（transition='unknown'，failedSide/reason 供告警；仍须覆盖）。
+ * 读取失败或缺失保守按「需要写入」处理，由调用方在写入阶段容错。
  */
-export function reportLoaderVersionTransition(loaderSrc, loaderDst) {
+export function inspectBridgeLoader(loaderSrc, loaderDst) {
   if (!fs.existsSync(loaderDst)) {
-    console.log('[flow-comet] 桥接 loader 首次安装（$DSH_HOME/plugins 无已装 loader）');
-    return;
+    return { upToDate: false, transition: 'fresh' };
+  }
+  const readBytesOrNull = (file) => {
+    try { return fs.readFileSync(file); } catch { return null; }
+  };
+  const srcBytes = readBytesOrNull(loaderSrc);
+  const dstBytes = readBytesOrNull(loaderDst);
+  if (srcBytes !== null && dstBytes !== null && srcBytes.equals(dstBytes)) {
+    const src = extractBridgeVersion(loaderSrc);
+    return { upToDate: true, version: src.ok ? src.version : null, reason: 'identical' };
   }
   const src = extractBridgeVersion(loaderSrc);
   const installed = extractBridgeVersion(loaderDst);
   if (!src.ok || !installed.ok) {
     const failedSide = !src.ok ? '权威源 loader' : '已装 loader';
     const reason = !src.ok ? src.reason : installed.reason;
-    console.warn(
-      `[flow-comet] 警告: ${failedSide} 版本戳提取失败（${reason}）——跳过版本比对，继续覆盖安装`
-    );
-    return;
+    return { upToDate: false, transition: 'unknown', failedSide, reason };
   }
   const a = installed.version;
   const b = src.version;
   const cmp = compareBridgeVersions(a, b);
-  if (cmp < 0) {
-    console.log(`[flow-comet] 桥接 loader 升级 ${a} → ${b}`);
-  } else if (cmp > 0) {
-    console.log(`[flow-comet] 桥接 loader 降级 ${a} → ${b}`);
-  } else {
-    console.log(`[flow-comet] 桥接 loader 版本一致（${a}）`);
+  if (cmp === 0) {
+    // 版本戳一致不代表正文一致：仅在内容逐字一致时才跳过覆盖（见上方字节比较）
+    return { upToDate: false, transition: 'same-version', version: a, reason: 'content-changed' };
   }
+  if (cmp < 0) {
+    return { upToDate: false, transition: 'upgrade', from: a, to: b };
+  }
+  return { upToDate: false, transition: 'downgrade', from: a, to: b };
+}
+
+/**
+ * 输出 loader 比对结论文案（首次安装 / 升级 / 降级 / 版本一致 / 同版异内容覆盖 / 提取失败告警），
+ * 并原样返回 inspectBridgeLoader 的结论对象。upToDate=true 仅表示内容逐字一致；调用方据此
+ * 跳过 loader 复制，并另行检查 cordis.patch.yml 托管块是否在场（isDshCordisPatchManaged）。
+ */
+export function reportLoaderVersionTransition(loaderSrc, loaderDst) {
+  const info = inspectBridgeLoader(loaderSrc, loaderDst);
+  if (info.upToDate) {
+    if (info.version) {
+      console.log(`[flow-comet] 桥接 loader 版本一致（${info.version}）`);
+    } else {
+      console.log('[flow-comet] 桥接 loader 与权威源内容一致');
+    }
+  } else if (info.transition === 'fresh') {
+    console.log('[flow-comet] 桥接 loader 首次安装（$DSH_HOME/plugins 无已装 loader）');
+  } else if (info.transition === 'upgrade') {
+    console.log(`[flow-comet] 桥接 loader 升级 ${info.from} → ${info.to}`);
+  } else if (info.transition === 'downgrade') {
+    console.log(`[flow-comet] 桥接 loader 降级 ${info.from} → ${info.to}`);
+  } else if (info.transition === 'same-version') {
+    console.log(`[flow-comet] 桥接 loader 版本戳一致（${info.version}）但内容与权威源不同——覆盖更新`);
+  } else {
+    console.warn(
+      `[flow-comet] 警告: ${info.failedSide} 版本戳提取失败（${info.reason}）——跳过版本比对，继续覆盖安装`
+    );
+  }
+  return info;
 }
 
 /**
@@ -134,6 +174,38 @@ function isSimpleYamlText(text) {
     if (/^\s+\S/.test(t)) return true; // 条目下缩进内容（键值/嵌套列表；YAML 允许 1 空格缩进）
     return false;
   });
+}
+
+// cordis.patch.yml 托管块文本（注入与在场判定共用同一构造，避免引用形态漂移）
+function dshCordisManagedBlock(loaderPath) {
+  const fileUrl = pathToFileURL(loaderPath).href;
+  return (
+    MANAGED_CORDIS_START + '\n' +
+    '- insert:\n' +
+    '    - id: dsh-flow-comet-bridge\n' +
+    `      name: '${fileUrl.replace(/'/g, "''")}'\n` +
+    MANAGED_CORDIS_END + '\n'
+  );
+}
+
+/**
+ * 只读检查 $DSH_HOME/cordis.patch.yml 是否已有 flow-comet 托管块且引用给定 loader 路径。
+ * 文件缺失/读取失败/缺标记/引用不匹配 → false（调用方据此仍尝试注入；写入权限错误再由调用方降级）。
+ */
+export function isDshCordisPatchManaged(dshHome, loaderPath) {
+  const patchPath = path.join(dshHome, 'cordis.patch.yml');
+  let content;
+  try {
+    content = fs.readFileSync(patchPath, 'utf8');
+  } catch {
+    return false;
+  }
+  const start = content.indexOf(MANAGED_CORDIS_START);
+  if (start === -1) return false;
+  const end = content.indexOf(MANAGED_CORDIS_END, start + MANAGED_CORDIS_START.length);
+  if (end === -1) return false;
+  const block = content.slice(start, end + MANAGED_CORDIS_END.length);
+  return block.includes(dshCordisManagedBlock(loaderPath).trimEnd());
 }
 
 /**
@@ -164,13 +236,7 @@ export function injectDshCordisPatch(dshHome, loaderPath) {
     );
   }
   const stripped = stripManagedBlock(existing, MANAGED_CORDIS_START, MANAGED_CORDIS_END);
-  const fileUrl = pathToFileURL(loaderPath).href;
-  const managedBlock =
-    MANAGED_CORDIS_START + '\n' +
-    '- insert:\n' +
-    '    - id: dsh-flow-comet-bridge\n' +
-    `      name: '${fileUrl.replace(/'/g, "''")}'\n` +
-    MANAGED_CORDIS_END + '\n';
+  const managedBlock = dshCordisManagedBlock(loaderPath);
   const merged = (stripped.trim() ? stripped.trim() + '\n\n' : '') + managedBlock;
   fs.mkdirSync(dshHome, { recursive: true });
   fs.writeFileSync(patchPath, merged, 'utf8');

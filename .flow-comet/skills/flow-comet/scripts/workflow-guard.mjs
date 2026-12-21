@@ -103,6 +103,9 @@ import {
   runSummarySectionsGate,
   runVerifyExitGate,
 } from './lib/guard-evidence-gates.mjs';
+// 引擎提示面（根 / 安装面 / 交接锁 / 备份 / 收尾）与状态命令族共用同一实现：同一份事实若在两族
+// 各写一份文案，措辞与判据必然在演进时分叉。本文件只调用，不改退出码、不替代门禁。
+import { printCloseOutLines, printRunContextLines } from './lib/state-commands-flow.mjs';
 
 const command = process.argv[2] ?? 'verify';
 const nodeId = process.argv[3] ?? null;
@@ -328,6 +331,8 @@ async function main() {
   const state = await readStateJson(file);
   state.completedNodes = Array.isArray(state.completedNodes) ? state.completedNodes : [];
   state.evidence = state.evidence && typeof state.evidence === 'object' ? state.evidence : {};
+  // 归档出口会在落盘时清空 activeChange：报文的收尾提示要在清空前拿到这一轮归档的 change 名。
+  const archivedChange = typeof state.activeChange === 'string' && state.activeChange !== '' ? state.activeChange : null;
   if (command === 'entry') {
     // 加载链的两条指针：先步骤权威（协议提示词），再段形权威（产出物模板）——顺序即语义：先知道
     // 这一步怎么做，再知道产出长什么样。两者都先于门禁链输出：即使后面的入口校验拦下，执行者也先
@@ -355,12 +360,23 @@ async function main() {
         console.log(line);
       }
     }
+    // 根提示：entry 是执行者进入节点的第一屏——目标 / 根 / cwd、树内安装面、交接锁与共享集、
+    // 备份阈值与最旧候选都在这里给出（长上下文会漏读册子）。提示只打印，不改退出码、不写 state、
+    // 也不替代下面的门禁链。
+    await printRunContextLines({ root: runRoot, changeName: state.activeChange ?? null, script: 'workflow-guard.mjs' });
+    if (node.id === 'archive') {
+      // 归档是收尾的前一步：收尾清单、编号映射与删树确认放进同一屏（交接在主仓执行）
+      await printCloseOutLines({ root: runRoot, changeName: state.activeChange ?? null, archiveRoute: true });
+    }
     // 已写下的声明必须与节点协议文件一致（错路径 fail-closed）——把「读哪份提示词」从散文要求变成
     // 入口可核对的判据；未声明 / 自动标记不在此判，缺失仍由出口声明门负责。
     await checkPromptDeclarations({ node, state });
     await runEntryGates({ protocol, node, state, file });
     return;
   }
+  // 出口同样先给根提示（提示不改退出码、不改门禁结论）：下面任何一条门禁拦下时，执行者都先
+  // 知道自己站在哪个根上、树里的安装面全不全、备份攒到多少份。
+  await printRunContextLines({ root: runRoot, changeName: state.activeChange ?? null, script: 'workflow-guard.mjs' });
   if (preflight) {
     // 结构化预检：只跑结构门禁子集（单一清单在 guard-gates 的 runStructuralPreflight），不写 state、
     // 不写模板提示账本——因此也**不打印 --apply 引导**（预检不推进状态，那行会误导：它只说明
@@ -593,6 +609,8 @@ async function main() {
     // RECHECK 行独立给出，两者不合并。
     if (isArchive && archiveResolution !== null && archiveResolution.status === 'archived') {
       printPostArchiveNotice(archiveResolution);
+      // 收尾提示（只打印）：交接在主仓执行，清单与删树都走 change-handback；提示不改退出码、不写 state
+      await printCloseOutLines({ root: runRoot, changeName: archivedChange, archiveRoute: true });
     }
     return;
   }

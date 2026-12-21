@@ -82,6 +82,16 @@ Find your symptom, run the command. Everything here assumes you are inside the p
 
 **You chose the local roadmap but no file appeared** — one of three things happened, and the handoff names which one: the chosen path is already covered by `.gitignore` because you picked a private roadmap, so it does not appear in git and nothing is committed (the message reports the rule that already covers it); the chosen location resolves outside the project, so the write is refused (pick one of the offered locations inside the project and run it again); or an existing `ROADMAP.md` is not in the required form — an index plus one file per item — so the run stops at the single question that asks whether to rebuild it. Take the next step the message prints; do not edit the roadmap by hand.
 
+### Worktrees and handover
+
+**A write is refused because the target lies outside the change's root** — the command resolved a root that differs from the one this session may write to. `status` prints the target change, the resolved root and the directory the command ran in; work with absolute paths, or re-declare the target change at the entry so the session records the root you mean — write `claim <change> --root <root>` as a comment line inside a Bash call (e.g. `# claim <change> --root "<abs root>"`), carried by a real tool call; writing it into the reply does not count. The refusal concerns the root, not the node: a tree that is not this session's target belongs to another change, and its files are not yours to write.
+
+**The tree cannot be built because the path or the branch already exists** — a tree was already built for that change. Recover with the existing tree and branch (`change-tree.mjs create <change-id> --root <project> --resume`) instead of deleting anything by hand; a leftover directory or branch is never overwritten. A change that already started in the project is not moved into a tree — start a new change for that.
+
+**The handover stops on a conflict** — both sides changed the same unit (one context decision, terminology line, lesson entry, changelog line or document section). The message names the file and the unit; settle that one unit, then run the handover again — it continues from the step it recorded, keeps the earlier backups and does not delete the tree. A project that changed elsewhere does not stop it.
+
+**The status view warns about backups** — the backup directories under `.specs/backups/` outgrew their limits (five backups or 200 MB by default, overridable through `FLOW_COMET_BACKUP_MAX_COUNT` and `FLOW_COMET_BACKUP_MAX_BYTES`). `workflow-state.mjs backup-prune` lists the candidates oldest first and deletes nothing by itself; deleting needs your explicit confirmation, and a handover never removes a backup on its own.
+
 ### Platform
 
 **Codex hook stopped working after moving the project** — the Codex hook stores the absolute path it was installed with. Re-run `fcomet init --platform codex` in the project's new location.

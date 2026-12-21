@@ -27,6 +27,24 @@ You invoke the workflow once per session and it drives itself from there. In Cla
 
 The per-node lifecycle described below is what the workflow runs for you — and what you run yourself when you are driving a node by hand (recovering a stuck change, or working inside the engine).
 
+## Change roots and worktrees
+
+A change has a **root**: the directory that holds its state file, its artifacts and the code it changes. That is usually the project you installed into, but it does not have to be the directory your session was opened in. Every command is resolved against the change's root — `init`, `status`, `next`, `record`, the guard and the hook read and write in the same place — and the protocol file has to sit inside that root as well. When the root cannot be established the engine stops and prints a form of the command that would work, instead of assuming the session's directory.
+
+Engine commands resolve their root from `FLOW_COMET_RUN_ROOT` when it is set, otherwise from the process working directory — running the tree engine by absolute path from the main checkout still reads the main checkout. Run engine commands with the working directory at the change root (for example the tree root), or set `FLOW_COMET_RUN_ROOT` to that root explicitly. Absolute file paths name the files a command reads or writes, not the root the command runs against. `status` prints the target change, the root it resolved and the directory the command ran in; `next` prints the command to continue with.
+
+When a second change has to run while one is already in flight in the same checkout, name a **worktree** in the entry line — say that this change should run in a worktree of its own, or simply put the same request in ordinary words. The tree is built before `init`, from the project's default branch and with the project's branch prefix:
+
+| Platform | Tree location | Installed into the tree |
+|---|---|---|
+| Claude Code | `.claude/worktrees/<change-id>` | skills, hook configuration, protocol, templates, rules |
+| Codex | `.agents/worktrees/<change-id>` | skills, hook configuration, protocol, templates, rules |
+| DeepSeek Harness | `.dsh/worktrees/<change-id>` | skills, bridge marker, protocol, templates, rules |
+
+The tree is self-contained — its own copy of the engine, its own protocol, its own state — and the run happens in two phases. Phase one works inside the tree and runs the eight nodes there; `node <skills>/flow-comet/scripts/change-tree.mjs create <change-id>` is the command that builds the tree. Phase two, after the change is archived, hands the result back to the project: `node <skills>/flow-comet/scripts/change-handback.mjs run <change-id>` first writes the backups, renumbers the lesson references, copies the archived change into the project's archive (excluding the seed snapshot), merges the project-level records three ways (the seed snapshot taken when the tree was built, the project's copy and the tree's copy) and prints the checklist; deleting the tree is a separate step you confirm afterwards. The seed snapshot stays in the tree's archive and is not copied back.
+
+A session records the change it is working on in a **claim** — a small file under `.flow-comet/claims/`, keyed by the session — and a handover takes a **lock** at the project root so that another session's writes are not mistaken for the handover's. Neither is a mutex over the change: the claim names the session's target, and the lock exists only while a handover runs.
+
 ## Driving a node
 
 Every node has the same lifecycle. The guard records the entry, you load the node's skill, declare it, work, record the node's evidence, and the guard validates the exit:

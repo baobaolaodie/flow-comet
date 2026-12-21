@@ -79,9 +79,9 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
 import { createInterface } from 'node:readline/promises';
 
+import { runGitCapture } from '../.flow-comet/skills/flow-comet/scripts/lib/git-capture.mjs';
 import { cleanStaleMirrorEntries } from './lib/installer-cleanup.mjs';
 import { ensureFlowKit } from './lib/installer-flowkit.mjs';
 import { manageGitignore } from './lib/installer-hooks.mjs';
@@ -314,12 +314,13 @@ async function resolvePlatform(target, platformArg) {
 /**
  * 目录**本身**是否为 git 仓库根。判据 = `git rev-parse --show-toplevel` 指回自身。
  * git 从 cwd 起**向上**找仓库，故嵌套在别人仓库里的目录同样能拿到结果——必须比对。
- * 同时静音 stderr：git 在非仓库目录会打印 `fatal: not a git repository`，不该漏给用户。
+ * git 调用经技能包共享的 EPERM 安全捕获（普通环境保持 pipe；受限会话管道 stdio 被拒时自动回退
+ * 文件型 stdio）；失败或非仓库仍返回 false，不把 git 的 fatal 输出漏给用户。
  */
 function isRepositoryRoot(dir) {
   try {
-    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], {
-      cwd: dir, encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'ignore'],
+    const top = runGitCapture(['rev-parse', '--show-toplevel'], {
+      cwd: dir, encoding: 'utf8', timeout: 30000,
     }).trim();
     if (!top) return false;
     const normalize = (value) => {
@@ -342,13 +343,14 @@ function isRepositoryRoot(dir) {
  * （本地安装进项目 → `<项目>/node_modules/flow-comet`），git 会向上找到**宿主仓库**，
  * 把宿主 tag 当成流工具版本——该值是错的，且它正是写进目标项目版本标识的那个值
  * （issue 报版本 / bridge-check 比对 / 套件跨值守卫会跟着全错）。故非仓库根一律回退包内文件。
+ * 两次 git 探测都走共享 EPERM 安全捕获，受限会话里不会因管道 stdio 被拒而静默退回随包版本。
  */
 function resolveInstalledVersion() {
   let installedVersion = '';
   if (isRepositoryRoot(REPO_ROOT)) {
     try {
-      const desc = execFileSync('git', ['describe', '--tags'], {
-        cwd: REPO_ROOT, encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'ignore'],
+      const desc = runGitCapture(['describe', '--tags'], {
+        cwd: REPO_ROOT, encoding: 'utf8', timeout: 30000,
       }).trim();
       if (desc) installedVersion = desc.replace(/^v/, ''); // 剥 v 前缀,与 CHANGELOG 版本号一致
     } catch { /* 无 tag:回退权威源文件 */ }
