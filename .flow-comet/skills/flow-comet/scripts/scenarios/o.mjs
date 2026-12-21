@@ -2191,7 +2191,7 @@ export const ENTRIES = [
   // ---------- 平台事实与技能册：版本 / surface 三态 / cwd 语义对照 / 节点纪律 ----------
 
   {
-    name: '368 平台事实双锚：三平台版本与 surface 三态 · 载荷 cwd 语义对照表 · 未覆盖显式标注',
+    name: '368 平台事实双锚：三平台版本与 surface 三态 · 载荷 cwd 语义对照表 · 等价面与可选面说明',
     run: () => {
       const file = path.join(SCRIPTS_DIR, '..', 'reference', 'platform-facts.md');
       const text = fs.readFileSync(file, 'utf8');
@@ -2213,8 +2213,8 @@ export const ENTRIES = [
       }
       const lines = text.split('\n');
       for (const [label, expected] of [
-        ['Codex 桌面端', '未覆盖'],
-        ['dsh 实验 worktree', '未覆盖'],
+        ['Codex 桌面端', '等价 Codex CLI 交互会话'],
+        ['dsh 实验 worktree', '未启用'],
         ['Claude Code 主仓交互会话', '载荷 `cwd` 是会话/事件 cwd'],
       ]) {
         const row = lines.find((line) => line.includes(label));
@@ -2393,9 +2393,14 @@ export const ENTRIES = [
           assertTrue(line.includes(replyDisavowal), rel + ' 不得把 claim 教成写进回复即声明：涉及回复的那句应写明「' + replyDisavowal + '」');
         }
       }
-      for (const rel of ['README.md', 'README-zh.md']) {
+      for (const [rel, tokens] of [
+        ['README.md', ['in the entry line that it should run in a worktree', 'same request in plain words']],
+        ['README-zh.md', ['使用worktree']],
+      ]) {
         const text = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
-        assertTrue(text.includes('使用worktree'), rel + ' 应给出用树的入口写法');
+        for (const token of tokens) {
+          assertTrue(text.includes(token), rel + ' 应给出用树的入口写法：缺 ' + token);
+        }
       }
     },
   },

@@ -86,12 +86,12 @@ function requireSessionId(value) {
   return id;
 }
 
-function isChangeId(value) {
+export function isChangeIdShape(value) {
   return typeof value === 'string' && CHANGE_ID_SHAPE.test(value.trim());
 }
 
 function requireChangeId(value) {
-  if (!isChangeId(value)) throw new Error('change id 缺失或形态非法：' + String(value));
+  if (!isChangeIdShape(value)) throw new Error('change id 缺失或形态非法：' + String(value));
   return value.trim();
 }
 
@@ -184,7 +184,7 @@ function claimShapeProblems(claim) {
     return [problem('invalid', 'claim 不是 JSON 对象')];
   }
   const problems = [];
-  if (!isChangeId(claim.change)) problems.push(problem('invalid', 'claim.change 缺失或形态非法（change 短 id）'));
+  if (!isChangeIdShape(claim.change)) problems.push(problem('invalid', 'claim.change 缺失或形态非法（change 短 id）'));
   if (!isAbsoluteRoot(claim.root)) problems.push(problem('invalid', 'claim.root 缺失或不是绝对路径'));
   if (!CLAIM_PHASES.includes(claim.phase)) problems.push(problem('invalid', 'claim.phase 必须是 tree 或 handover'));
   if (typeof claim.platform !== 'string' || !PLATFORM_SHAPE.test(claim.platform)) {
@@ -282,7 +282,7 @@ function lockShapeProblems(lock) {
   }
   const problems = [];
   if (normalizeSessionId(lock.sessionId) === null) problems.push(problem('invalid-lock', '交接锁 sessionId 缺失或形态非法'));
-  if (!isChangeId(lock.change)) problems.push(problem('invalid-lock', '交接锁 change 缺失或形态非法'));
+  if (!isChangeIdShape(lock.change)) problems.push(problem('invalid-lock', '交接锁 change 缺失或形态非法'));
   if (!isValidTimestamp(lock.startedAt)) problems.push(problem('invalid-lock', '交接锁 startedAt 不是合法时间戳'));
   // pid / host 是诊断字段：可缺，写了就得是合法形态（形态非法仍算「归属不可判定」，不猜）。
   if (lock.pid !== undefined && lock.pid !== null && (!Number.isInteger(lock.pid) || lock.pid <= 0)) {
@@ -788,7 +788,7 @@ export function parseClaimMarker(text) {
   for (let index = 0; index < tokens.length; index += 1) {
     if (tokens[index] !== 'claim') continue;
     const change = tokens[index + 1];
-    if (!isChangeId(change)) continue;
+    if (!isChangeIdShape(change)) continue;
     const root = markerRootAfter(tokens, index + 2);
     if (root === null || root.trim() === '') continue;
     const changeId = change.trim();

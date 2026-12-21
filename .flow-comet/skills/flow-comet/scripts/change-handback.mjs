@@ -28,7 +28,7 @@ import { fileURLToPath } from 'node:url';
 
 import { runGitCapture } from './lib/git-capture.mjs';
 import { resolveArchiveMergeBase } from './lib/guard-gates.mjs';
-import { SHARED_FILE_FACE, readSeedList } from './lib/change-claim.mjs';
+import { SHARED_FILE_FACE, isChangeIdShape, readSeedList } from './lib/change-claim.mjs';
 import {
   isExcludedSeedPath,
   normalizeBranchPrefix,
@@ -104,18 +104,14 @@ function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim() !== '';
 }
 
-// change id 会进目录名与报告：只接受安全形态（与建树侧同一目的的另一条守卫，放宽的后果是拒绝
-// 而不是放行）。
-const CHANGE_ID_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-
+// change id 会进目录名与报告：形态判据与 claim 模块同一处（isChangeIdShape）。
 function assertChangeId(value) {
-  const text = typeof value === 'string' ? value.trim() : '';
-  if (!CHANGE_ID_SHAPE.test(text)) {
+  if (!isChangeIdShape(value)) {
     throw stop(HANDBACK_CODES.CHANGE_ID_INVALID, 'change id 缺失或形态非法（字母数字开头，只含字母数字与 . _ -）：' + String(value), [
       '用法：node change-handback.mjs run <change-id> --root <主仓根>',
     ]);
   }
-  return text;
+  return value.trim();
 }
 
 function quotePath(value) {

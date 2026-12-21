@@ -34,6 +34,7 @@ import { PLATFORM_SKILL_ROOTS, platformSkillRoot, protocolInsideRoot } from './l
 import { runGitCapture, runProcessCapture } from './lib/git-capture.mjs';
 import {
   formatClaimMarker,
+  isChangeIdShape,
   isSharedProjectPath,
   normalizeProjectRelativePath,
   readSeedList,
@@ -104,16 +105,12 @@ function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim() !== '';
 }
 
-// change id 会同时成为目录名与分支名的一段：只接受安全形态（与 claim 文件名白名单同形；那边不
-// 导出判据，这里按同一目的重写一条，不让生命周期脚本依赖另一个模块的私有实现）。
-const CHANGE_ID_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-
+// change id 会同时成为目录名与分支名的一段：形态判据与 claim 模块同一处（isChangeIdShape）。
 function assertChangeId(value) {
-  const text = typeof value === 'string' ? value.trim() : '';
-  if (!CHANGE_ID_SHAPE.test(text)) {
+  if (!isChangeIdShape(value)) {
     throw new Error('change id 缺失或形态非法（会进目录名与分支名：字母数字开头，只含字母数字与 . _ -）：' + String(value));
   }
-  return text;
+  return value.trim();
 }
 
 // 比较两个路径是否同一处：Windows / macOS 大小写不敏感，且同一个目录可能有短名与长名两种写法——

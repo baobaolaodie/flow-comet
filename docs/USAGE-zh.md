@@ -41,7 +41,7 @@
 | Codex | `.agents/worktrees/<change-id>` | 技能、hook 配置、协议、模板、rules |
 | DeepSeek Harness | `.dsh/worktrees/<change-id>` | 技能、桥接标记、协议、模板、rules |
 
-树是自包含的——它有自己的引擎副本、协议与状态——运行分两个阶段。阶段一在树里干活，八个节点都在那里跑；建树用的命令是 `node <skills>/flow-comet/scripts/change-tree.mjs create <change-id>`。阶段二在 change 归档之后把结果交回项目：`node <skills>/flow-comet/scripts/change-handback.mjs run <change-id>` 把归档的 change 复制进项目的归档区，项目级记录按三方合并（建树时的种子快照、项目的副本、树的副本），教训条目续编，写备份，打印收尾清单，你确认之后才删树。种子快照留在树的归档里，不复制回主仓。
+树是自包含的——它有自己的引擎副本、协议与状态——运行分两个阶段。阶段一在树里干活，八个节点都在那里跑；建树用的命令是 `node <skills>/flow-comet/scripts/change-tree.mjs create <change-id>`。阶段二在 change 归档之后把结果交回项目：`node <skills>/flow-comet/scripts/change-handback.mjs run <change-id>` 先写备份，续编经验编号，把归档的 change 复制进项目的归档区（不含种子快照），项目级记录按三方合并（建树时的种子快照、项目的副本、树的副本），并打印收尾清单；删树是之后由你确认的独立步骤。种子快照留在树的归档里，不复制回主仓。
 
 会话自己干哪个 change 记在 **claim** 里——`.flow-comet/claims/` 下一份按会话命名的小文件；交接则在项目根取一把**锁**，免得另一个会话的写被当成交接方的写。两者都不是针对 change 的互斥：claim 只点名会话的目标，锁只在交接期间存在。
 

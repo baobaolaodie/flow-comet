@@ -1773,4 +1773,3 @@ export function writeHandbackScenario(baseDir, options = {}) {
   if (options.archiveExists) write(main, '.specs/archive/' + archiveName + '/OLD.md', '主仓已有同名归档\n');
   return { main, tree, change, archiveName, seedDir };
 }
-

@@ -130,7 +130,7 @@ change 在**树**里跑完时，归档仍在本节点完成，但**位置在树�
 - **handback 不改归档的遗留清单**：复制与改号都跳过 `.specs/archive/**/KNOWN-ISSUES.md`，改号范围 = 树 `.specs/**` 与 `CHANGELOG`（同样跳过 `.seed/`）；清单里如实写「归档 KI 未改」。归档清单在搬目录之前定稿，交接段只读。
 - **机械与语义的分工**：`run` 按 `preflight → 备份 → 改号 → 归档复制 → 三方合并 → 清单` 六步执行；失败即停、可重跑（journal 在树的 `.specs/<id>/.handback/journal.json`）；合并期同一行 / 同一条 / 同一个 key 被两边改过才停，主仓被改过本身不停；主仓已有同名归档目录 → 停、不覆盖。语义裁决（冲突怎么合、映射是否接受、删树确认）由 agent 与用户负责。
 - **STATE / ROADMAP 由 agent 写**：它们都在共享文件集内，但交接脚本只合并 `CONTEXT` / `LESSONS` / `CHANGELOG`、`docs/`、种子清单「带进并带回」列与树里新建的长期文件——主仓与树两份都在的 `STATE` / `ROADMAP` 交给 agent 在共享集内按原格式写，脚本不合并。
-- **顺序**：树里 `exit archive` 通过 → `change-handback.mjs run <change-id>`（阶段 2 的 cwd = 主仓，交接锁落主仓）→ 按清单逐项确认 → `change-handback.mjs remove-tree <change-id> --yes` 删树（分支与提交保留）→ 交付走 PR。**不要先删树再交接**：档案与项目级记录只在树里，删了就只剩分支。
+- **顺序**：树里 `exit archive` 通过 → `change-handback.mjs run <change-id>`（阶段 2 的 cwd = 主仓，交接锁落主仓）→ 按清单逐项确认 → `change-handback.mjs remove-tree <change-id> --yes` 删树（分支与提交保留）→ 按用户确认的交付方式交付（push / PR / 分支合并）。**不要先删树再交接**：档案与项目级记录只在树里，删了就只剩分支。
 
 ### Completion reasoning
 
