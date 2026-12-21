@@ -460,6 +460,16 @@ export function judgeFlowState(readResult) {
   return 'error';
 }
 
+// 入口 marker（claim / 交接）的写出口在守卫：空闲态普通调用保持直接放行；命令文本可能携带
+// marker 时必须把调用交给守卫处理。桥接不复制 marker 词法，只做保守的触发检测——多调用一次
+// 只会走守卫既有的空闲判定，不会引入相位限制。
+export function mayCarryEntryMarker(command) {
+  if (typeof command !== 'string' || command === '' || !command.includes('--root')) return false;
+  const claim = /(?:^|[\s;|&(){}'"#`])claim(?=[\s;|&(){}'"#`]|$)/.test(command);
+  const handover = /(?:^|[\s;|&(){}'"#`])handover(?=[\s;|&(){}'"#`]|$)/.test(command);
+  return claim || handover;
+}
+
 // ---------------------------------------------------------------------------
 // 会话 cwd 与项目判定
 // ---------------------------------------------------------------------------
@@ -718,9 +728,15 @@ export function apply(ctx) {
       //     running|undefined 走白名单校验 / ③ completed 放行、其它 fail-closed）——
       //     判定逻辑在 readFlowState/judgeFlowState 中以等价小工具复用，注释锚定防漂移。
       const flowState = judgeFlowState(readFlowState(toolRoot));
-      if (flowState === 'idle') {
+      const markerCandidate =
+        canonicalName === 'Bash' &&
+        mapped !== null &&
+        mapped.ok &&
+        mayCarryEntryMarker(mapped.input.command);
+      if (flowState === 'idle' && !markerCandidate) {
         // 空闲态（无 state / 无 activeChange / completed）：直接放行，跳过包含性 deny 与
-        // guard 白名单（与 CC/Codex 一致：空闲态零拦截开销）。
+        // guard 白名单（与 CC/Codex 一致：空闲态零拦截开销）。带入口 marker 的命令除外：
+        // claim / 交接锁的写出口在守卫，必须调用守卫落盘后再按既有空闲规则放行。
         return next();
       }
       if (flowState === 'error') {

@@ -44,6 +44,7 @@ import {
   writeBackupDirs,
   writeChangeArtifactDir,
   writeClaimRecord,
+  writeFakeInstaller,
   writeGuardProtocol,
   writeHandoverLock,
   writeHandbackScenario,
@@ -315,6 +316,13 @@ const RAW_ENTRIES = [
       completed.status = 'completed';
       completed.currentNode = 'archive';
       writeTreeState(created.treePath, completed);
+      // --dry-run 只属于 create：remove 带该参数必须拒绝，树与分支原样保留。
+      const dryRunRemove = runCli(CHANGE_TREE_SCRIPT, ['remove', CHANGE_ID, '--root', project, '--dry-run', '--yes'], project);
+      assertExit(dryRunRemove, 1);
+      assertOut(dryRunRemove, '--dry-run');
+      assertOut(dryRunRemove, '只用于 create');
+      assertTrue(fs.existsSync(created.treePath), 'remove --dry-run 不得删除树');
+      assertTrue(gitRun(project, ['branch', '--list', 'change/' + CHANGE_ID]).includes('change/' + CHANGE_ID), 'remove --dry-run 不得删除分支');
       const unconfirmed = runCli(CHANGE_TREE_SCRIPT, ['remove', CHANGE_ID, '--root', project], project);
       assertExit(unconfirmed, 2);
       assertOut(unconfirmed, 'STOP: confirmation-required');
@@ -462,6 +470,20 @@ const RAW_ENTRIES = [
         assertTrue(fs.existsSync(path.join(installedFaceTree, rel)), '标准安装布局建树应复制安装面 ' + rel);
       }
       assertTrue(fs.readFileSync(path.join(installedFaceTree, '.claude', 'settings.local.json'), 'utf8').includes('comet-hook-guard.mjs'), '标准安装布局建树应保留树内 hook 配置');
+
+      // 全跟踪项目（种子两列全空）：建树仍需 .seed 快照目录，否则收尾交接必停 seed-missing。
+      const trackedProject = path.join(dir, 'tracked-seed-project');
+      writeFile(trackedProject, 'README.md', '# 全跟踪\n');
+      writeFile(trackedProject, '.gitignore', ['.flow-comet/', '.claude/', 'flow-kit/', ''].join('\n'));
+      writeFile(trackedProject, '.specs/CONTEXT.md', '# CONTEXT\n\n全跟踪。\n');
+      writeFakeInstaller(trackedProject);
+      initRepo(trackedProject, 'dev');
+      commitAll(trackedProject, 'tracked-base');
+      const trackedCreated = createChangeTree(trackedProject, { changeId: 'tracked-ch' });
+      assertExit(trackedCreated.res, 0);
+      assertOut(trackedCreated.res, 'SEED: 0 带进并带回 / 0 只带进');
+      const trackedSeedDir = path.join(trackedCreated.treePath, '.specs', 'tracked-ch', '.seed');
+      assertTrue(fs.existsSync(trackedSeedDir) && fs.statSync(trackedSeedDir).isDirectory(), '空种子清单也必须创建 .seed 快照目录');
     },
   },
 
@@ -630,6 +652,43 @@ const RAW_ENTRIES = [
       assertOut(singleQuoted, '"decision":"block"');
       assertOut(singleQuoted, '$probe');
       assertNotOut(singleQuoted, maskedOk);
+      // 双引号字面量仍按字面量展开；含 $ 插值 / 反引号转义的双引号赋值不是字面量（fail-closed）。
+      const dqLiteral = runHook(['before_tool', '--platform', 'codex'], project, {
+        session_id: 'session-codex',
+        tool_name: 'Bash',
+        tool_input: {
+          command: '$target = "' + maskedOk + '"\nNew-Item -Path $target -ItemType File -Value \'x\'',
+        },
+      });
+      assertExit(dqLiteral, 0);
+      assertNotOut(dqLiteral, '"decision":"block"');
+      const dqInterpolated = runHook(['before_tool', '--platform', 'codex'], project, {
+        session_id: 'session-codex',
+        tool_name: 'Bash',
+        tool_input: {
+          command: [
+            "$suffix = '../../src/dq-interpolated.mjs'",
+            '$probe = ".specs/$suffix"',
+            "New-Item -Path $probe -ItemType File -Value 'x'",
+          ].join('\n'),
+        },
+      });
+      assertExit(dqInterpolated, 0);
+      assertOut(dqInterpolated, '"decision":"block"');
+      assertOut(dqInterpolated, '允许范围: .specs/');
+      const dqEscaped = runHook(['before_tool', '--platform', 'codex'], project, {
+        session_id: 'session-codex',
+        tool_name: 'Bash',
+        tool_input: {
+          command: [
+            '$probe = ".specs/`$suffix"',
+            "New-Item -Path $probe -ItemType File -Value 'x'",
+          ].join('\n'),
+        },
+      });
+      assertExit(dqEscaped, 0);
+      assertOut(dqEscaped, '"decision":"block"');
+      assertOut(dqEscaped, '允许范围: .specs/');
       const envDrive = runHook(['before_tool', '--platform', 'codex'], project, {
         session_id: 'session-codex',
         tool_name: 'Bash',
@@ -1380,11 +1439,18 @@ const RAW_ENTRIES = [
       assertNotOut(unmergedForced, '归档分支合并检查跳过');
 
       // 拿不到分支（git 不在 PATH）时不得静默：显式 WARN 点名成因（仍保持 WARN 非阻断语义）。
-      const noGitEnv = { ...env, PATH: path.dirname(process.execPath) };
-      const noGit = runCli(guard, ['exit', 'archive'], project, noGitEnv);
-      assertExit(noGit, 1);
-      assertOut(noGit, 'WARN: 归档分支合并检查跳过——无法读取分支或项目默认分支');
-      assertOut(noGit, 'ENOENT');
+      // 空目录作 PATH：即使 node 与 git 装在同一目录（如 /usr/bin）也确保找不到 git。
+      const noGitBin = path.join(dir, 'no-git-bin');
+      fs.mkdirSync(noGitBin, { recursive: true });
+      try {
+        const noGitEnv = { ...env, PATH: noGitBin };
+        const noGit = runCli(guard, ['exit', 'archive'], project, noGitEnv);
+        assertExit(noGit, 1);
+        assertOut(noGit, 'WARN: 归档分支合并检查跳过——无法读取分支或项目默认分支');
+        assertOut(noGit, 'ENOENT');
+      } finally {
+        fs.rmSync(noGitBin, { recursive: true, force: true });
+      }
 
       // 归档入口分支校验也走同一 git 捕获回退：切到 dev 后 entry archive 必须按期望分支拦截。
       gitRun(project, ['checkout', '-q', 'dev']);
@@ -1533,6 +1599,24 @@ const RAW_ENTRIES = [
       assertOut(entry, 'JOURNAL: 交接进行中——已完成 preflight → renumber');
       assertOut(entry, 'LESSONS: 编号映射 L-004→L-005');
 
+      // 普通单检出归档：没有独立工作树证据，不打印 handback / remove-tree 收尾命令。
+      const single = path.join(dir, 'prompt-single');
+      writeTreeProject(single);
+      const singleInstall = runCli(path.join(single, 'scripts', 'prepare-env.mjs'), ['--target', single, '--platform', 'claude-code'], single, fakeInstallerEnv());
+      assertExit(singleInstall, 0);
+      writeChangeArtifactDir(single);
+      writeTreeState(single, {
+        activeChange: CHANGE_ID, currentNode: 'archive', status: 'running',
+        completedNodes: ['open', 'design', 'plan', 'execute', 'subagent-execute', 'review', 'verify'],
+        enteredNodes: ['open', 'design', 'plan', 'execute', 'subagent-execute', 'review', 'verify', 'archive'],
+      });
+      const singleGuard = path.join(single, '.claude', 'skills', 'flow-comet', 'scripts', 'workflow-guard.mjs');
+      const singleEntry = runCli(singleGuard, ['entry', 'archive'], single, TREE_ENV);
+      assertOut(singleEntry, 'TARGET: ' + CHANGE_ID);
+      assertNotOut(singleEntry, 'CLOSE-OUT: 收尾清单');
+      assertNotOut(singleEntry, 'change-handback.mjs');
+      assertNotOut(singleEntry, 'remove-tree');
+
       // 清理命令：候选与停因同屏（未确认不入删除路径）。
       const prune = runStateIn(tree, ['backup-prune'], { FLOW_COMET_BACKUP_MAX_COUNT: '2' });
       assertExit(prune, 2);
@@ -1623,6 +1707,27 @@ const RAW_ENTRIES = [
       assertTrue(fs.existsSync(claimFile), '入口 marker 应在会话根落盘 claim 文件：' + claimFile);
       const claim = JSON.parse(readText(claimFile));
       assertTrue(claim.platform === 'dsh', 'dsh 桥接调用的 claim.platform 应为 dsh，实际 ' + JSON.stringify(claim.platform));
+
+      // 空闲树（无 state）：普通调用保持直接放行；带入口 claim / 交接 marker 的命令仍须到达守卫落盘。
+      fs.rmSync(path.join(tree, '.flow-comet', 'flow-comet-state.json'));
+      const idleMarkerSession = 'session-idle-dsh';
+      const idlePlain = await call('Bash', { workdir: tree, command: 'git status' });
+      assertTrue(idlePlain.usedNext, '空闲普通命令应保持直接放行：' + idlePlain.reason);
+      const idleClaimRes = await call('Bash', { workdir: tree, command: 'claim ' + CHANGE_ID + ' --root "' + tree + '"' }, 0, idleMarkerSession);
+      assertTrue(idleClaimRes.usedNext, '空闲树带 claim marker 应调用守卫并放行：' + idleClaimRes.reason);
+      const idleClaimFile = claimPathFor(project, idleMarkerSession);
+      assertTrue(fs.existsSync(idleClaimFile), '空闲树带 claim marker 应落盘 claim 文件：' + idleClaimFile);
+      const idleClaimData = JSON.parse(readText(idleClaimFile));
+      assertTrue(idleClaimData.change === CHANGE_ID && idleClaimData.platform === 'dsh' && idleClaimData.phase === 'tree',
+        '空闲树 marker 落盘的 claim 形态不符：' + JSON.stringify(idleClaimData));
+      const idleBegin = await call('Bash', { workdir: tree, command: 'handover begin --root "' + project + '"' }, 0, idleMarkerSession);
+      assertTrue(idleBegin.usedNext, '空闲树带 handover begin marker 应调用守卫并放行：' + idleBegin.reason);
+      assertTrue(fs.existsSync(handoverLockPath(project)), '空闲树 handover begin marker 应落盘交接锁');
+      const idleClaimAfterBegin = JSON.parse(readText(idleClaimFile));
+      assertTrue(idleClaimAfterBegin.phase === 'handover', '空闲树 handover begin 后 claim 相位应切到 handover：' + JSON.stringify(idleClaimAfterBegin));
+      const idleEnd = await call('Bash', { workdir: tree, command: 'handover end --root "' + project + '"' }, 0, idleMarkerSession);
+      assertTrue(idleEnd.usedNext, '空闲树带 handover end marker 应调用守卫并放行：' + idleEnd.reason);
+      assertTrue(!fs.existsSync(handoverLockPath(project)) && !fs.existsSync(idleClaimFile), '空闲树 handover end 应清锁并清 claim');
     },
   },
   {

@@ -130,7 +130,16 @@ function quotePath(value) {
 }
 
 function rerunCommand(args) {
-  return 'node ' + quotePath(SCRIPT_PATH) + ' ' + args.join(' ');
+  const parts = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = String(args[index]);
+    parts.push(arg);
+    if ((arg === '--root' || arg === '--installer') && index + 1 < args.length) {
+      parts.push(quotePath(args[index + 1]));
+      index += 1;
+    }
+  }
+  return 'node ' + quotePath(SCRIPT_PATH) + ' ' + parts.join(' ');
 }
 
 // ---------- 平台与树路径 ----------
@@ -374,7 +383,13 @@ export const defaultProbe = Object.freeze({
     try { fs.accessSync(file); return true; } catch { return false; }
   },
   readText(file) {
-    try { return fs.readFileSync(file, 'utf8'); } catch { return null; }
+    try {
+      return fs.readFileSync(file, 'utf8');
+    } catch (error) {
+      // 缺席只认 ENOENT；其余读失败（权限 / 目录等）必须抛出，由调用方按不可读 fail-closed。
+      if (error && error.code === 'ENOENT') return null;
+      throw error;
+    }
   },
   isDirectory(file) {
     try { return fs.statSync(file).isDirectory(); } catch { return false; }
@@ -457,7 +472,13 @@ function stateFilePath(projectRoot) {
 }
 
 function readStateAt(projectRoot, probe = defaultProbe) {
-  const text = probe.readText(stateFilePath(projectRoot));
+  let text;
+  try {
+    text = probe.readText(stateFilePath(projectRoot));
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return { state: null, unreadable: false };
+    return { state: null, unreadable: true };
+  }
   if (text === null) return { state: null, unreadable: false };
   try {
     const parsed = JSON.parse(text.replace(/^\uFEFF/, ''));
@@ -520,9 +541,17 @@ function existsTest(file) {
   return (probe) => probe.exists(file);
 }
 
+function safeProbeRead(probe, file) {
+  try {
+    return probe.readText(file);
+  } catch {
+    return null;
+  }
+}
+
 function containsTest(file, token) {
   return (probe) => {
-    const text = probe.readText(file);
+    const text = safeProbeRead(probe, file);
     return text !== null && text.includes(token);
   };
 }
@@ -563,7 +592,7 @@ export function installSurfaceChecks(options = {}) {
       id: 'hook',
       kind: 'hook',
       path: loader,
-      test: (probe) => probe.exists(loader) && String(probe.readText(patch) ?? '').includes('dsh-flow-comet-bridge.mjs'),
+      test: (probe) => probe.exists(loader) && String(safeProbeRead(probe, patch) ?? '').includes('dsh-flow-comet-bridge.mjs'),
     });
     const agentsFile = path.join(treeRoot, 'AGENTS.md');
     checks.push({ id: 'rules', kind: 'rules', path: agentsFile, test: containsTest(agentsFile, 'Managed by flow-comet prepare-env') });
@@ -642,6 +671,9 @@ function copySeedIntoTree(options = {}) {
   const snapshotRoot = seedSnapshotDir(treeRoot, changeId);
   const list = options.list ?? { 'only-in': [], 'in-and-back': [] };
   const results = [];
+  // 快照目录本身就是交接的 base 标记：种子清单两列全空（全跟踪项目）时也要留下它，
+  // 否则归档后收尾交接找不到 .seed。空清单同样建目录。
+  fs.mkdirSync(snapshotRoot, { recursive: true });
   for (const column of ['in-and-back', 'only-in']) {
     for (const entry of list[column] ?? []) {
       const segments = String(entry).replace(/\/$/, '').split('/');
@@ -655,16 +687,13 @@ function copySeedIntoTree(options = {}) {
       }
       // 目录条目按「补缺」合并：目标已存在时仍把里面**缺失**的条项补进去（主仓后来新增的 ADR /
       // 记录文件不该因为「目录已存在」就永远进不了树），已存在的文件一律不覆盖。快照是交接合并的
-      // base，建一次就不再动（已存在即跳过）。
+      // base：同样只补缺失项，既有快照字节保持不变（恢复时主仓新增的忽略子文件也要有 base）。
       const destinationExisted = pathExists(destination);
       copyMissingPath(source, destination);
       item.tree = destinationExisted ? 'kept-existing' : 'copied';
-      if (pathExists(snapshot)) {
-        item.snapshot = 'kept-existing';
-      } else {
-        copyMissingPath(source, snapshot);
-        item.snapshot = 'copied';
-      }
+      const snapshotExisted = pathExists(snapshot);
+      copyMissingPath(source, snapshot);
+      item.snapshot = snapshotExisted ? 'kept-existing' : 'copied';
       results.push(item);
     }
   }
@@ -684,9 +713,11 @@ async function writeSeedListFile(projectRoot, list) {
   return readBack.list;
 }
 
-function seedUnconfirmedResult({ projectRoot, changeId, treeRoot, proposal, added, removed, first, file, platform }) {
+function seedUnconfirmedResult({ projectRoot, changeId, treeRoot, proposal, added, removed, first, file, platform, branchPrefix }) {
   const createArgs = ['create', changeId, '--root', projectRoot];
   if (isNonEmptyString(platform)) createArgs.push('--platform', platform);
+  const effectivePrefix = normalizeBranchPrefix(branchPrefix ?? DEFAULT_BRANCH_PREFIX);
+  if (effectivePrefix !== DEFAULT_BRANCH_PREFIX) createArgs.push('--branch-prefix', effectivePrefix);
   createArgs.push('--resume', '--confirm-seed');
   const reseed = rerunCommand(createArgs);
   return {
@@ -762,7 +793,7 @@ async function applySeed(options = {}) {
   if (state.missingList) {
     added = state.firstAdded;
     if (!options.confirm) {
-      return seedUnconfirmedResult({ projectRoot, changeId, treeRoot, proposal: state.proposal, added, removed, first: true, file: state.file, platform: options.platform });
+      return seedUnconfirmedResult({ projectRoot, changeId, treeRoot, proposal: state.proposal, added, removed, first: true, file: state.file, platform: options.platform, branchPrefix: options.branchPrefix });
     }
     list = await writeSeedListFile(projectRoot, state.proposal);
   } else {
@@ -770,7 +801,7 @@ async function applySeed(options = {}) {
     removed = state.diff.removed;
     if (state.diff.changed) {
       if (!options.confirm) {
-        return seedUnconfirmedResult({ projectRoot, changeId, treeRoot, proposal: state.proposal, added, removed, first: false, file: state.file, platform: options.platform });
+        return seedUnconfirmedResult({ projectRoot, changeId, treeRoot, proposal: state.proposal, added, removed, first: false, file: state.file, platform: options.platform, branchPrefix: options.branchPrefix });
       }
       const merged = mergeSeedList(state.existing.list, state.scan.entries);
       list = await writeSeedListFile(projectRoot, merged.list);
@@ -823,7 +854,7 @@ async function previewSeed(options = {}) {
 
 // ---------- 建树：事实收集与执行 ----------
 
-function resolvePlatformForCreate({ projectRoot, platform }) {
+function resolvePlatformForCreate({ projectRoot, platform, probe = defaultProbe }) {
   if (isNonEmptyString(platform)) {
     const name = platform.trim();
     if (!Object.prototype.hasOwnProperty.call(PLATFORM_SKILL_ROOTS, name)) {
@@ -836,7 +867,7 @@ function resolvePlatformForCreate({ projectRoot, platform }) {
     }
     return { ok: true, platform: name };
   }
-  const traces = detectPlatformTraces(projectRoot);
+  const traces = detectPlatformTraces(projectRoot, probe);
   if (traces.length === 1) return { ok: true, platform: traces[0] };
   if (traces.length === 0) {
     return {
@@ -1183,6 +1214,7 @@ export async function createTree(options = {}) {
   const resume = options.resume === true;
   const confirmSeed = options.confirmSeed === true;
   const dryRun = options.dryRun === true;
+  const probe = options.probe ?? defaultProbe;
   const base = {
     status: 'stopped',
     code: null,
@@ -1201,13 +1233,13 @@ export async function createTree(options = {}) {
     seed: null,
     init: null,
   };
-  const platformResult = resolvePlatformForCreate({ projectRoot, platform: options.platform ?? null });
+  const platformResult = resolvePlatformForCreate({ projectRoot, platform: options.platform ?? null, probe });
   if (!platformResult.ok) {
     return { ...base, code: platformResult.code, message: platformResult.message, recovery: platformResult.recovery };
   }
   const platform = platformResult.platform;
   const branchPrefix = normalizeBranchPrefix(options.branchPrefix ?? DEFAULT_BRANCH_PREFIX);
-  const facts = gatherCreateFacts({ projectRoot, changeId, platform, branchPrefix, resume });
+  const facts = gatherCreateFacts({ projectRoot, changeId, platform, branchPrefix, resume, probe });
   const baseBranch = isNonEmptyString(options.base) ? options.base.trim() : facts.defaultBranch;
   const baseRef = baseBranch === null || baseBranch === undefined
     ? null
@@ -1228,7 +1260,7 @@ export async function createTree(options = {}) {
     return { ...result, status: 'stopped', code: plan.code };
   }
   if (dryRun) {
-    const preview = evaluateInstallSurface({ treeRoot: plan.treePath, platform });
+    const preview = evaluateInstallSurface({ treeRoot: plan.treePath, platform, probe });
     return {
       ...result,
       status: 'planned',
@@ -1262,7 +1294,7 @@ export async function createTree(options = {}) {
       init: renderInitCommand({ treeRoot: plan.treePath, platform, changeId, branchPrefix }),
     };
   }
-  const seed = await applySeed({ projectRoot, treeRoot: plan.treePath, changeId, confirm: confirmSeed, platform });
+  const seed = await applySeed({ projectRoot, treeRoot: plan.treePath, changeId, confirm: confirmSeed, platform, branchPrefix });
   if (!seed.ok) {
     return {
       ...result,
@@ -1295,6 +1327,7 @@ export async function removeTree(options = {}) {
   const branch = treeBranchName(branchPrefix, changeId);
   const yes = options.yes === true;
   const force = options.force === true;
+  const probe = options.probe ?? defaultProbe;
   const base = {
     status: 'stopped',
     code: null,
@@ -1321,7 +1354,7 @@ export async function removeTree(options = {}) {
     };
   }
   const treePath = worktree.path;
-  const treeState = readStateAt(treePath);
+  const treeState = readStateAt(treePath, probe);
   if (treeState.unreadable) {
     return {
       ...base,
@@ -1419,7 +1452,7 @@ const USAGE = [
   '  --resume        复用既有树与分支（不重建；安装面齐了就不重装）',
   '  --confirm-seed  确认两列种子清单（首扫写入 / 差异合并）',
   '  --installer     安装器路径（缺省找项目 scripts/prepare-env.mjs 或 node_modules）',
-  '  --dry-run       只给计划与差异，不做任何写',
+  '  --dry-run       只给 create：只输出计划与差异，不做任何写（remove 拒绝该参数）',
   '  --yes           删除树需要显式确认',
   '  --force         树里有本地改动时也删（确认要丢弃）',
   '  --json          机器可读输出',
@@ -1575,6 +1608,10 @@ export async function main(argv = process.argv) {
   if (command === 'remove') {
     if (change === null) {
       console.error('ERROR: remove 需要 change id');
+      return 1;
+    }
+    if (options.dryRun === true) {
+      console.error('ERROR: remove 不支持 --dry-run（--dry-run 只用于 create 的计划预览）——未删除任何东西');
       return 1;
     }
     const result = await removeTree({

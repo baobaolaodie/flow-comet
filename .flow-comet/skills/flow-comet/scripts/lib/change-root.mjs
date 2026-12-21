@@ -472,13 +472,20 @@ function validateClaimRoot(settings, claim, targetChange, context) {
 }
 
 function chooseRoot({ settings, claim, target, entries, claimRootClass, session, context }) {
-  // 承载目标的根 = 证据里承载的根 + claim.root 自身（claim.root 承载目标时它也计入：同一 change 的
-  // 运行中 state 出现在两处即是残留矛盾，判哪一处都是在猜）。
+  // 承载目标的根 = 证据里承载的根 + claim.root 自身 + 会话根（claim.root 承载目标时它也计入；
+  // 无 claim 时会话根是同样被检查过的根，若它也运行着目标 change，与证据里的树同时承载即残留矛盾，
+  // 判哪一处都是在猜）。运行别的 change 或已完成的会话根不计数，树正常操作不受影响。
+  const sessionCarriesTarget = claim === null
+    && target.change !== null
+    && session.classification !== null
+    && session.classification.activeChange === target.change
+    && session.classification.status !== 'completed';
   const carryingRoots = uniqueRoots([
     ...entries.filter((entry) => entry.carriesTarget).map((entry) => entry.root),
     ...(claimRootClass.classification !== null && claimRootClass.classification.rootKind === 'target'
       ? [claimRootClass.classification.root]
       : []),
+    ...(sessionCarriesTarget ? [session.classification.root] : []),
   ], settings.osPlatform);
   // 同一目标 change 的 state 只能有一处「运行中」：两个根都承载它，说明状态/树残留互相矛盾，
   // 判哪一处都是在猜（fail-closed）。

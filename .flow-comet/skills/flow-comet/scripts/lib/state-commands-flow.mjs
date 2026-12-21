@@ -735,7 +735,9 @@ async function readCloseOutJournal({ root, mainRoot, changeName, tree }) {
       if (await fileExists(candidate)) { treeRoots.push(candidate); break; }
     }
   }
-  return readJournal({ treeRoot: treeRoots.length > 0 ? treeRoots[0] : null, mainRoot, change: changeName });
+  const treeRoot = treeRoots.length > 0 ? treeRoots[0] : null;
+  const journalRead = await readJournal({ treeRoot, mainRoot, change: changeName });
+  return { ...journalRead, treeRoot };
 }
 
 // 收尾提示：清单命令 + 删树确认 + 交接进度与编号映射。只打印，不改退出码、不写 state。
@@ -752,8 +754,11 @@ export async function printCloseOutLines(options = {}) {
     const platform = tree.isTree ? tree.platform : detectPlatformTraces(root)[0];
     const journalRead = await readCloseOutJournal({ root, mainRoot, changeName, tree });
     const journalPresent = journalRead.journal !== null || journalRead.problems.length > 0;
+    // 交接与删树只属于有独立工作树的 change：树根本身、树目录仍在或交接日志在场才算有证据；
+    // 普通单检出归档不打印会因无树 / 无 .seed 而必然失败的 handback 与 remove-tree 命令。
+    const hasWorktree = tree.isTree || journalRead.treeRoot !== null || journalPresent;
     const produced = [];
-    if (archiveRoute) {
+    if (archiveRoute && hasWorktree) {
       // 交接在主仓执行：树里的命令跑完就删树，故交接脚本取主仓那份副本（删树后它仍在）。
       const skillRoot = typeof platform === 'string' ? platformSkillRoot(mainRoot, platform) : null;
       const handbackScripts = skillRoot === null ? scriptsDir : path.join(skillRoot, 'scripts');

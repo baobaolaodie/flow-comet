@@ -127,8 +127,12 @@ function collectPowerShellAssignments(command, masked, ignoredText) {
     const line = statement.trim();
     const match = /^\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:'([^']*)'|"([^"]*)")\s*;?$/.exec(line);
     if (!match) return;
-    const value = match[2] !== undefined ? match[2] : match[3];
+    const singleQuoted = match[2] !== undefined;
+    const value = singleQuoted ? match[2] : match[3];
     if (value === '') return;
+    // 双引号在 PowerShell 里会插值 $ 变量/子表达式并解释反引号转义：值已不是字面量，不能当已知路径
+    // 展开（fail-closed：变量保持未解析，由写目标检查按原样拦）。单引号与无插值的双引号仍按字面量。
+    if (!singleQuoted && /[$`]/.test(value)) return;
     const name = match[1].toLowerCase();
     const values = assignments.get(name);
     if (values === undefined) assignments.set(name, [value]);
@@ -1669,12 +1673,19 @@ async function handoverWriteVerdict(context, targetRel) {
   }
   const holder = normalizeSessionId(lockRead.lock && lockRead.lock.sessionId);
   if (holder !== null && context.sessionId !== null && holder === context.sessionId) {
-    // 持有者（valid 或 expired 都算）：共享集放行，并把 TTL 续到 now + 30 分钟。续期失败不改变放行
-    // （归属已确认），但要在输出里留一条事实——TTL 是恢复窗口，静默失败会把它悄悄缩短。
+    // 持有者（valid 或 expired 都算）：共享集放行，并把 TTL 续到 now + 30 分钟。只有续期真正落盘
+    // （touched.ok && touched.refreshed）才放行；锁被接管 / 消失 / 写失败都说明归属已不再可确认，
+    // 续期失败必须停下（fail-closed），不能按持有者放行。
     const touched = await context.handoverLockTouch();
-    if (!touched.ok) {
-      console.error('HANDOVER: 交接锁续期失败（' + touched.problems.map((item) => item.message).join('；')
-        + '）——本次写入按持有者放行');
+    if (!(touched.ok && touched.refreshed)) {
+      const problems = Array.isArray(touched.problems) && touched.problems.length > 0
+        ? touched.problems.map((item) => item.message).join('；')
+        : '交接锁状态 ' + String(touched.state ?? 'unknown') + '（未完成续期）';
+      return {
+        headline: 'BLOCKED: 交接锁续期失败（' + problems + '）——共享文件 "' + targetRel + '" 不能按持有者放行',
+        detail: '恢复: 在 ' + context.root + ' 重新 handover begin 取得锁（或确认当前持有者后 handover end 释放）再写共享文件；不要绕过交接锁写项目级共享文件'
+          + (seedProblem === null ? '' : '；另：' + seedProblem),
+      };
     }
     return { allow: true };
   }

@@ -62,6 +62,7 @@ import {
   REQUIRED_TEMPLATES,
   buildSeedProposal,
   collectInstallWarnings,
+  defaultProbe,
   diffSeedList,
   evaluateInstallSurface,
   isExcludedSeedPath,
@@ -84,6 +85,7 @@ import {
   applyLessonRenumber,
   applyMergePlan,
   backupDirName,
+  buildHandbackPlan,
   buildChecklist,
   createBackup,
   deliveryPlan,
@@ -309,6 +311,22 @@ export const ENTRIES = [
         ],
       });
       assertTrue(dual.ok === false && dual.code === CHANGE_ROOT_CODES.TARGET_ROOT_CONFLICT, '同一目标在两处运行中应停下（判哪处都是猜）');
+      // 只带树内写目标、无 claim：会话根（主仓）与树都跑着同一个目标 change 仍是双根矛盾，
+      // 判定根的重复检测必须把被检查的会话根也算进去，而不是只看证据条目。
+      const dualTreeOnly = resolveChangeRoot({
+        sessionRoot: twin,
+        evidence: [{ kind: 'file-target', path: path.join(twinTree, 'c.md'), write: true }],
+      });
+      assertTrue(dualTreeOnly.ok === false && dualTreeOnly.code === CHANGE_ROOT_CODES.TARGET_ROOT_CONFLICT,
+        '只带树内写目标且会话根也承载同一目标时应判双根冲突: ' + JSON.stringify({ code: dualTreeOnly.code, verdict: dualTreeOnly.verdict }));
+      // 正常树操作不受影响：会话根跑的是别的 change，树里目标 change 单独运行 → 判定根为树。
+      const normalTreeOp = resolveChangeRoot({
+        sessionRoot: main,
+        targetChange: 'tree-ch',
+        evidence: [{ kind: 'file-target', path: path.join(tree, 'src', 'z.mjs'), write: true }],
+      });
+      assertTrue(normalTreeOp.ok === true && normalTreeOp.status === 'running' && normalTreeOp.verdict === 'inside',
+        '会话根跑别的 change 时树内正常操作不应被判冲突: ' + JSON.stringify({ ok: normalTreeOp.ok, code: normalTreeOp.code, verdict: normalTreeOp.verdict }));
 
       const broken = path.join(dir, 'broken');
       writeFile(broken, '.flow-comet/flow-comet-state.json', '{ not json');
@@ -597,6 +615,45 @@ export const ENTRIES = [
       assertOut(codexSingleQuoted, '"decision":"block"');
       assertOut(codexSingleQuoted, '$probe');
       assertNotOut(codexSingleQuoted, maskedOk);
+      // 双引号字面量（无插值/反引号转义）仍按字面量展开并放行白名单目标。
+      const codexDqLiteral = runHook(['before_tool', '--platform', 'codex'], dir, {
+        session_id: 'sess-codex',
+        tool_name: 'Bash',
+        tool_input: {
+          command: '$target = "' + codexSpecs + '"\nNew-Item -Path $target -ItemType File -Value \'x\'',
+        },
+      });
+      assertExit(codexDqLiteral, 0);
+      assertNotOut(codexDqLiteral, '"decision":"block"');
+      // 含 $ 插值的双引号赋值不是字面量：PowerShell 会展开出别的路径，守卫保持变量未解析并按写目标拦。
+      const codexDqInterpolated = runHook(['before_tool', '--platform', 'codex'], dir, {
+        session_id: 'sess-codex',
+        tool_name: 'Bash',
+        tool_input: {
+          command: [
+            "$suffix = '../../src/dq-interpolated.mjs'",
+            '$probe = ".specs/$suffix"',
+            "New-Item -Path $probe -ItemType File -Value 'x'",
+          ].join('\n'),
+        },
+      });
+      assertExit(codexDqInterpolated, 0);
+      assertOut(codexDqInterpolated, '"decision":"block"');
+      assertOut(codexDqInterpolated, '允许范围: .specs/');
+      // 含反引号转义的双引号赋值同样不是字面量（fail-closed）。
+      const codexDqEscaped = runHook(['before_tool', '--platform', 'codex'], dir, {
+        session_id: 'sess-codex',
+        tool_name: 'Bash',
+        tool_input: {
+          command: [
+            '$probe = ".specs/`$suffix"',
+            "New-Item -Path $probe -ItemType File -Value 'x'",
+          ].join('\n'),
+        },
+      });
+      assertExit(codexDqEscaped, 0);
+      assertOut(codexDqEscaped, '"decision":"block"');
+      assertOut(codexDqEscaped, '允许范围: .specs/');
       // `$env:` 一类带冒号的引用不按普通变量匹配：即使 `$env` 被赋值也不改写。
       const codexEnvDrive = runHook(['before_tool', '--platform', 'codex'], dir, {
         session_id: 'sess-codex',
@@ -662,6 +719,52 @@ export const ENTRIES = [
       const bShared = write('sess-b', path.join(dir, 'CONTEXT.md'));
       assertExit(bShared, 0);
       assertOut(bShared, 'workflow-hook-guard-ok');
+      // 持有者命中共享写时锁续期必须真正成功才放行：读到锁后被接管（not-holder）或锁消失（absent）
+      // 都要 fail-closed 拦下，而不是记日志后按持有者放行。
+      const racePreload = path.join(dir, 'handover-race-preload.cjs');
+      writeFile(dir, 'handover-race-preload.cjs', [
+        "const fs = require('fs');",
+        'const originalReadFile = fs.promises.readFile;',
+        'let lockReads = 0;',
+        'fs.promises.readFile = async function (target, ...rest) {',
+        "  if (String(target).endsWith('handover.lock')) {",
+        '    lockReads += 1;',
+        '    if (lockReads === 2) {',
+        "      if (process.env.FLOW_COMET_TEST_HANDOVER_RACE === 'absent') {",
+        "        const error = new Error('ENOENT: no such file or directory');",
+        "        error.code = 'ENOENT';",
+        '        throw error;',
+        '      }',
+        '      const text = await originalReadFile.call(this, target, ...rest);',
+        '      const parsed = JSON.parse(String(text));',
+        "      parsed.sessionId = 'sess-takeover';",
+        '      return JSON.stringify(parsed);',
+        '    }',
+        '  }',
+        '  return originalReadFile.call(this, target, ...rest);',
+        '};',
+        '',
+      ].join('\n'));
+      const raceEnv = (mode) => ({
+        NODE_OPTIONS: '--require ' + JSON.stringify(racePreload.split('\\').join('/')),
+        FLOW_COMET_TEST_HANDOVER_RACE: mode,
+      });
+      const raceWrite = (mode) => runHook(['before_tool'], dir, {
+        session_id: 'sess-b',
+        tool_name: 'Write',
+        tool_input: { file_path: path.join(dir, 'CONTEXT.md') },
+      }, raceEnv(mode));
+      const raceTakeover = raceWrite('takeover');
+      assertExit(raceTakeover, 2);
+      assertOut(raceTakeover, '续期失败');
+      assertOut(raceTakeover, '不能按持有者放行');
+      assertOut(raceTakeover, 'handover begin');
+      assertNotOut(raceTakeover, 'workflow-hook-guard-ok');
+      const raceAbsent = raceWrite('absent');
+      assertExit(raceAbsent, 2);
+      assertOut(raceAbsent, '续期失败');
+      assertOut(raceAbsent, '不能按持有者放行');
+      assertNotOut(raceAbsent, 'workflow-hook-guard-ok');
       // 共享放行只跳过节点白名单这一条判据：非共享目标仍按节点白名单判。
       const bSource = write('sess-b', path.join(dir, 'src', 'z.mjs'));
       assertExit(bSource, 2);
@@ -1058,9 +1161,18 @@ export const ENTRIES = [
 
       // 恢复：复用既有树与分支；树里演化过的记录与快照不被主仓内容覆盖。
       fs.writeFileSync(snapshot, '# CONTEXT\n\n树里演化后的形态。\n', 'utf8');
+      writeFile(repo, 'docs/internal/NEW.md', '主仓后来新增的忽略子文件\n');
       const resumed = await createTree({ ...createOptions, resume: true });
       assertTrue(resumed.status === 'resumed', '已有树应走恢复而不是重建: ' + JSON.stringify({ code: resumed.code, message: resumed.message }));
       assertTrue(fs.readFileSync(snapshot, 'utf8').includes('树里演化后的形态'), '恢复不得覆盖已存在的种子快照');
+      // 恢复时主仓新增的忽略子文件：既补进树，也补进已有快照（保留既有 base 字节）。
+      assertTrue(fs.existsSync(path.join(tree, 'docs', 'internal', 'NEW.md'))
+        && fs.readFileSync(path.join(tree, 'docs', 'internal', 'NEW.md'), 'utf8') === '主仓后来新增的忽略子文件\n',
+      '恢复应把主仓新增的忽略子文件补进树');
+      const snapshotChild = path.join(tree, '.specs', 'demo', '.seed', 'docs', 'internal', 'NEW.md');
+      assertTrue(fs.existsSync(snapshotChild) && fs.readFileSync(snapshotChild, 'utf8') === '主仓后来新增的忽略子文件\n',
+        '恢复应把新增忽略子文件补进已有种子快照（交接 base）');
+      assertTrue(fs.readFileSync(snapshot, 'utf8').includes('树里演化后的形态'), '补缺失快照项不得覆盖既有快照文件');
 
       // 移除守卫：脏树 / 未确认 / change 未跑完 / 状态不符 / 状态读不出，都先停。
       const dirty = await removeTree({ root: repo, change: 'demo', branchPrefix: 'feat/' });
@@ -1077,6 +1189,23 @@ export const ENTRIES = [
       const unreadable = await removeTree({ root: repo, change: 'demo', branchPrefix: 'feat/', force: true, yes: true });
       assertTrue(unreadable.code === 'state-unreadable', '树内 state 读不出应停: ' + unreadable.code);
       writeState(tree, runningState('demo', 'archive', { status: 'completed' }));
+      // 读失败（EACCES 等）不是缺席：state 读不出必须判不可读并让删树 fail-closed 停下。
+      const eaccesProbe = {
+        exists: () => true,
+        isDirectory: () => true,
+        readText: () => {
+          const error = new Error('EACCES: permission denied');
+          error.code = 'EACCES';
+          throw error;
+        },
+      };
+      const unreadableProbe = await removeTree({ root: repo, change: 'demo', branchPrefix: 'feat/', force: true, yes: true, probe: eaccesProbe });
+      assertTrue(unreadableProbe.code === 'state-unreadable', 'state 读取报 EACCES 时应判不可读而不是缺席: ' + unreadableProbe.code);
+      assertTrue(fs.existsSync(tree), 'state 不可读时删树必须 fail-closed，不得删除树');
+      assertTrue(defaultProbe.readText(path.join(repo, '.flow-comet', 'missing-state.json')) === null, 'ENOENT 才按缺席（null）返回');
+      let defaultProbeThrew = false;
+      try { defaultProbe.readText(repo); } catch { defaultProbeThrew = true; }
+      assertTrue(defaultProbeThrew === true, 'defaultProbe.readText 对非 ENOENT 读失败应抛出，交给调用方判不可读');
       const removed = await removeTree({ root: repo, change: 'demo', branchPrefix: 'feat/', force: true, yes: true });
       assertTrue(removed.status === 'removed', '确认后应删树: ' + JSON.stringify({ code: removed.code, message: removed.message }));
       assertTrue(!fs.existsSync(tree), '树目录应已删除');
@@ -1202,6 +1331,49 @@ export const ENTRIES = [
       assertTrue(partial.status === 'stopped' && partial.code === 'install-surface-incomplete', '主仓已装面不完整应停 install-surface-incomplete: ' + partial.code);
       assertTrue((partial.install?.missing ?? []).some((item) => item.id === 'hook') && (partial.install?.missing ?? []).some((item) => item.id === 'rules'), '缺项应点名 hook 与 rules: ' + JSON.stringify((partial.install?.missing ?? []).map((item) => item.id)));
       assertTrue((partial.recovery ?? []).some((line) => line.includes('fcomet init')) && (partial.recovery ?? []).some((line) => line.includes('--installer')), '不完整停因恢复指引应给出 fcomet init 与 --installer');
+
+      // 全跟踪项目（种子两列全空）：建树仍创建 .seed 目录，收尾交接预检能找到 base。
+      const trackedRepo = path.join(dir, 'tracked-seed-repo');
+      fs.mkdirSync(trackedRepo, { recursive: true });
+      assertTrue(git(['init'], trackedRepo).status === 0, '全跟踪夹具仓库应能初始化');
+      git(['symbolic-ref', 'HEAD', 'refs/heads/dev'], trackedRepo);
+      writeFile(trackedRepo, '.gitignore', '.flow-comet/\n.claude/\n');
+      writeFile(trackedRepo, 'README.md', '# 全跟踪项目\n');
+      writeFile(trackedRepo, '.specs/CONTEXT.md', '# CONTEXT\n\n全跟踪。\n');
+      assertTrue(git(['add', '.gitignore', 'README.md', '.specs/CONTEXT.md'], trackedRepo).status === 0, '全跟踪夹具应能暂存');
+      assertTrue(git(['-c', 'user.email=fixture@example.com', '-c', 'user.name=fixture', 'commit', '-m', 'tracked base'], trackedRepo).status === 0, '全跟踪夹具应能提交');
+      const trackedCreated = await createTree({ root: trackedRepo, change: 'tracked-demo', platform: 'claude-code', branchPrefix: 'feat/', installer, confirmSeed: true });
+      assertTrue(trackedCreated.status === 'created', '全跟踪项目建树应成功: ' + JSON.stringify({ code: trackedCreated.code, message: trackedCreated.message }));
+      assertTrue((trackedCreated.seed?.list?.['only-in']?.length ?? -1) === 0 && (trackedCreated.seed?.list?.['in-and-back']?.length ?? -1) === 0, '全跟踪项目种子两列应为空');
+      const trackedTree = path.join(trackedRepo, '.claude', 'worktrees', 'tracked-demo');
+      const trackedSeedDir = path.join(trackedTree, '.specs', 'tracked-demo', '.seed');
+      assertTrue(fs.existsSync(trackedSeedDir) && fs.statSync(trackedSeedDir).isDirectory(), '空种子清单也必须创建 .seed 快照目录');
+      writeFile(trackedTree, '.specs/archive/2026-12-14-tracked-demo/KNOWN-ISSUES.md', '# KNOWN-ISSUES\n\n- 无\n');
+      writeState(trackedTree, runningState('tracked-demo', 'archive', { status: 'completed' }));
+      let trackedPlanError = null;
+      try { await buildHandbackPlan({ root: trackedRepo, change: 'tracked-demo', branchPrefix: 'feat/' }); } catch (error) { trackedPlanError = error; }
+      assertTrue(trackedPlanError === null, '空种子快照应通过收尾交接预检（不停 seed-missing）: ' + String(trackedPlanError && trackedPlanError.message));
+
+      // 自定义分支前缀 + 含空白的根：未确认种子的恢复命令必须带回有效前缀并引用含空格路径。
+      const spacedRepo = path.join(dir, 'spaced seed repo');
+      fs.mkdirSync(spacedRepo, { recursive: true });
+      assertTrue(git(['init'], spacedRepo).status === 0, '含空格路径仓库应能初始化');
+      git(['symbolic-ref', 'HEAD', 'refs/heads/dev'], spacedRepo);
+      writeFile(spacedRepo, '.gitignore', '.flow-comet/\n.claude/\ndocs/internal/\n');
+      writeFile(spacedRepo, 'README.md', '# 含空格根\n');
+      writeFile(spacedRepo, 'docs/internal/note.md', '忽略记录\n');
+      assertTrue(git(['add', '.gitignore', 'README.md'], spacedRepo).status === 0, '含空格夹具应能暂存');
+      assertTrue(git(['-c', 'user.email=fixture@example.com', '-c', 'user.name=fixture', 'commit', '-m', 'spaced base'], spacedRepo).status === 0, '含空格夹具应能提交');
+      const unconfirmedPrefix = await createTree({ root: spacedRepo, change: 'prefix-demo', platform: 'claude-code', branchPrefix: 'feat/', installer, confirmSeed: false });
+      assertTrue(unconfirmedPrefix.code === 'seed-unconfirmed', '缺确认时应停 seed-unconfirmed: ' + unconfirmedPrefix.code);
+      const prefixRecovery = (unconfirmedPrefix.recovery ?? []).join('\n');
+      assertTrue(prefixRecovery.includes('--branch-prefix feat/'), '恢复命令应带回有效分支前缀: ' + prefixRecovery);
+      assertTrue(prefixRecovery.includes('--root "' + spacedRepo + '"'), '恢复命令应引用含空格的根路径: ' + prefixRecovery);
+      assertTrue(prefixRecovery.includes('--resume') && prefixRecovery.includes('--confirm-seed'), '恢复命令应保留确认种子参数');
+      const unconfirmedDefault = await createTree({ root: spacedRepo, change: 'default-demo', platform: 'claude-code', installer, confirmSeed: false });
+      assertTrue(unconfirmedDefault.code === 'seed-unconfirmed', '缺省前缀缺确认也应停 seed-unconfirmed');
+      const defaultRecovery = (unconfirmedDefault.recovery ?? []).join('\n');
+      assertTrue(!defaultRecovery.includes('--branch-prefix'), '缺省前缀的恢复命令保持原样（不追加 --branch-prefix）: ' + defaultRecovery);
     },
   },
 
@@ -2154,6 +2326,21 @@ export const ENTRIES = [
       }
       const entryArchiveAgain = runGuard(['entry', 'archive'], tree, { ...treeEnv, FLOW_COMET_BACKUP_MAX_COUNT: '1' });
       assertTrue(entryArchiveAgain.status === entryArchive.status, '提示面的事实不得改变入口门禁的退出码');
+
+      // 普通单检出归档：没有独立工作树证据，不打印会因无树 / 无 .seed 必然失败的 handback 与 remove-tree 命令。
+      const single = path.join(dir, 'single-checkout');
+      fs.mkdirSync(single, { recursive: true });
+      writeFile(single, 'reference/workflow-protocol.json', fs.readFileSync(BUILTIN_PROTOCOL_SOURCE, 'utf8'));
+      installSurface(single);
+      writeState(single, runningState('main-ch', 'archive', {
+        completedNodes: ['open', 'design', 'plan', 'execute', 'subagent-execute', 'review', 'verify'],
+        enteredNodes: ['open', 'design', 'plan', 'execute', 'subagent-execute', 'review', 'verify', 'archive'],
+      }));
+      const singleEntry = runGuard(['entry', 'archive'], single);
+      assertTrue(singleEntry.output.includes('TARGET: main-ch'), '单检出归档入口应先打印根提示: ' + singleEntry.output.slice(0, 300));
+      assertNotOut(singleEntry, 'CLOSE-OUT: 收尾清单');
+      assertNotOut(singleEntry, 'change-handback.mjs');
+      assertNotOut(singleEntry, 'remove-tree');
     },
   },
   // ---------- 备份删除面：默认只列候选、确认后才删、交接期间一律不删 ----------
@@ -2251,12 +2438,19 @@ export const ENTRIES = [
         enteredNodes: ['archive'],
         branchMode: true,
       });
-      const entryNoGit = runGuard(['entry', 'archive'], dir, { PATH: path.dirname(process.execPath) });
-      assertExit(entryNoGit, 0);
-      assertOut(entryNoGit, 'WARN: 归档分支校验跳过——无法读取当前分支');
-      assertOut(entryNoGit, 'ENOENT');
-      assertOut(entryNoGit, '请在会话外核对当前分支为 change/ch');
-      assertOut(entryNoGit, 'ENTRY OK: archive');
+      // 空目录作 PATH：即使 node 与 git 装在同一目录（如 /usr/bin）也确保找不到 git。
+      const noGitBin = path.join(dir, 'no-git-bin');
+      fs.mkdirSync(noGitBin, { recursive: true });
+      try {
+        const entryNoGit = runGuard(['entry', 'archive'], dir, { PATH: noGitBin });
+        assertExit(entryNoGit, 0);
+        assertOut(entryNoGit, 'WARN: 归档分支校验跳过——无法读取当前分支');
+        assertOut(entryNoGit, 'ENOENT');
+        assertOut(entryNoGit, '请在会话外核对当前分支为 change/ch');
+        assertOut(entryNoGit, 'ENTRY OK: archive');
+      } finally {
+        fs.rmSync(noGitBin, { recursive: true, force: true });
+      }
       // 受限沙箱（Windows ACL 令牌下 libuv 管道 stdio 被拒 EPERM）→ 文件型 stdio 回退：输出与普通调用一致。
       const repo = path.join(dir, 'git-capture');
       fs.mkdirSync(repo, { recursive: true });
