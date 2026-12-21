@@ -2369,7 +2369,7 @@ function printRemoved(result) {
   console.log('REMOVED: ' + result.changeId);
   console.log('TREE: ' + String(result.treePath) + '（目录已删）');
   console.log('BRANCH: ' + String(result.branch) + '（保留：' + String(result.branchKept) + '）');
-  console.log('NEXT: 分支与提交仍在；交付走 PR（按项目贡献约定）');
+  console.log('NEXT: 分支与提交仍在；按用户确认的交付方式交付（push / PR / 分支合并）');
 }
 
 export async function main(argv = process.argv) {
