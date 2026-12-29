@@ -45,6 +45,21 @@
 
 会话自己干哪个 change 记在 **claim** 里——`.flow-comet/claims/` 下一份按会话命名的小文件；交接则在项目根取一把**锁**，免得另一个会话的写被当成交接方的写。两者都不是针对 change 的互斥：claim 只点名会话的目标，锁只在交接期间存在。
 
+## 备份
+
+每份备份都是 `.specs/backups/<name>/` 下的完整快照目录，内含被备份的文件与 `CHECKSUMS.txt` 清单。两条命令可以安全检查与还原它；两者都不切换分支、不改活项目，也不写状态。
+
+`workflow-state.mjs backup-verify <backup-name-or-dir> [--root <dir>] [--json]` 严格只读地校验一份备份。参数按根解析后已是目录时按显式备份目录处理；否则按备份名解析到 `<root>/.specs/backups/<name>`——两处都不是目录即校验失败。`CHECKSUMS.txt` 必须作为普通文件在场且非空；每行必须是 `<64 个小写十六进制字符>  <POSIX 相对路径>`（两个空格），不得有重复条目，相对路径不得是绝对路径、带盘符、含反斜杠，或含空段 / `.` / `..`；列出的每条路径都必须作为普通文件存在（目录或符号链接不算），SHA-256 复算必须一致，且备份目录里除 `CHECKSUMS.txt` 外不得有清单外的普通文件。任何一项失败都会令校验失败并列出问题。退出码：成功 0；校验失败（含备份无法解析）2；用法错误或意外错误 1。`--json` 对成功与 exit 2 结果都打印单个对象 `{ok, backup, rows, problems}`（`rows` 列出它读取的清单行 `{rel, sha256}`，`problems` 列出失败项）；用法错误（exit 1）不保证输出 JSON。
+
+`workflow-state.mjs backup-restore <backup-name-or-dir> --target <dir> [--root <dir>] [--yes] [--json]` 把备份还原到一个尚不存在的目标路径。`--root` 缺省取命令解析到的 change 根，`<backup-name-or-dir>` 与 `--target` 都按该根解析。命令按顺序执行：先对备份跑同一套严格校验（失败 exit 2）；再用 `lstat` 检查目标——已存在的文件、目录（含空目录）、符号链接或断链一律拒绝、exit 2 且不写入任何东西；目标父目录必须已存在（缺失 exit 2，且不创建任何目录或路径）；缺少 `--yes` 时停在 exit 2，只列出计划与目标、什么都不创建。带 `--yes` 时，命令把完整快照复制到目标同父级的 staging 目录，对 staging 副本跑同一套严格校验，再原子 rename 到不存在的目标。任何一步失败都会清理 staging，目标不会出现；活项目、分支与状态始终不被修改，还原出的文件由你按备份里的 `README.txt` 自行取用。退出码：成功 0；所有拒绝或确认停止 2（找不到备份、校验失败、目标已存在、父目录缺失、缺 `--yes`、staging 复算失败）；用法错误或意外 I/O 错误 1。`--json` 对成功与 exit 2 结果都打印单个对象 `{ok, backup, target, files, problems}`（`files` 列出还原出的文件）；用法错误（exit 1）不保证输出 JSON。
+
+两条命令拒绝时，报文会点名原因与恢复步骤（核对备份与清单后重跑；在已存在的父目录下换一个尚不存在的目标；核对计划后加 `--yes`）。还原被设计成沙盒副本而不是原地回滚，是有意为之：它不会静默覆盖活项目，也不会切换分支。
+
+```bash
+node <skills>/flow-comet/scripts/workflow-state.mjs backup-verify <backup-name> --json
+node <skills>/flow-comet/scripts/workflow-state.mjs backup-restore <backup-name> --target <new-dir> --yes
+```
+
 ## 驱动一个节点
 
 每个节点都是同一条生命周期：守卫记录进入 → 你加载该节点技能 → 声明 → 干活 → 记录节点证据 → 守卫校验出口：
@@ -62,7 +77,7 @@ node <skills>/flow-comet/scripts/workflow-guard.mjs exit <node> --apply         
 |---|---|
 | `workflow-guard.mjs` | `entry` / `exit` —— 门禁。出口校验该节点的工件、段、声明，并在 `verify` 时**真跑**测试命令 |
 | `workflow-guard.mjs exit <节点> --preflight` | 结构预检：该节点出口里只读的结构性部分——该节点声明的工件、摘要关键段、摘要与入口文档（在场时）的模板骨架，外加仅 `plan` 生效的任务字段——只报结构问题、不推进任何状态；完整 `exit`（不带 `--apply`）仍是全链预演；在 `archive` 上，同一条只读命令就是搬目录之前对遗留清单的把关 |
-| `workflow-state.mjs` | `init`、`status`、`next`、`select`、`record`、`verify-fail`、`advance`、`execution-mode`、`config`、`skill-load`、`bridge-check`、`reenter`、`replan`、`explain` —— 状态机与记账 |
+| `workflow-state.mjs` | `init`、`status`、`next`、`select`、`record`、`verify-fail`、`advance`、`execution-mode`、`config`、`skill-load`、`bridge-check`、`reenter`、`replan`、`explain`、`backup-prune`、`backup-verify`、`backup-restore` —— 状态机与记账 |
 
 `skill-load` 要带上入口打印的那两条指针。`--prompt <flow-kit/prompts/…>` 指向该节点的协议文件——只能是它自己的那几份，否则入口拒绝这条声明；`--templates <DOC.md,...>` 以逗号分隔的完整清单声明该节点的模板，每次声明各写一遍。清单必须与该节点完全一致：缺失、多写或错名一律被拒绝。`verify` 与 `archive` 没有模板，不传 `--templates`；自定义协议按协议自己声明的 `templates` 走。声明还要覆盖整个节点而不是抽样：出口处，该节点该读的每份协议文件与协议要求它的每个技能都必须由该节点的标记声明过——一条 `skill-load` 可以带多个 `--prompt`——缺项会被拒绝并逐项点名。
 

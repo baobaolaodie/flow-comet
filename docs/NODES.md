@@ -602,8 +602,8 @@ archive closes out a completed change: it nominates reusable experience into the
 #### What the agent does
 
 - Declares first, then acts: only after the integration protocol is loaded and the declaration written does it scan the summaries, nominate lessons and write them into the lessons book.
-- Compiles the leftover list: one entry per deferred finding or accepted limitation, each carrying its source, why it is deferred, where it may surface again and what happens next; a known limitation names one of four categories and your acceptance for it, and with nothing left over the list says so in one of the two documented lines.
-- Judges the list before the move: runs `exit archive --preflight` while the list still sits in the change's own directory, which refuses a missing, empty, badly shaped or untraceable list; passing it, every entry is shown with its source and follow-up and the move waits for the user's confirmation — a list changed after that is judged again before anything moves.
+- Compiles the leftover list: one entry per deferred finding or accepted limitation, each carrying its source, why it is deferred, where it may surface again and what happens next; a known limitation names one of four categories and uses one of the two canonical source forms — pending or a user ruling with a non-empty reason and a verifiable provenance (the user's own words with a real date, or a confirmation record with a non-empty reference or path) — and with nothing left over the list says so in one of the two documented lines.
+- Judges the list before the move: runs `exit archive --preflight` while the list still sits in the change's own directory, which refuses a missing, empty, badly shaped or untraceable list and any known-limitation source line outside the two canonical forms; a list whose known-limitation entries are all valid pending entries passes and every pending item is listed for the user to rule on. After the user rules, the pending entries are rewritten to the resolved canonical form with their provenance and the preflight is rerun before moving; passing it, every entry is shown with its source and follow-up and the move waits for the user's confirmation — a list changed after that is judged again before anything moves.
 - Records the evidence: the archive evidence is recorded, the last evidence action before the move, and both the record and the leftover list must be in place before the directory moves.
 - Moves the directory: after the preflight passes and the user has confirmed, the change directory moves into the archive area with the archive date as its prefix; this is the node's only irreversible action.
 - Registers the changelog: inserts this change's entry at the top of the project changelog in reverse date order, with a summary, the links and the new lesson numbers; the project's existing format wins, and old entries are not re-sorted for uniformity.
@@ -620,7 +620,7 @@ archive closes out a completed change: it nominates reusable experience into the
 #### Exit checks
 
 - The archive directory is present and the active directory is gone; the leftover list sits in the archive directory with the artifacts.
-- The leftover list is judged from the archive as well: the exit refuses the same shapes and sources the preflight refused, and when that check fails only this change's own archived list may be edited before the exit is re-run.
+- The leftover list is judged from the archive as well: the exit refuses the same shapes and sources the preflight refused and requires every pending known-limitation item to be cleared with a valid provenance; when that check fails only this change's own archived list may be edited before the exit is re-run.
 - The lessons nomination record matches the number of summaries; the lessons-book entries are well formed.
 - The changelog has a new entry with its table rows in reverse date order; when this change's identifier is missing it only hints at the registration and does not change the exit code.
 - The move is a precondition of the exit: with no archive directory in place, the artifact gate blocks outright.
@@ -628,7 +628,7 @@ archive closes out a completed change: it nominates reusable experience into the
 
 #### Decisions and the next node
 
-- User decisions: archiving is irreversible (confirmation required), whether each leftover is accepted as a known limitation and under which category, and whether the branch merge and the PR are carried out; each escalated finding's outcome is settled one node earlier, at the review exit.
+- User decisions: archiving is irreversible (confirmation required), whether each leftover is accepted as a known limitation under which category — the ruling and its provenance go on the source line in one of the two canonical forms — and whether the branch merge and the PR are carried out; each escalated finding's outcome is settled one node earlier, at the review exit.
 - Next: there is no next node — the change completes here. The handover after archive is carried out by the executor from the skill text, checked by no gate and with no change to the fact that the change is archived; the list it reads was judged before the move and re-checked after it.
 - Controlled re-entry is the only edge back: the entry condition is that the move has not happened, the change is not complete and the user has explicitly authorised it; a moved or completed change can only go to manual handling or a new change.
 
