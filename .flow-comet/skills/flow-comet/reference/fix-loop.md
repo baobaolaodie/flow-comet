@@ -26,12 +26,12 @@ review / verify 发现缺陷后的修复必须回到 `execute` 节点生命周�
 
 归档已 entry 但归档移动尚未发生（`.specs/<change-id>/` 仍在原位、`status !== 'completed'`）时，review / verify / 执行阶段发现的新缺陷**不得**在归档阶段就地修完——由用户显式授权把工作归属退回既有生命周期，再按常规修复回路完成；重复调用同一目标为空操作。
 
-- **何时用与目标白名单**：`currentNode` 停在 `archive`、`.specs/<change-id>/` 仍在原位（归档移动尚未发生）、`status !== 'completed'`，且存在必须回到既有生命周期才能完成的修复；目标限 `execute` / `subagent-execute` / `review` / `verify` 之一。
+- **何时用与目标白名单**：`currentNode` 停在 `archive`、`.specs/<change-id>/` 仍在原位（归档移动尚未发生）、`status !== 'completed'`，且存在必须回到既有生命周期才能完成的修复；目标限 `execute` / `subagent-execute` / `review` / `verify` 之一；目标越界一律 BLOCKED 且 state 字节零改写。
 - **命令**：`node .claude/skills/flow-comet/scripts/workflow-state.mjs reenter <target> --authorized-by <source> --reason <text> [--continue-round <n>]`。
-- **授权**：每次调用都需要用户显式授权——命令面 `--authorized-by` 记录授权来源、`--reason` 说明原因（原因随审计记录一并落盘）；引擎把授权留痕写入目标节点的嵌套证据（`state.evidence.<target>.reentryAuthorization`），缺授权或形态不合法一律 BLOCKED 且 state 字节零改写，授权不可由执行者自决（授权是声明式信任边界：`state` 只走脚本通道留痕，hook 拦工具不拦脚本，引擎按声明处理）。
+- **授权**：每次调用都需要用户显式授权——命令面 `--authorized-by` 记录授权来源、`--reason` 说明原因（原因随审计记录一并落盘）；引擎把授权留痕写入目标节点的嵌套证据（`state.evidence.<target>.reentryAuthorization`），缺授权、目标越界或形态不合法一律 BLOCKED 且 state 字节零改写，授权不可由执行者自决（授权是声明式信任边界：`state` 只走脚本通道留痕，hook 拦工具不拦脚本，引擎按声明处理）。
 - **上限与显式续轮**：每 change 最多 3 轮；第 4 次 BLOCKED 并给出「继续 / 停止」人工裁决指引。人工裁决「继续」须追加 `--continue-round <n>`（正整数，且 n ≥ 已用轮次 + 1）作显式续轮授权：满足则放行并计入下一轮、审计行打印 `第 n 轮（显式授权续轮，上限 3）`；未到上限即传该参数、或轮次不足一律 BLOCKED 且零改写。轮次与审计事件记入 `state.history`（事件类型 `reentry-applied`，含 `reason`；续轮时附 `continuationAuthorized: true`），成功输出 `REENTRY: archive → <target>（授权源 <source>；第 n/3 轮；备份 <file>）` 与 `REASON: <text>` 两行。
 - **备份与指纹**：转移前自动落 state 快照 `.specs/<change-id>/.reentry-backups/<UTC ISO>-pre-<target>.json`（时间戳中的 `:` 替换为 `-`），并记录 sha256 指纹，供审查核验与手工回滚。
 - **写权限顺序（先转移后写 TASK）**：命令成功后再写修复内容——archive 阶段 hook 对 change 目录只放行 `KNOWN-ISSUES.md` 这一个精确文件（另有 `.specs/archive/`、`.specs/CHANGELOG.md`、`.specs/LESSONS.md`、`STATE.md`），TASK.md 的修复任务写入不在放行面内；顺序固定为：先跑 `reenter` 完成转移（写入权限随即跟随目标节点），再在目标节点权限内追加 Fix 任务 / 修改工件——不要试图在 archive 阶段先写 TASK.md。若重入成功后追加任务失败，用 `next` / `status` 核对归属。
 - **三态审计行与门禁边界**：成功审计行为 `REENTRY: archive → <target>（授权源 <source>；第 n/3 轮；备份 <file>）` 与 `REASON: <text>`（续轮审计行为 `第 n 轮（显式授权续轮，上限 3）`），与 Fix 回炉的 `FIX-BATCH` 行、正常多趟收尾的 `RETURN` 行三态可区分。重入只改工作归属——不写任何闭合标记、不跳过目标节点入口 / 出口与源节点出口门禁；重入后并行任务的委托证据、`write_files` 边界与 Return Contract 校验与常规流程完全一致。
-- **已移动 / 已合并**：归档移动已发生（`.specs/archive/<日期>-<change-id>/`）或 change 已 `completed` / 已合并时，受控重入不适用（BLOCKED；不承诺把文件搬回原位），须走人工处置或另开 change / hotfix，并在遗留清单里登记指针；不得静默跳过。
+- **已移动 / 已合并**：归档移动已发生（`.specs/archive/<日期>-<change-id>/`）或 change 已 `completed` / 已合并时，受控重入不适用（BLOCKED 且 state 字节零改写；不承诺把文件搬回原位），须走人工处置或另开 change / hotfix，并在遗留清单里登记指针；不得静默跳过。
 - **空操作**：重复调用同一目标为空操作（输出 `REENTRY: 空操作——…`，不备份、不计数、不改写 state），不会静默跳过。

@@ -69,7 +69,7 @@ Division of labor (pass-based collaboration): this node handles parallel delegat
 
 ### 多根与工作树（目标根、委派 workdir、共享集）
 
-目标根 = 含该 change state 的那个根（主仓或树）。**多根与工作树规则以入口册「入口三分支与工作树」为唯一权威**：绝对路径 + 目标根、委派 `workdir` = 目标根（树根）与子代理用绝对路径读写、树里跑用**树内引擎副本** + 树内协议（fail-closed 条件）、原生子代理不自动建树、`write_files` 互斥是并行趟硬前置（含 gitignored 面、测试文件与各自的 SUMMARY；重叠即拆趟或转串行）、共享文件集只服务交接（不扩节点白名单；`STATE` / `ROADMAP` 写入分工见归档册交接段）以及「子代理写「别的根」的 state / 协议 / claim / 锁不在最小保护集」的覆盖链（`write_files` 声明 + handoff result 提交子集 + 零提交资格 `noCommit` + review / verify 后校验；**不加第二层物理防线**）均以该节为准，本册不复述；委派时按该节逐条执行。
+目标根 = 含该 change state 的那个根（主仓或树）。**多根与工作树规则以入口册「入口三分支与工作树」为唯一权威**：绝对路径 + 目标根、委派 `workdir` = 目标根（树根）与子代理用绝对路径读写、树里跑用**树内引擎副本** + 树内协议（fail-closed 条件）、原生子代理不自动建树、`write_files` 互斥是并行趟硬前置（含 gitignored 面、测试文件与各自的 SUMMARY；重叠即拆趟或转串行）、共享文件集只服务交接（不扩节点白名单；`STATE` / `ROADMAP` 写入分工见归档册交接段）以及「子代理写「别的根」的 state / 协议 / claim / 锁不在最小保护集」的覆盖链（`write_files` 声明 + handoff result 提交子集 + 零提交资格 `noCommit` + review / verify 后校验）均以该节为准，本册不复述；**不加第二层物理防线**，与进程内工具直写的边界同族，如实记录、不声称机械保证。委派时按该节逐条执行。
 
 ### 提交面 pathspec 纪律（要点 · 全文见 `../flow-comet/reference/commit-discipline.md`）
 
