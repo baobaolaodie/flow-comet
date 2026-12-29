@@ -29,7 +29,7 @@ This node performs a structured multi-round review of the implemented change, ch
 
 guard 校验见 workflow-guard.mjs 的 review 出口门禁（发现区处置标记 / 发现位置 / 延期裁决（任何严重度）/ Minor 判定理由行 / 模板骨架）与模板骨架派生（段标题 / 段序 / 首部字段 / 增量段位置）；「填得好不好」由 review 自身把关。
 
-> **模板权威**：本节点产出工件的段形 = **上游模板 + 本仓登记的增量段**——唯一权威 = `flow-kit/templates/**`（段与正文），条件段 / 结构子段 / 增量段与指纹由 `../flow-comet/reference/artifact-templates.json` 登记；`.specs/archive/**` 是历史证据、**不是模板来源**——不得以「上一轮就是这么写的」对齐段形。
+> **模板权威**：本节点产出工件的段形 = 上游模板 + 本仓登记的增量段；唯一权威：`flow-kit/templates/**`（段与正文），条件段 / 结构子段 / 增量段与指纹见 `../flow-comet/reference/artifact-templates.json`。
 
 加载顺序：先读 `READ PROMPT:`（`6-review`、`5-test`），再读 `READ TEMPLATE:`（`REVIEW`、`TEST`）。
 

@@ -25,7 +25,7 @@ In subagent mode (default) this node is a coordinator: it does not write impleme
 
 guard 校验见 workflow-guard.mjs 的 execute 出口门禁（必填段 + 6 维自查实质内容 + 自检方法声明三值 + LESSONS 扫描段与命中核对）与模板骨架派生（段标题 / 段序 / 首部字段 / 增量段位置）；「填得好不好」由 review 把关。
 
-> **模板权威**：本节点产出工件的段形 = **上游模板 + 本仓登记的增量段**——唯一权威 = `flow-kit/templates/**`（段与正文），条件段 / 结构子段 / 增量段与指纹由 `../flow-comet/reference/artifact-templates.json` 登记；`.specs/archive/**` 是历史证据、**不是模板来源**——不得以「上一轮就是这么写的」对齐段形。
+> **模板权威**：本节点产出工件的段形 = 上游模板 + 本仓登记的增量段；唯一权威：`flow-kit/templates/**`（段与正文），条件段 / 结构子段 / 增量段与指纹见 `../flow-comet/reference/artifact-templates.json`。
 
 加载顺序：先读 `READ PROMPT:`（`4-dev`），再读 `READ TEMPLATE:`（`SUMMARY`）。
 
@@ -40,12 +40,7 @@ guard 校验见 workflow-guard.mjs 的 execute 出口门禁（必填段 + 6 维�
 
 ### 多根与工作树（命令 cwd、树根、共享集）
 
-change 的 state、工件与代码可能在**主仓**，也可能在一棵 **change 树**里。执行者不靠 cwd 猜根：
-
-- **绝对路径 + 目标根**：命令与写入一律用绝对路径（目标根 / 树根）；`--root`、委派 `workdir`、命令内绝对路径是根证据，会话根只作兜底。树里跑就用**树内引擎副本 + 树内协议**，命令 cwd = 树根；「主仓引擎 + 主仓协议 + 树的 runRoot」会因协议不在根内 fail-closed。委派时 prompt 写明 `workdir` = 目标根（树根），并要求子代理用绝对路径读写——原生子代理不自动建树。
-- **`write_files` 互斥是并行趟的硬前置**：同一趟里任意两个 pending 任务的 `write_files` 不得重叠（含 gitignored 面与测试文件）；重叠就改分趟或转串行。「反正不同子代理」不是放行理由。
-- **共享文件集只服务交接**：交接期守卫只对**共享文件集**放行（清单与边界以入口册「入口三分支与工作树」为单一来源，本文不复述）。它是**守卫的交接模式**，不扩节点白名单：执行期写项目级文件仍按本节点白名单判定。`STATE` / `ROADMAP` 的写入分工见归档册的交接段（由 agent 写，交接脚本不合并这两份）。
-- **不加第二层物理防线**：子代理写「别的根」的 state / 协议 / claim / 锁不在守卫的最小保护集（只保护当前判定根）。这条边界由 `write_files` 声明 + handoff 提交子集 + 零提交资格（`noCommit`）+ review / verify 后校验覆盖——**不要**为此再加一层拦截。
+change 的 state、工件与代码可能在**主仓**，也可能在一棵 **change 树**里。**多根与工作树规则以入口册「入口三分支与工作树」为唯一权威**：绝对路径 + 目标根、`--root` / 委派 `workdir` / 命令内绝对路径作为根证据、会话根只作兜底、树内跑用**树内引擎副本** + 树内协议与 fail-closed 条件、原生子代理不自动建树、`write_files` 互斥是并行趟硬前置（含 gitignored 面与测试文件，重叠改分趟或转串行）、共享文件集只服务交接（**不扩节点白名单**；`STATE` / `ROADMAP` 写入分工见归档册交接段）以及「不加第二层物理防线」的覆盖链（含 `noCommit` 零提交资格）均以该节为准，本册不复述；执行与委托时按该节逐条执行。
 
 ### 节点视图三字段（currentNode / stateCurrentNode / routeNode）
 

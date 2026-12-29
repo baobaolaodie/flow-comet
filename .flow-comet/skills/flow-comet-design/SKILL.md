@@ -30,7 +30,7 @@ Responsibility: 技术栈选型 + ADR + 数据流。生成 DESIGN.md(轻量流�
 
 guard 校验见 workflow-guard.mjs 的出口门禁与模板骨架派生（条件段 / 结构子段 / 增量段的位置与必填性来自 `../flow-comet/reference/artifact-templates.json` 登记）；「填得好不好」由 review 把关。
 
-> **模板权威**：本节点产出工件的段形 = **上游模板 + 本仓登记的增量段**——唯一权威 = `flow-kit/templates/**`（段与正文），条件段 / 结构子段 / 增量段与指纹由 `../flow-comet/reference/artifact-templates.json` 登记；`.specs/archive/**` 是历史证据、**不是模板来源**——不得以「上一轮就是这么写的」对齐段形。
+> **模板权威**：本节点产出工件的段形 = 上游模板 + 本仓登记的增量段；唯一权威：`flow-kit/templates/**`（段与正文），条件段 / 结构子段 / 增量段与指纹见 `../flow-comet/reference/artifact-templates.json`。
 
 加载顺序：先读 `READ PROMPT:`（`2-design`；前端另加 `2a-ui-design`），再读 `READ TEMPLATE:`（`DESIGN`；前端另加 `UI-DESIGN`，可选）。
 

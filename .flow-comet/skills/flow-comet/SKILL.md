@@ -63,6 +63,8 @@ node "<树>/.claude/skills/flow-comet/scripts/workflow-state.mjs" init <change-i
 - **`init --branch-prefix` 与建树前缀同源**：建树脚本直接把它写进输出，所以 `init` 不会另建第二条分支，归档分支门与 PR 前缀也不会跟着漂。
 - **入口 claim marker**：`claim <change> --root <绝对根>` 是「本会话的目标 change + 当前允许写根」的声明（建树输出打印的就是这一行）。**它必须随一次真实工具调用携带**——写成 Bash 命令里的注释行（例：`# claim <change> --root "<树>"`，与命令一起执行）；**写进回复文本不算**：hook 只看工具载荷，读不到回复，粘贴进对话的那行既不会落盘也不会被判定。守卫从命令文本读到声明就写**会话根**的 `.flow-comet/claims/<session-id>.json`（键是载荷里的 session id；载荷没有 session id 时守卫停下，不猜一个），并在**同一次调用**里用刚写的事实判后面的写入——声明与写入写在同一行命令里时，声明立即生效。claim 不是锁，也不进 state——**引擎不读 claim**，它只服务守卫的跨根判据（写入目标根 ≠ claim.root → 根外）。`--root` 必须是绝对路径：阶段 1 = 树、阶段 2 = 主仓；缺 session id / 相对根 / 与本会话已有 claim 的 change 冲突时守卫停下并给可照抄的恢复行。
 - **树里第一次 `init` 不会因种子快照触发同 id `WARN`**：`.specs/<change-id>/.seed/` 只是建树起点，不是已有进度——init 的同 id 判据排除仅含 `.seed` 的目录；只有目录里已有真实工件或 `activeChange` 已是该 change（重跑会重置进度）才会提示 WARN。不要为了任何提示去删种子快照。
+- **绝对路径 + 目标根**：命令与写入一律用绝对路径（目标根 / 树根）；`--root`、委派 `workdir`、命令内绝对路径是根证据，会话根只作兜底。树里跑就用**树内引擎副本 + 树内协议**，命令 cwd = 树根；「主仓引擎 + 主仓协议 + 树的 runRoot」会因协议不在根内 fail-closed。委派时 prompt 写明 `workdir` = 目标根（树根），并要求子代理用绝对路径读写——原生子代理不自动建树。
+- **`write_files` 互斥是并行趟的硬前置**：同一趟里任意两个 pending 任务的 `write_files` 不得重叠（含 gitignored 面与测试文件）；重叠就改分趟或转串行。「反正不同子代理」不是放行理由。
 
 **阶段 2（cwd = 主仓，做交接）**——树里归档通过 KI 门后回主仓交接：两个 marker 与入口 marker 同一纪律（**随真实工具调用携带**，推荐写成 Bash 命令里的注释行；写进回复文本不算）：`handover begin --root <交接目标根>`（阶段 2 = 主仓）把会话 claim 改为 `phase=handover` / `root=交接目标根`，并把**交接锁落在交接目标根**；`handover end --root <同一根>` 清锁清 claim。交接的 change **取自本会话已有 claim**（命令行不再写一次 change）：没有 claim 时守卫停下，要求先声明入口 marker。把归档与项目级记录真正搬回主仓的是归档册的 `change-handback.mjs`——两件事，别混：
 
@@ -70,7 +72,7 @@ node "<树>/.claude/skills/flow-comet/scripts/workflow-state.mjs" init <change-i
 - 锁 30 分钟**无活动**过期后可接管（持有者每次命中锁续期，所以同一会话随时可继续 / 收尾，长交接不会自己过期；`pid` 只作诊断，不判活——写锁的是每次调用新起的临时 hook 进程）；`handover end` 清锁清 claim。拿不到锁就停，等对方 `end`，或它 30 分钟无活动后由本会话 `handover begin` 接管——不并发交接。
 - **节点白名单不因交接加宽**：共享集只服务守卫的交接模式，各节点的写入白名单照旧按节点判定。
 
-**本节边界（每条都是判据，不是省略）**：不做 shell `cd` 解析器（CC / Codex 主仓 Bash 里 `cd` 后跟相对路径写入是已受理的边界）；不做任务级工作树；不做换 change 机制（换 change 只能开新会话）；不检查、不强制、不代改 `.gitignore`；不把 claim 扩成通用绑定层、不写新 state 字段；跨根写别的根的 state / 协议 / claim / 锁不在守卫的最小保护集（只保护当前判定根）——由 `write_files` 声明 + handoff 提交子集 + review / verify 后校验覆盖，**不加第二层物理防线**。
+**本节边界（每条都是判据，不是省略）**：不做 shell `cd` 解析器（CC / Codex 主仓 Bash 里 `cd` 后跟相对路径写入是已受理的边界）；不做任务级工作树；不做换 change 机制（换 change 只能开新会话）；不检查、不强制、不代改 `.gitignore`；不把 claim 扩成通用绑定层、不写新 state 字段；跨根写别的根的 state / 协议 / claim / 锁不在守卫的最小保护集（只保护当前判定根）——由 `write_files` 声明 + handoff 提交子集 + 零提交资格（`noCommit`）+ review / verify 后校验覆盖，**不加第二层物理防线**。
 
 ## Decision Core
 
@@ -305,13 +307,7 @@ node .claude/skills/flow-comet/scripts/workflow-state.mjs skill-load open flow-c
 
 ### 受控重入（archive 源）
 
-归档后发现缺陷、且归档移动尚未发生时，用受控重入把工作归属退回 `execute` / `subagent-execute` / `review` / `verify` 之一——命令面 `workflow-state.mjs reenter <target> --authorized-by <source> --reason <text> [--continue-round <n>]`：
-
-- **何时用**：`currentNode` 停在 `archive`、`.specs/<change-id>/` 仍在原位（归档移动尚未发生）、`status !== 'completed'`，且存在必须回到既有生命周期才能完成的修复。
-- **授权**：每次调用需用户显式授权（`--authorized-by` + `--reason`，留痕写入 `state.evidence.<target>.reentryAuthorization`）；缺授权或形态不合法一律 BLOCKED 且 state 字节零改写——授权不可由执行者自决。
-- **上限**：每 change 最多 3 轮，第 4 次 BLOCKED 并给出「继续 / 停止」人工裁决指引；人工裁决「继续」须追加 `--continue-round <n>`（n ≥ 已用轮次 + 1）作显式续轮。
-- **备份**：转移前自动落 `.specs/<change-id>/.reentry-backups/<UTC ISO>-pre-<target>.json` 并记 sha256 指纹（供审查核验与手工回滚）。
-- **顺序与边界**：命令成功后再写修复内容（archive 阶段白名单只放行 `.specs/<change-id>/KNOWN-ISSUES.md` 等少数路径）；归档移动已发生或 change 已 `completed` → BLOCKED，重复调用同一目标 = 空操作、不会静默跳过。
+归档后发现缺陷、且归档移动尚未发生（`currentNode` 停在 `archive`、`.specs/<change-id>/` 仍在原位、`status !== 'completed'`）时，由用户显式授权把工作归属退回 `execute` / `subagent-execute` / `review` / `verify` 之一——命令面 `workflow-state.mjs reenter <target> --authorized-by <source> --reason <text> [--continue-round <n>]`（授权不可由执行者自决；归档移动已发生或 `completed` ⇒ BLOCKED）。完整判据（授权留痕 / 上限与续轮 / 备份与指纹 / 写权限顺序 / 三态审计行 / 已移动与空操作边界）以 `reference/fix-loop.md` 为唯一权威。
 
 > **当你要开修复回路、要把工作归属受控归位 / 受控重入，或要核对归档侧重入边界时读 `reference/fix-loop.md`**（受控重入完整规格 · 修复回路状态机路径六步 · 归档侧边界与写权限顺序 · Fix / RETURN / REENTRY 三类审计行语义）。
 

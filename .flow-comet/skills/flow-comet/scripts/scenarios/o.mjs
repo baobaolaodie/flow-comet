@@ -3255,6 +3255,12 @@ export const ENTRIES = [
       for (const token of ['tools.exec_command', 'Command blocked by PreToolUse hook', '--dangerously-bypass-hook-trust', '$probe']) {
         assertTrue(text.includes(token), '平台事实应包含 Codex hook 实测事实 ' + token);
       }
+      // PowerShell 写探针支持面与守卫静态求值 / fail-closed 行为同源：字面量赋值（含同行分号）、
+      // 安全字面量拼接与全字面量 Join-Path 可用；未解析变量/子表达式目标 fail-closed 并给字面量指引。
+      for (const token of ['写探针可触发形态', '字面量赋值', '同行分号', '安全字面量拼接', '全字面量 `Join-Path`', '未解析变量', 'fail-closed', '改用字面量']) {
+        assertTrue(text.includes(token), '平台事实应同步 PowerShell 写探针支持面 ' + token);
+      }
+      assertTrue(!text.includes('不要用 `Join-Path`/表达式等动态拼接'), '平台事实不得保留已过时的 PowerShell 动态拼接禁令表述');
       const lines = text.split('\n');
       for (const [label, expected] of [
         ['Codex 桌面端', '等价 Codex CLI 交互会话'],
@@ -3370,11 +3376,21 @@ export const ENTRIES = [
       }
       assertTrue(execute.includes('多根与工作树'), '执行册应有「多根与工作树」一节');
 
+      // B2 多根规则唯一权威 = 入口册：入口补全绝对路径/目标根、write_files 互斥与 noCommit 覆盖链；
+      // execute / subagent-execute 只留短指针（保留标题与既有 token），不得再整段复述。
+      for (const token of ['绝对路径 + 目标根', '`write_files` 互斥是并行趟的硬前置', '原生子代理不自动建树', '零提交资格（`noCommit`）']) {
+        assertTrue(entry.includes(token), '入口册应承载多根规则权威判据: ' + token);
+      }
+      assertTrue(execute.includes('入口册「入口三分支与工作树」为唯一权威'), '执行册的多根段应指向入口册唯一权威');
+      assertTrue(!execute.includes('同一趟里任意两个 pending 任务的 `write_files` 不得重叠'), '执行册不得整段复述 write_files 互斥规则');
+
       const subagent = fs.readFileSync(path.join(SCRIPTS_DIR, '..', '..', 'flow-comet-subagent-execute', 'SKILL.md'), 'utf8');
       for (const token of ['workdir', '树内引擎副本', 'write_files']) {
         assertTrue(subagent.includes(token), '并行执行册应写明 ' + token);
       }
       assertTrue(subagent.includes('多根与工作树'), '并行执行册应有「多根与工作树」一节');
+      assertTrue(subagent.includes('入口册「入口三分支与工作树」为唯一权威'), '并行执行册的多根段应指向入口册唯一权威');
+      assertTrue(!subagent.includes('同一趟里任意两个并行任务的 `write_files` 不得重叠'), '并行执行册不得整段复述 write_files 互斥规则');
 
       const archive = fs.readFileSync(path.join(SCRIPTS_DIR, '..', '..', 'flow-comet-archive', 'SKILL.md'), 'utf8');
       for (const token of ['handback', '.seed/', 'KNOWN-ISSUES.md', 'change-handback.mjs', 'remove-tree']) {

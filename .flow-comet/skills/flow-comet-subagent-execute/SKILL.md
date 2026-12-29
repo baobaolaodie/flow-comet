@@ -49,7 +49,7 @@ Responsibility: 委托 [P] 并行任务给子代理，要求加载 flow-comet-de
 
 guard 校验见 workflow-guard.mjs 的委托出口门禁（必填段 + 6 维自查实质内容 + 自检方法声明三值 + LESSONS 扫描段与命中核对）与模板骨架派生（段标题 / 段序 / 首部字段 / 增量段位置）；「填得好不好」由 review 把关。
 
-> **模板权威**：本节点产出工件的段形 = **上游模板 + 本仓登记的增量段**——唯一权威 = `flow-kit/templates/**`（段与正文），条件段 / 结构子段 / 增量段与指纹由 `../flow-comet/reference/artifact-templates.json` 登记；`.specs/archive/**` 是历史证据、**不是模板来源**——不得以「上一轮就是这么写的」对齐段形。
+> **模板权威**：本节点产出工件的段形 = 上游模板 + 本仓登记的增量段；唯一权威：`flow-kit/templates/**`（段与正文），条件段 / 结构子段 / 增量段与指纹见 `../flow-comet/reference/artifact-templates.json`。
 
 加载顺序：先读 `READ PROMPT:`（`4-dev`），再读 `READ TEMPLATE:`（`SUMMARY`）。
 
@@ -69,12 +69,7 @@ Division of labor (pass-based collaboration): this node handles parallel delegat
 
 ### 多根与工作树（目标根、委派 workdir、共享集）
 
-目标根 = 含该 change state 的那个根（主仓或树）。判根与委派都以它为准，**不按会话根 / cwd 猜**：
-
-- **绝对路径 + 委派 `workdir`**：委派 prompt 写明 `workdir` = 目标根（树里跑就是树根），并要求子代理用绝对路径读写；建树由 `change-tree.mjs` 在建 change 时完成，原生子代理不自动建树。树里跑用**树内引擎副本 + 树内协议**，引擎命令 cwd = 树根；只有 runRoot 指向树、协议仍在主仓的形态会 fail-closed。
-- **`write_files` 互斥**：同一趟里任意两个并行任务的 `write_files` 不得重叠（含 gitignored 面、测试文件与各自的 SUMMARY）；重叠即拆趟或转串行——不靠「反正不同子代理」放行。
-- **共享文件集只服务交接**：交接期守卫放行**共享文件集**（清单与边界以入口册「入口三分支与工作树」为单一来源，本文不复述）；它**不扩节点白名单**，执行期写项目级文件仍按本节点白名单 / 身份通道判。`STATE` / `ROADMAP` 的写入分工见归档册的交接段（由 agent 写，交接脚本不合并这两份）。
-- **子代理写「别的根」的 state / 协议 / claim / 锁不在最小保护集**（守卫只保护当前判定根）——这条边界由 `write_files` 声明 + handoff result 的提交子集 + 零提交资格（`noCommit`）+ review / verify 后校验覆盖；**不加第二层物理防线**，与进程内工具直写的边界同族，如实记录、不声称机械保证。
+目标根 = 含该 change state 的那个根（主仓或树）。**多根与工作树规则以入口册「入口三分支与工作树」为唯一权威**：绝对路径 + 目标根、委派 `workdir` = 目标根（树根）与子代理用绝对路径读写、树里跑用**树内引擎副本** + 树内协议（fail-closed 条件）、原生子代理不自动建树、`write_files` 互斥是并行趟硬前置（含 gitignored 面、测试文件与各自的 SUMMARY；重叠即拆趟或转串行）、共享文件集只服务交接（不扩节点白名单；`STATE` / `ROADMAP` 写入分工见归档册交接段）以及「子代理写「别的根」的 state / 协议 / claim / 锁不在最小保护集」的覆盖链（`write_files` 声明 + handoff result 提交子集 + 零提交资格 `noCommit` + review / verify 后校验；**不加第二层物理防线**）均以该节为准，本册不复述；委派时按该节逐条执行。
 
 ### 提交面 pathspec 纪律（要点 · 全文见 `../flow-comet/reference/commit-discipline.md`）
 
@@ -105,7 +100,7 @@ Division of labor (pass-based collaboration): this node handles parallel delegat
 
 ### 受控重入打开的修复场景（archive 源）
 
-缺陷在归档后才暴露、且归档移动尚未发生时，可先由用户显式授权把工作归属退回本节点或 `execute` / `review` / `verify`，再按常规委托与出口流程完成修复。命令：`node .claude/skills/flow-comet/scripts/workflow-state.mjs reenter <target> --authorized-by <source> --reason <text> [--continue-round <n>]`。要点：**每次调用都需要用户显式授权**（不得由执行者自决）；每 change 上限 3 轮，达上限后凭 `--continue-round <n>`（n ≥ 已用轮次 + 1）显式续轮；重入前自动落 state 快照（`.specs/<change-id>/.reentry-backups/`）；成功打印 `REENTRY:` 行与 `REASON: <text>` 行（与 `FIX-BATCH` / `RETURN` 行三态可区分）。归档移动已发生或 change 已 `completed` ⇒ 重入 BLOCKED（走人工处置或另开 change，**不得静默跳过**）；重入只改工作归属——不写闭合标记、不跳过本节点入口 / 出口门禁，重入后仍按本节点常规流程校验委托证据与 write_files 边界。
+缺陷在归档后才暴露、且归档移动尚未发生时，可先由用户显式授权把工作归属退回本节点或 `execute` / `review` / `verify`（命令面 `workflow-state.mjs reenter <target> --authorized-by <source> --reason <text>`；每次调用都需要用户显式授权，不得由执行者自决），再按常规委托与出口流程完成修复。归档移动已发生或 change 已 `completed` ⇒ 重入 BLOCKED（走人工处置或另开 change，**不得静默跳过**）；重入只改工作归属——不写闭合标记、不跳过本节点入口 / 出口门禁，重入后委托证据、`write_files` 边界与 Return Contract 校验与常规流程完全一致。
 
 > **要核对授权留痕 / 轮次与续轮审计 / 备份指纹 / 归档侧重入边界时读 `../flow-comet/reference/fix-loop.md`**：受控重入的完整规格在该文件。
 

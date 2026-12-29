@@ -7,7 +7,7 @@ description: "flow-kit DEV 阶段协议：TDD + 6 维自查 + diff 边界 verify
 
 本 Skill 为 flow-comet 的 execute/subagent-execute 节点提供 flow-kit 的完整开发规则集。
 
-> **模板权威**：本技能产出工件的段形 = **上游模板 + 本仓登记的增量段**——唯一权威 = `flow-kit/templates/**`（段与正文），条件段 / 结构子段 / 增量段与指纹由 `../flow-comet/reference/artifact-templates.json` 登记；`.specs/archive/**` 是历史证据、**不是模板来源**——不得以「上一轮就是这么写的」对齐段形。
+> **模板权威**：本技能产出工件的段形 = 上游模板 + 本仓登记的增量段；唯一权威：`flow-kit/templates/**`（段与正文），条件段 / 结构子段 / 增量段与指纹见 `../flow-comet/reference/artifact-templates.json`。
 
 ## 加载
 
@@ -30,7 +30,7 @@ description: "flow-kit DEV 阶段协议：TDD + 6 维自查 + diff 边界 verify
 6. **原子提交**：`<type>(<scope>): <subject>`（scope 推荐可选：子系统短词；禁止把 change-id/日期/任务号作 scope）
    任务号放提交正文尾注（如 Task: T03），change-id 不入标题
 
-**覆盖声明（上游 vendored 只读）**：vendored 上游提示文件（`flow-kit/prompts/**`、`flow-kit/templates/**`）保持只读基准，不作修改——上游（如 `flow-kit/prompts/4-dev.md` 等）旧示例以 change-id 作 scope 的写法**不采用**；本仓采用通用子系统 scope 语义（推荐可选），提交格式与本仓约束以本节为准；已登记向上游提改进待办（REQUIREMENT v2），收口前由本声明压制差异。
+**覆盖声明（上游 vendored 只读）**：vendored 上游提示文件（`flow-kit/prompts/**`、`flow-kit/templates/**`）保持只读基准，不作修改——上游（如 `flow-kit/prompts/4-dev.md` 等）旧示例以 change-id 作 scope 的写法**不采用**；本仓采用通用子系统 scope 语义（推荐可选），提交格式与本仓约束以本节为准。
 
 ### 条件检查
 
