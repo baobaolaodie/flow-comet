@@ -62,7 +62,7 @@ node "<树>/.claude/skills/flow-comet/scripts/workflow-state.mjs" init <change-i
 - **引擎命令一律在树根执行，用树内副本 + 树内协议**。「主仓引擎 + 主仓协议 + 树的 runRoot」会因协议不在根内 fail-closed——协议必须在判定根内。
 - **`init --branch-prefix` 与建树前缀同源**：建树脚本直接把它写进输出，所以 `init` 不会另建第二条分支，归档分支门与 PR 前缀也不会跟着漂。
 - **入口 claim marker**：`claim <change> --root <绝对根>` 是「本会话的目标 change + 当前允许写根」的声明（建树输出打印的就是这一行）。**它必须随一次真实工具调用携带**——写成 Bash 命令里的注释行（例：`# claim <change> --root "<树>"`，与命令一起执行）；**写进回复文本不算**：hook 只看工具载荷，读不到回复，粘贴进对话的那行既不会落盘也不会被判定。守卫从命令文本读到声明就写**会话根**的 `.flow-comet/claims/<session-id>.json`（键是载荷里的 session id；载荷没有 session id 时守卫停下，不猜一个），并在**同一次调用**里用刚写的事实判后面的写入——声明与写入写在同一行命令里时，声明立即生效。claim 不是锁，也不进 state——**引擎不读 claim**，它只服务守卫的跨根判据（写入目标根 ≠ claim.root → 根外）。`--root` 必须是绝对路径：阶段 1 = 树、阶段 2 = 主仓；缺 session id / 相对根 / 与本会话已有 claim 的 change 冲突时守卫停下并给可照抄的恢复行。
-- **树里第一次 `init` 会打印 `WARN: change <id> 已存在`——属预期**：那条 WARN 是「同 id 重跑会重置进度」的防护，而树的种子快照 `.specs/<change-id>/.seed/` 让该目录本来就存在。它是 WARN、不阻断，照输出继续即可——不要为了消掉它去删种子快照。
+- **树里第一次 `init` 不会因种子快照触发同 id `WARN`**：`.specs/<change-id>/.seed/` 只是建树起点，不是已有进度——init 的同 id 判据排除仅含 `.seed` 的目录；只有目录里已有真实工件或 `activeChange` 已是该 change（重跑会重置进度）才会提示 WARN。不要为了任何提示去删种子快照。
 
 **阶段 2（cwd = 主仓，做交接）**——树里归档通过 KI 门后回主仓交接：两个 marker 与入口 marker 同一纪律（**随真实工具调用携带**，推荐写成 Bash 命令里的注释行；写进回复文本不算）：`handover begin --root <交接目标根>`（阶段 2 = 主仓）把会话 claim 改为 `phase=handover` / `root=交接目标根`，并把**交接锁落在交接目标根**；`handover end --root <同一根>` 清锁清 claim。交接的 change **取自本会话已有 claim**（命令行不再写一次 change）：没有 claim 时守卫停下，要求先声明入口 marker。把归档与项目级记录真正搬回主仓的是归档册的 `change-handback.mjs`——两件事，别混：
 

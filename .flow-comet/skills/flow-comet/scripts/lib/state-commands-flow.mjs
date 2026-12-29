@@ -2,6 +2,7 @@
 // 本模块只编排各判定族的共享实现（state-io · state-determine · 分支辅助（runGitCapture）· state-evolve-hint ·
 // state-intelscan · state-skillmarkers 与既有共享模块），不复制任何判据；argv = 进程参数原样
 // （位置参数取值形态与入口分派前一致）。
+import fsSync from 'fs';
 import { promises as fs } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -45,7 +46,17 @@ import {
   normalizeBranchPrefix,
   worktreePath,
 } from './tree-core.mjs';
-import { checklistCategoryLabels, describeBackupUsage, formatStopLines, listBackups, readJournal } from './handback-core.mjs';
+import {
+  checklistCategoryLabels,
+  copyBackupSnapshot,
+  describeBackupUsage,
+  formatStopLines,
+  listBackupFiles,
+  listBackups,
+  readJournal,
+  resolveBackupDirectory,
+  verifyBackup,
+} from './handback-core.mjs';
 
 // 本模块位于 <技能包>/scripts/lib：脚本目录由自身位置推导一次（与 guard-evidence-gates 同形态）。
 // 「自己在哪」是本模块可提供的事实，平台化与引号形态本身留在 state-explain。
@@ -924,6 +935,221 @@ export async function runBackupPrune(argv = process.argv) {
     + (remaining.oldest === null ? '' : ' · 最旧 ' + remaining.oldest));
 }
 
+// ---------- 备份复算 / 还原 CLI（ADR-031） ----------
+// 与 backup-prune 同族但契约独立：<backup> 按核心 resolveBackupDirectory 解析；verify 只读严格复算；
+// restore 先 verify，再按 lstat 拒绝已存在目标（含空目录 / 符号链接 / 断链）、要求父目录已存在、
+// 缺 --yes 只列计划；通过后同父级 staging 复制完整快照并严格复算，再原子 rename 到不存在目标。
+// 两个命令都绝不切分支、不改活项目文件、不改 state。
+
+const BACKUP_CLI_USAGE = {
+  'backup-verify': 'backup-verify <backup-name-or-dir> [--root <dir>] [--json]',
+  'backup-restore': 'backup-restore <backup-name-or-dir> --target <dir> [--root <dir>] [--yes] [--json]',
+};
+
+function parseBackupCliArgs(commandName, argv) {
+  const valueOptions = new Set(['--root']);
+  if (commandName === 'backup-restore') valueOptions.add('--target');
+  const flagOptions = new Set(commandName === 'backup-restore' ? ['--json', '--yes'] : ['--json']);
+  const options = { positional: [], json: false, yes: false, root: null, target: null };
+  const usageError = () => new Error('用法错误: ' + commandName + ' ' + BACKUP_CLI_USAGE[commandName]);
+  const args = argv.slice(3);
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === '--protocol') { index += 1; continue; }
+    if (typeof arg === 'string' && arg.startsWith('--protocol=')) continue;
+    if (typeof arg === 'string' && arg.startsWith('--')) {
+      const equalsAt = arg.indexOf('=');
+      const name = equalsAt < 0 ? arg : arg.slice(0, equalsAt);
+      if (valueOptions.has(name)) {
+        let value;
+        if (equalsAt < 0) {
+          value = args[index + 1];
+          if (typeof value !== 'string' || value === '' || value.startsWith('--')) throw usageError();
+          index += 1;
+        } else {
+          value = arg.slice(equalsAt + 1);
+          if (value === '') throw usageError();
+        }
+        if (name === '--root') options.root = value; else options.target = value;
+        continue;
+      }
+      if (flagOptions.has(name) && equalsAt < 0) {
+        if (name === '--json') options.json = true; else options.yes = true;
+        continue;
+      }
+      throw new Error('用法错误: ' + commandName + ' 不认识的参数 ' + String(arg) + '；用法：' + BACKUP_CLI_USAGE[commandName]);
+    }
+    options.positional.push(arg);
+  }
+  if (options.positional.length !== 1 || options.positional[0].trim() === '') throw usageError();
+  if (commandName === 'backup-restore' && (typeof options.target !== 'string' || options.target.trim() === '')) throw usageError();
+  return options;
+}
+
+function resolveBackupCliRoot(options) {
+  return typeof options.root === 'string' && options.root.trim() !== '' ? path.resolve(options.root) : runRootDir();
+}
+
+function emitBackupJson(payload) {
+  console.log(JSON.stringify(payload, null, 2));
+}
+
+const BACKUP_VERIFY_RECOVERY = '本命令只读、未改写任何文件；核对备份目录与 CHECKSUMS.txt（缺失 / 越界 / 重复 / 校验和不符 / 清单外普通文件）后重跑同一条命令，或重新生成备份';
+
+// backup-verify：只读严格复算；成功 exit 0、校验失败（含备份目录解析失败）exit 2、用法或意外错误 exit 1。
+// --json 固定输出单对象 {ok,backup,rows,problems}（成功与失败都输出）。
+export async function runBackupVerify(argv = process.argv) {
+  const options = parseBackupCliArgs('backup-verify', argv);
+  const root = resolveBackupCliRoot(options);
+  const resolved = resolveBackupDirectory(root, options.positional[0]);
+  let rows = [];
+  let problems;
+  let backupPath;
+  if (resolved.ok) {
+    const verified = verifyBackup(resolved.dir);
+    rows = verified.rows;
+    problems = verified.problems;
+    backupPath = resolved.backup;
+  } else {
+    problems = resolved.problems;
+    backupPath = resolved.backup;
+  }
+  const ok = resolved.ok && problems.length === 0;
+  const payload = { ok, backup: backupPath, rows, problems };
+  if (options.json) emitBackupJson(payload);
+  else if (ok) console.log('VERIFY: ok — ' + backupPath + '（' + rows.length + ' 个文件校验和一致）');
+  else {
+    console.log('VERIFY: failed — ' + backupPath);
+    for (const problem of problems) console.log('PROBLEM: ' + problem);
+    console.log('RECOVERY: ' + BACKUP_VERIFY_RECOVERY);
+  }
+  process.exitCode = ok ? 0 : 2;
+}
+
+// 目标存在性按 lstat 判：文件 / 目录（含空目录）/ 符号链接 / 断链都是「已存在」；ENOENT 才算不存在。
+function existingRestoreTargetEntry(targetAbs) {
+  try { return fsSync.lstatSync(targetAbs); } catch (error) {
+    if (error !== null && error !== undefined && error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+function describeExistingTargetKind(targetAbs, entry) {
+  if (entry.isSymbolicLink()) {
+    try { fsSync.statSync(targetAbs); return '符号链接'; } catch { return '断链符号链接'; }
+  }
+  if (entry.isDirectory()) return '目录';
+  if (entry.isFile()) return '文件';
+  return '已存在条目';
+}
+
+// 目标守卫：不存在且父目录已在场（不创建任何目录/路径）；返回拒绝类别或可用的父目录。
+function guardRestoreTarget(targetAbs) {
+  const entry = existingRestoreTargetEntry(targetAbs);
+  if (entry !== null) return { ok: false, code: 'target-exists', kind: describeExistingTargetKind(targetAbs, entry) };
+  const parentDir = path.dirname(targetAbs);
+  let parentExists = false;
+  try { parentExists = fsSync.statSync(parentDir).isDirectory(); } catch { parentExists = false; }
+  if (!parentExists) return { ok: false, code: 'target-parent-missing', parentDir };
+  return { ok: true, parentDir };
+}
+
+function emitBackupRestoreStop(options, targetAbs, backupPath, code, message, recovery, problems, extraLines = []) {
+  const payload = { ok: false, backup: backupPath, target: targetAbs, files: [], problems };
+  if (options.json) emitBackupJson(payload);
+  else {
+    for (const line of formatStopLines({ code, message, recovery })) console.log(line);
+    console.log('BACKUP: ' + backupPath);
+    console.log('TARGET: ' + targetAbs);
+    for (const line of extraLines) console.log(line);
+    for (const problem of problems) console.log('PROBLEM: ' + problem);
+  }
+  process.exitCode = 2;
+}
+
+// 同父级 staging：复制完整快照 → 严格复算 → 原子 rename 到不存在目标；未落位时清理 staging。
+function publishRestoreSnapshot(backupDir, targetAbs) {
+  const staging = fsSync.mkdtempSync(path.join(path.dirname(targetAbs), '.flow-comet-restore-'));
+  let published = false;
+  try {
+    copyBackupSnapshot(backupDir, staging);
+    const stagingVerify = verifyBackup(staging);
+    if (!stagingVerify.ok) return { ok: false, problems: stagingVerify.problems };
+    const files = listBackupFiles(staging);
+    fsSync.renameSync(staging, targetAbs);
+    published = true;
+    return { ok: true, files };
+  } finally {
+    if (!published) {
+      try { fsSync.rmSync(staging, { recursive: true, force: true }); } catch { /* 清理尽力而为，不掩盖原错误 */ }
+    }
+  }
+}
+
+// backup-restore：严格 verify → lstat 目标不存在 → 父目录存在 → --yes 确认 → 同父级 staging 复制并
+// 严格复算 → 原子 rename 到不存在目标；失败清理 staging、目标不出现。成功 exit 0；拒绝/确认停止
+// exit 2；意外 IO 或用法错误 exit 1（由入口错误处理收口）。--json 固定单对象 {ok,backup,target,files,problems}。
+export async function runBackupRestore(argv = process.argv) {
+  const options = parseBackupCliArgs('backup-restore', argv);
+  const root = resolveBackupCliRoot(options);
+  const targetAbs = path.resolve(root, options.target);
+
+  const resolved = resolveBackupDirectory(root, options.positional[0]);
+  if (!resolved.ok) {
+    emitBackupRestoreStop(options, targetAbs, resolved.backup, 'backup-not-found', '找不到备份目录：' + resolved.backup, [
+      '确认备份名（位于 <root>/.specs/backups/<name>）或显式备份目录路径后重跑',
+      '本命令只读，未创建目标、未修改活项目或 state',
+    ], resolved.problems);
+    return;
+  }
+  const backupDir = resolved.dir;
+  const verified = verifyBackup(backupDir);
+  if (!verified.ok) {
+    emitBackupRestoreStop(options, targetAbs, backupDir, 'backup-verify-failed', '备份严格校验未通过，未创建目标：' + String(verified.problems[0] ?? ''), [
+      '修复或重新生成备份（见上列问题；本命令只读，未改写备份或目标）后重跑同一条命令',
+    ], verified.problems);
+    return;
+  }
+  const guard = guardRestoreTarget(targetAbs);
+  if (!guard.ok && guard.code === 'target-exists') {
+    emitBackupRestoreStop(options, targetAbs, backupDir, 'target-exists', '目标已存在（lstat：' + guard.kind + '）——不覆盖、不改写：' + targetAbs, [
+      '换一个尚不存在的目标路径后重跑；本命令不接纳已存在文件、目录（含空目录）、符号链接或断链',
+    ], ['目标已存在：' + targetAbs + '（按 lstat 判定为 ' + guard.kind + '，未改写）']);
+    return;
+  }
+  if (!guard.ok) {
+    emitBackupRestoreStop(options, targetAbs, backupDir, 'target-parent-missing', '目标父目录不存在：' + guard.parentDir + '——不创建任何目录或路径', [
+      '先创建目标父目录（或改选已存在父目录下的目标路径）后重跑；本命令自身不创建父目录',
+    ], ['目标父目录不存在：' + guard.parentDir + '（未创建任何目录或路径）']);
+    return;
+  }
+  if (!options.yes) {
+    emitBackupRestoreStop(options, targetAbs, backupDir, 'confirmation-required', '还原需要显式确认 --yes：只列出计划，未创建任何目录或路径', [
+      '确认目标路径与备份无误后，重跑同一条命令并加 --yes',
+      '本命令不切换分支、不改活项目文件或 state；还原内容需按备份 README 手动取用',
+    ], ['confirmation-required: 缺 --yes，只列出计划，未创建任何路径'], [
+      'PLAN: ' + verified.rows.length + ' 个文件 · 严格校验通过 · 将复制到目标同父级 staging、严格复算后原子 rename 到不存在目标',
+    ]);
+    return;
+  }
+
+  const published = publishRestoreSnapshot(backupDir, targetAbs);
+  if (!published.ok) {
+    emitBackupRestoreStop(options, targetAbs, backupDir, 'staging-verify-failed', 'staging 严格复算未通过，未落位目标：' + String(published.problems[0] ?? ''), [
+      '检查磁盘与备份后重跑；staging 已清理、目标未出现、活项目未改',
+    ], published.problems.map((problem) => 'staging ' + problem));
+    return;
+  }
+  const payload = { ok: true, backup: backupDir, target: targetAbs, files: published.files, problems: [] };
+  if (options.json) emitBackupJson(payload);
+  else {
+    console.log('RESTORED: ' + targetAbs + '（' + published.files.length + ' 个文件）');
+    console.log('VERIFY: ok — ' + backupDir + '（严格复算通过）');
+    console.log('NOTE: 未切换分支、未修改活项目文件或 state；按备份 README 手动取用恢复内容');
+  }
+  process.exitCode = 0;
+}
+
 // ---------- init 覆盖在途 change：默认阻断 + --replace 留档 ----------
 // 「进行中」的身份口径与 status / next / record 同一份（state.activeChange 非空 ∧ status ≠
 // 'completed'，判据 = state-io.inFlightChangeName）：只有**另一个** change 在办才进闸门——同 id
@@ -1052,8 +1278,8 @@ async function gateInitOverInFlightChange({ protocolArgv, changeName, prevState,
   };
 }
 
-// 建树后的那一次 init：树里 .specs/<id>/ 只有种子快照（.seed），没有工件进度。同 id 重跑提示因此
-// 是预期提示而不是「已有进度」——判据只看目录里有没有种子快照之外的内容（种子目录名取建树模块）。
+// 建树后的那一次 init：树里 .specs/<id>/ 只有种子快照（.seed），没有工件进度——不是「已有进度」，
+// init 的同 id 判据排除它（种子目录名取建树模块）；已有真实工件或 activeChange 相同仍按同 id 重跑提示。
 async function isSeedSnapshotOnlyDir(dir, changeName) {
   try {
     const entries = await fs.readdir(dir);
@@ -1168,18 +1394,14 @@ export async function runInit(protocol, argv, protocolPath) {
   } else {
     await printDetection(runRootDir(), probe, verdict);
   }
-  // init 同 id 重跑防护——.specs/<id>/ 已存在或 activeChange 相同 → WARN 不阻断
-  //（向后兼容；正常流程 init 只在 open 前执行一次，防护针对误操作清空进度）
+  // init 同 id 重跑防护——.specs/<id>/ 已有内容（排除仅含 .seed 的种子目录）或 activeChange 相同
+  // → WARN 不阻断（向后兼容；正常流程 init 只在 open 前执行一次，防护针对误操作清空进度）
+  const changeDir = path.join(specsDir(), changeName);
   let specsDirExists = false;
-  try { await fs.access(path.join(specsDir(), changeName)); specsDirExists = true; } catch { /* 目录不存在 */ }
-  if (prevState?.activeChange === changeName || specsDirExists) {
+  try { await fs.access(changeDir); specsDirExists = true; } catch { /* 目录不存在 */ }
+  const seedOnlyDir = specsDirExists && await isSeedSnapshotOnlyDir(changeDir, changeName);
+  if (prevState?.activeChange === changeName || (specsDirExists && !seedOnlyDir)) {
     console.error('WARN: change ' + changeName + ' 已存在——重跑 init 将重置节点状态（completedNodes/evidence 清空）。若需继续已有 change，请用 advance/select 而非重跑 init。');
-    // 建树后的首跑：目录里只有种子快照，这是预期提示而不是「已有进度」——把差异说出来，免得执行者
-    // 按提示去 advance/select 一个其实还没开始的 change。
-    if (specsDirExists && await isSeedSnapshotOnlyDir(path.join(specsDir(), changeName), changeName)) {
-      console.error('WARN: .specs/' + changeName + '/ 里只有种子快照（建树的起点，不是已有进度）——建树后的首跑出现这条提示属预期，'
-        + 'init 照常开始；种子目录随树内归档，交接复制回主仓时排除。');
-    }
   }
   // E1: branchMode 自动判定——git 仓库 → true；非 git 仓库 → false。git 命令一律以运行根为 cwd
   //（分支辅助族统一取 runRootDir）——分支判定/创建与状态落点因此跟同一个根，不会一个走 cwd、

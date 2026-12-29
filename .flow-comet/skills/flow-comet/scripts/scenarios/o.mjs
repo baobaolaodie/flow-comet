@@ -16,6 +16,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { spawnSync } from 'child_process';
+import { createHash } from 'crypto';
 import { builtinModules } from 'module';
 import { pathToFileURL } from 'url';
 import {
@@ -1523,6 +1524,23 @@ export const ENTRIES = [
       assertTrue(unconfirmedDefault.code === 'seed-unconfirmed', '缺省前缀缺确认也应停 seed-unconfirmed');
       const defaultRecovery = (unconfirmedDefault.recovery ?? []).join('\n');
       assertTrue(!defaultRecovery.includes('--branch-prefix'), '缺省前缀的恢复命令保持原样（不追加 --branch-prefix）: ' + defaultRecovery);
+
+      // 树里第一次 init：.specs/<id>/ 只有种子快照（.seed）不是已有进度，同 id 判据应排除它，不得误报 WARN。
+      const seedOnlyRoot = path.join(dir, 'seed-only-init-root');
+      writeFile(seedOnlyRoot, '.specs/seed-only/.seed/.specs/CONTEXT.md', '# CONTEXT\n');
+      writeFile(seedOnlyRoot, 'reference/workflow-protocol.json', fs.readFileSync(BUILTIN_PROTOCOL_SOURCE, 'utf8'));
+      const seedOnlyInit = runState(['init', 'seed-only'], seedOnlyRoot);
+      assertExit(seedOnlyInit, 0);
+      assertOut(seedOnlyInit, 'Initialized: seed-only');
+      assertNotOut(seedOnlyInit, 'WARN: change seed-only 已存在');
+      assertNotOut(seedOnlyInit, '只有种子快照');
+      // 反向：真实工件目录仍触发同 id 重跑 WARN（防护不削弱）。
+      const artifactRoot = path.join(dir, 'artifact-init-root');
+      writeFile(artifactRoot, '.specs/existing-ch/CHANGE.md', '# CHANGE\n');
+      writeFile(artifactRoot, 'reference/workflow-protocol.json', fs.readFileSync(BUILTIN_PROTOCOL_SOURCE, 'utf8'));
+      const artifactInit = runState(['init', 'existing-ch'], artifactRoot);
+      assertExit(artifactInit, 0);
+      assertOut(artifactInit, 'WARN: change existing-ch 已存在');
     },
   },
 
@@ -1982,6 +2000,23 @@ export const ENTRIES = [
       assertTrue(noArchive.status === 'stopped' && noArchive.code === HANDBACK_CODES.ARCHIVE_MISSING,
         '归档目录不在场时应停 archive-missing：' + JSON.stringify({ code: noArchive.code, message: noArchive.message }));
       fs.renameSync(path.join(hbTree, '.specs', 'held-archive'), treeArchiveDir);
+      // 反向约束③：activeChange 为空但 status 仍是 running → change-not-finished（空 activeChange 不等于已归档）。
+      writeFile(hbTree, '.flow-comet/flow-comet-state.json', JSON.stringify({ activeChange: null, status: 'running' }, null, 2) + '\n');
+      const notFinished = await runHandback({ root: hbMain, change: 'demo' });
+      assertTrue(notFinished.status === 'stopped' && notFinished.code === HANDBACK_CODES.CHANGE_NOT_FINISHED,
+        '空 activeChange + running 应停 change-not-finished：' + JSON.stringify({ code: notFinished.code, message: notFinished.message }));
+      writeFile(hbTree, '.flow-comet/flow-comet-state.json', JSON.stringify({ activeChange: '', status: 'running' }, null, 2) + '\n');
+      const emptyStringNotFinished = await runHandback({ root: hbMain, change: 'demo' });
+      assertTrue(emptyStringNotFinished.status === 'stopped' && emptyStringNotFinished.code === HANDBACK_CODES.CHANGE_NOT_FINISHED,
+        '空字符串 activeChange + running 应停 change-not-finished：' + JSON.stringify({ code: emptyStringNotFinished.code }));
+      writeFile(hbTree, '.flow-comet/flow-comet-state.json', JSON.stringify(archivedTreeState, null, 2) + '\n');
+      // 反向约束④：同 change 的归档目录匹配多于一份 → archive-ambiguous（不猜用哪一份）。
+      const duplicateArchiveDir = path.join(hbTree, '.specs', 'archive', '2026-12-15-demo');
+      fs.mkdirSync(duplicateArchiveDir, { recursive: true });
+      const ambiguousArchive = await runHandback({ root: hbMain, change: 'demo' });
+      assertTrue(ambiguousArchive.status === 'stopped' && ambiguousArchive.code === HANDBACK_CODES.ARCHIVE_AMBIGUOUS,
+        '多份同名归档应停 archive-ambiguous：' + JSON.stringify({ code: ambiguousArchive.code, message: ambiguousArchive.message }));
+      fs.rmSync(duplicateArchiveDir, { recursive: true, force: true });
       // 写者 A（外部）：只改主仓 CONTEXT，每次写尝试前改一次；limit 用来模拟「A 停下来」。
       // 计数跨两趟单调递增——同一行文本在合并里按 key 去重，重复行会被当成同一条。
       let writerTick = 0;
@@ -2014,7 +2049,7 @@ export const ENTRIES = [
         '停下时主仓 CONTEXT 只应有外部写者的追加（未被写坏）：\n' + stoppedContext);
       assertTrue(!stoppedContext.includes('treeterm'), '停下时不得把树里的内容写进主仓 CONTEXT');
       assertTrue(fs.existsSync(hbTree), '停下时不删树');
-      // 重跑复用已完成备份前必须核对校验清单摘要：截断成仍可复算通过的单行清单（验证覆盖已丢失）
+      // 重跑复用已完成备份前必须核对校验清单摘要：重排成仍可严格复算通过、但内容摘要不同的清单
       // 与 journal 记录的摘要不一致时不得复用，也不得继续合并写主仓。
       const hbBackupRoot = path.join(hbMain, '.specs', 'backups');
       const hbBackupDirs = fs.readdirSync(hbBackupRoot);
@@ -2022,9 +2057,10 @@ export const ENTRIES = [
       const hbBackupDir = path.join(hbBackupRoot, hbBackupDirs[0]);
       const hbChecksumsFile = path.join(hbBackupDir, 'CHECKSUMS.txt');
       const hbChecksumsOriginal = fs.readFileSync(hbChecksumsFile, 'utf8');
-      const hbFirstRow = hbChecksumsOriginal.split(/\r?\n/).find((line) => line.trim() !== '') ?? '';
-      fs.writeFileSync(hbChecksumsFile, hbFirstRow + '\n');
-      assertTrue(verifyBackup(hbBackupDir).ok === true, '单行截断清单本身仍可复算通过（夹具前提）');
+      const hbManifestRows = hbChecksumsOriginal.split(/\r?\n/).filter((line) => line.trim() !== '');
+      assertTrue(hbManifestRows.length > 1, '夹具备份清单应有多行（重排才能改变摘要）');
+      fs.writeFileSync(hbChecksumsFile, hbManifestRows.slice().reverse().join('\n') + '\n');
+      assertTrue(verifyBackup(hbBackupDir).ok === true, '重排校验清单本身仍可严格复算通过（夹具前提）');
       const tamperedReuse = await runHandback({ root: hbMain, change: 'demo' });
       assertTrue(tamperedReuse.status === 'stopped' && tamperedReuse.code === HANDBACK_CODES.CHECKSUM_MISMATCH,
         '备份清单摘要与 journal 不一致时不得复用或继续合并：' + JSON.stringify({ code: tamperedReuse.code, message: tamperedReuse.message }));
@@ -2339,6 +2375,58 @@ export const ENTRIES = [
       const emptyVerify = verifyBackup(emptyBackup);
       assertTrue(emptyVerify.ok === false && String(emptyVerify.problems[0]).includes('空'), '空校验和清单不得判通过：' + JSON.stringify(emptyVerify));
 
+      // ②b 严格复算：缺失/行非法/重复/越界相对路径/列出文件缺失或非普通文件/清单外普通文件均失败，且只读。
+      const sha = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
+      const strictMissingManifest = path.join(dir, 'strict-missing-manifest');
+      fs.mkdirSync(strictMissingManifest, { recursive: true });
+      const strictMissingManifestVerify = verifyBackup(strictMissingManifest);
+      assertTrue(strictMissingManifestVerify.ok === false && String(strictMissingManifestVerify.problems[0]).includes('缺少校验和文件'),
+        '缺 CHECKSUMS.txt 应失败：' + JSON.stringify(strictMissingManifestVerify));
+      const strictBadLine = path.join(dir, 'strict-bad-line');
+      writeFile(strictBadLine, 'CHECKSUMS.txt', 'not-a-checksum-line\n');
+      const strictBadLineVerify = verifyBackup(strictBadLine);
+      assertTrue(strictBadLineVerify.ok === false && strictBadLineVerify.problems.some((line) => line.includes('形态非法')),
+        '非法校验和行应失败：' + JSON.stringify(strictBadLineVerify));
+      const strictDuplicate = path.join(dir, 'strict-duplicate');
+      writeFile(strictDuplicate, 'main/a.txt', 'a');
+      writeFile(strictDuplicate, 'CHECKSUMS.txt', sha('a') + '  main/a.txt\n' + sha('a') + '  main/a.txt\n');
+      const strictDuplicateVerify = verifyBackup(strictDuplicate);
+      assertTrue(strictDuplicateVerify.ok === false && strictDuplicateVerify.problems.some((line) => line.includes('重复')),
+        '重复校验和行应失败：' + JSON.stringify(strictDuplicateVerify));
+      const strictOutOfBounds = path.join(dir, 'strict-out-of-bounds');
+      writeFile(strictOutOfBounds, 'CHECKSUMS.txt', [
+        sha('x') + '  ../escape',
+        sha('x') + '  main/../escape',
+        sha('x') + '  ./dot-file',
+        sha('x') + '  /absolute/path',
+        sha('x') + '  C:/drive/path',
+        sha('x') + '  main\\backslash.txt',
+      ].join('\n') + '\n');
+      const strictOutOfBoundsVerify = verifyBackup(strictOutOfBounds);
+      assertTrue(strictOutOfBoundsVerify.ok === false && strictOutOfBoundsVerify.problems.filter((line) => line.includes('越界')).length === 6,
+        '越界相对路径（.. / . / 绝对 / 盘符 / 反斜杠）应逐条失败：' + JSON.stringify(strictOutOfBoundsVerify));
+      const strictMissingFile = path.join(dir, 'strict-missing-file');
+      writeFile(strictMissingFile, 'CHECKSUMS.txt', sha('x') + '  main/missing.txt\n');
+      const strictMissingFileVerify = verifyBackup(strictMissingFile);
+      assertTrue(strictMissingFileVerify.ok === false && strictMissingFileVerify.problems.some((line) => line.includes('备份文件缺失')),
+        '列出文件缺失应失败：' + JSON.stringify(strictMissingFileVerify));
+      const strictNonRegular = path.join(dir, 'strict-non-regular');
+      fs.mkdirSync(path.join(strictNonRegular, 'main', 'dir-entry'), { recursive: true });
+      writeFile(strictNonRegular, 'CHECKSUMS.txt', sha('x') + '  main/dir-entry\n');
+      const strictNonRegularVerify = verifyBackup(strictNonRegular);
+      assertTrue(strictNonRegularVerify.ok === false && strictNonRegularVerify.problems.some((line) => line.includes('不是普通文件')),
+        '列出路径非普通文件应失败：' + JSON.stringify(strictNonRegularVerify));
+      const strictExtraFile = path.join(dir, 'strict-extra-file');
+      writeFile(strictExtraFile, 'main/a.txt', 'a');
+      writeFile(strictExtraFile, 'main/extra.txt', 'extra');
+      writeFile(strictExtraFile, 'CHECKSUMS.txt', sha('a') + '  main/a.txt\n');
+      const strictExtraVerify = verifyBackup(strictExtraFile);
+      assertTrue(strictExtraVerify.ok === false && strictExtraVerify.problems.some((line) => line.includes('清单外') && line.includes('main/extra.txt')),
+        '清单外普通文件应失败：' + JSON.stringify(strictExtraVerify));
+      const readonlyBefore = fs.readFileSync(path.join(backup.dir, 'CHECKSUMS.txt'), 'utf8');
+      verifyBackup(backup.dir);
+      assertTrue(fs.readFileSync(path.join(backup.dir, 'CHECKSUMS.txt'), 'utf8') === readonlyBefore, '严格复算必须只读');
+
       // ③ 列举与用量：只认本脚本的命名；备份不自动删（同名再写一次应停下，不覆盖）。
       const items = await listBackups(main);
       assertTrue(items.length === 1 && items[0].changeId === 'demo', '列举应只认本脚本写的目录');
@@ -2609,8 +2697,8 @@ export const ENTRIES = [
   // ---------- 备份删除面：默认只列候选、确认后才删、交接期间一律不删 ----------
 
   {
-    name: '366 备份清理：默认只列候选 · 确认后只删候选 · 交接锁在场拒删 · 参数误用不被静默接受',
-    run: (dir) => {
+    name: '366 备份清理与复算还原：默认只列候选 · 确认后只删候选 · 交接锁在场拒删 · 参数误用 · 严格 verify 与安全 restore',
+    run: async (dir) => {
       const backups = [];
       for (let index = 1; index <= 6; index += 1) {
         const day = String(index).padStart(2, '0');
@@ -2654,6 +2742,229 @@ export const ENTRIES = [
       const misuse = runState(['backup-prune', '--force'], dir);
       assertExit(misuse, 1);
       assertOut(misuse, 'backup-prune');
+
+      // ⑥ backup-verify：严格复算契约（只读 / 固定 JSON / 退出码）。夹具用生产 createBackup 产出的真实备份形态。
+      const backupMain = path.join(dir, 'backup-cli-root');
+      const backupMainState = '{"activeChange":"sentinel"}\n';
+      writeFile(backupMain, '.flow-comet/flow-comet-state.json', backupMainState);
+      writeFile(backupMain, '.specs/CONTEXT.md', '# CONTEXT\n');
+      writeFile(backupMain, 'tree-demo/.specs/demo/CHANGE.md', '# CHANGE\n');
+      writeFile(backupMain, 'tree-demo/.flow-comet/flow-comet-state.json', JSON.stringify({ activeChange: 'demo', status: 'completed' }) + '\n');
+      const validName = '20260101-120000-demo-handback';
+      const validDir = path.join(backupMain, '.specs', 'backups', validName);
+      const createdBackup = await createBackup({
+        mainRoot: backupMain,
+        treeRoot: path.join(backupMain, 'tree-demo'),
+        changeId: 'demo',
+        dir: validDir,
+        mainFiles: [{ rel: '.specs/CONTEXT.md', file: path.join(backupMain, '.specs', 'CONTEXT.md') }],
+        mapping: [],
+        branch: 'feat/demo',
+        treeHead: 'abc123',
+      });
+      assertTrue(createdBackup.verified === true, 'CLI 夹具备份应通过严格复算');
+      const expectedFiles = [
+        'CHECKSUMS.txt',
+        'README.txt',
+        'branch.txt',
+        'main/.specs/CONTEXT.md',
+        'mapping.json',
+        'meta.json',
+        'tree/.flow-comet/flow-comet-state.json',
+        'tree/.specs/demo/CHANGE.md',
+      ];
+      const manifestText = fs.readFileSync(path.join(validDir, 'CHECKSUMS.txt'), 'utf8');
+      const expectedRows = manifestText.split(/\r?\n/).filter((line) => line.trim() !== '').length;
+      const verifyByName = runState(['backup-verify', validName], backupMain);
+      assertExit(verifyByName, 0);
+      assertOut(verifyByName, 'VERIFY: ok');
+      assertTrue(fs.readFileSync(path.join(validDir, 'CHECKSUMS.txt'), 'utf8') === manifestText, 'backup-verify 必须只读，不得改写备份');
+      const verifyByExplicit = runState(['backup-verify', '.specs/backups/' + validName, '--json'], backupMain);
+      assertExit(verifyByExplicit, 0);
+      const verifyPayload = JSON.parse(verifyByExplicit.output);
+      assertTrue(JSON.stringify(Object.keys(verifyPayload).sort()) === JSON.stringify(['backup', 'ok', 'problems', 'rows']),
+        'backup-verify --json 字段应固定为 {ok,backup,rows,problems}：' + JSON.stringify(Object.keys(verifyPayload)));
+      assertTrue(verifyPayload.ok === true && verifyPayload.backup === validDir && verifyPayload.problems.length === 0,
+        '成功校验应回报 ok/backup/空 problems：' + JSON.stringify(verifyPayload));
+      assertTrue(verifyPayload.rows.length === expectedRows
+        && verifyPayload.rows.every((row) => typeof row.rel === 'string' && typeof row.sha256 === 'string'),
+      'rows 应逐行列出校验和行：' + JSON.stringify(verifyPayload.rows));
+      const verifyByRoot = runState(['backup-verify', validName, '--root', backupMain], dir);
+      assertExit(verifyByRoot, 0);
+      assertOut(verifyByRoot, 'VERIFY: ok');
+      const missingBackup = runState(['backup-verify', 'no-such-backup', '--json'], backupMain);
+      assertExit(missingBackup, 2);
+      const missingBackupPayload = JSON.parse(missingBackup.output);
+      assertTrue(missingBackupPayload.ok === false && missingBackupPayload.rows.length === 0 && missingBackupPayload.problems.length > 0,
+        '备份名与显式目录都不存在应校验失败并输出单对象：' + JSON.stringify(missingBackupPayload));
+
+      // 严格失败面：校验和不符 / 清单外普通文件 / 越界相对路径 / 列出文件缺失 / 非普通文件 / 清单非法/重复。
+      const sha = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
+      const corruptTamper = path.join(dir, 'verify-tamper');
+      copyTreePortable(validDir, corruptTamper);
+      fs.appendFileSync(path.join(corruptTamper, 'main', '.specs', 'CONTEXT.md'), '被改过\n');
+      const tamperRes = runState(['backup-verify', corruptTamper, '--json'], backupMain);
+      assertExit(tamperRes, 2);
+      const tamperPayload = JSON.parse(tamperRes.output);
+      assertTrue(tamperPayload.ok === false && tamperPayload.problems.some((line) => line.includes('校验和不符')),
+        '内容被改应判校验和不符：' + JSON.stringify(tamperPayload));
+      assertTrue(JSON.stringify(Object.keys(tamperPayload).sort()) === JSON.stringify(['backup', 'ok', 'problems', 'rows']),
+        '校验失败也应输出固定字段单对象');
+      const corruptExtra = path.join(dir, 'verify-extra');
+      copyTreePortable(validDir, corruptExtra);
+      writeFile(corruptExtra, 'extra.txt', '清单外普通文件\n');
+      const extraRes = runState(['backup-verify', corruptExtra], backupMain);
+      assertExit(extraRes, 2);
+      assertOut(extraRes, '清单外普通文件');
+      assertOut(extraRes, 'RECOVERY:');
+      const outOfBoundsDir = path.join(dir, 'verify-out-of-bounds');
+      writeFile(outOfBoundsDir, 'CHECKSUMS.txt', [
+        sha('x') + '  ../escape',
+        sha('x') + '  main/../escape',
+        sha('x') + '  /abs/path',
+        sha('x') + '  C:/windows/path',
+        sha('x') + '  main\\backslash.txt',
+      ].join('\n') + '\n');
+      const boundsRes = runState(['backup-verify', outOfBoundsDir], backupMain);
+      assertExit(boundsRes, 2);
+      assertOut(boundsRes, '越界');
+      const missingFileDir = path.join(dir, 'verify-missing-file');
+      writeFile(missingFileDir, 'CHECKSUMS.txt', sha('x') + '  main/missing.txt\n');
+      const missingFileRes = runState(['backup-verify', missingFileDir], backupMain);
+      assertExit(missingFileRes, 2);
+      assertOut(missingFileRes, '备份文件缺失');
+      const nonRegularDir = path.join(dir, 'verify-non-regular');
+      fs.mkdirSync(path.join(nonRegularDir, 'main', 'dir-entry'), { recursive: true });
+      writeFile(nonRegularDir, 'CHECKSUMS.txt', sha('x') + '  main/dir-entry\n');
+      const nonRegularRes = runState(['backup-verify', nonRegularDir], backupMain);
+      assertExit(nonRegularRes, 2);
+      assertOut(nonRegularRes, '不是普通文件');
+      const badLineDir = path.join(dir, 'verify-bad-line');
+      writeFile(badLineDir, 'CHECKSUMS.txt', 'not-a-checksum-line\n');
+      const badLineRes = runState(['backup-verify', badLineDir], backupMain);
+      assertExit(badLineRes, 2);
+      assertOut(badLineRes, '形态非法');
+      const duplicateDir = path.join(dir, 'verify-duplicate');
+      writeFile(duplicateDir, 'main/a.txt', 'a');
+      writeFile(duplicateDir, 'CHECKSUMS.txt', sha('a') + '  main/a.txt\n' + sha('a') + '  main/a.txt\n');
+      const duplicateRes = runState(['backup-verify', duplicateDir], backupMain);
+      assertExit(duplicateRes, 2);
+      assertOut(duplicateRes, '重复');
+      const missingManifestDir = path.join(dir, 'verify-missing-manifest');
+      fs.mkdirSync(missingManifestDir, { recursive: true });
+      const missingManifestRes = runState(['backup-verify', missingManifestDir], backupMain);
+      assertExit(missingManifestRes, 2);
+      assertOut(missingManifestRes, '缺少校验和文件');
+      const verifyUsage = runState(['backup-verify'], backupMain);
+      assertExit(verifyUsage, 1);
+      assertOut(verifyUsage, 'backup-verify');
+      const verifyBadFlag = runState(['backup-verify', validName, '--bogus'], backupMain);
+      assertExit(verifyBadFlag, 1);
+      assertOut(verifyBadFlag, 'backup-verify');
+
+      // ⑦ backup-restore：先严格 verify；目标按 lstat 必须不存在；父目录必须存在；缺 --yes 只列计划；
+      // 成功经同父级 staging 严格复算后原子落位，不切分支/不改活项目 state。
+      const restoreParent = path.join(backupMain, 'restore-sink');
+      fs.mkdirSync(restoreParent, { recursive: true });
+      const target = path.join(restoreParent, 'restored');
+      const noYes = runState(['backup-restore', validName, '--target', target], backupMain);
+      assertExit(noYes, 2);
+      assertOut(noYes, 'STOP: confirmation-required');
+      assertOut(noYes, 'BACKUP: ' + validDir);
+      assertOut(noYes, 'TARGET: ' + target);
+      assertTrue(!fs.existsSync(target) && fs.readdirSync(restoreParent).length === 0, '缺 --yes 不得创建任何路径');
+      const noYesJson = runState(['backup-restore', validName, '--target', target, '--json'], backupMain);
+      assertExit(noYesJson, 2);
+      const noYesPayload = JSON.parse(noYesJson.output);
+      assertTrue(JSON.stringify(Object.keys(noYesPayload).sort()) === JSON.stringify(['backup', 'files', 'ok', 'problems', 'target']),
+        'backup-restore --json 字段应固定为 {ok,backup,target,files,problems}：' + JSON.stringify(Object.keys(noYesPayload)));
+      assertTrue(noYesPayload.ok === false && noYesPayload.backup === validDir && noYesPayload.target === target
+        && Array.isArray(noYesPayload.files) && noYesPayload.files.length === 0 && noYesPayload.problems.length > 0,
+      '确认停止也应输出固定字段单对象：' + JSON.stringify(noYesPayload));
+      assertTrue(!fs.existsSync(target) && fs.readdirSync(restoreParent).length === 0, '确认停止不得创建任何路径');
+      // 恢复用例：补上确认后重跑同一命令即可完成。
+      const restored = runState(['backup-restore', validName, '--target', target, '--yes', '--json'], backupMain);
+      assertExit(restored, 0);
+      const restoredPayload = JSON.parse(restored.output);
+      assertTrue(JSON.stringify(Object.keys(restoredPayload).sort()) === JSON.stringify(['backup', 'files', 'ok', 'problems', 'target']),
+        '还原成功 JSON 字段固定');
+      assertTrue(restoredPayload.ok === true && restoredPayload.backup === validDir && restoredPayload.target === target
+        && restoredPayload.problems.length === 0, '还原成功应回报路径与空 problems：' + JSON.stringify(restoredPayload));
+      assertTrue(JSON.stringify(restoredPayload.files.slice().sort()) === JSON.stringify(expectedFiles),
+        '还原 files 应列出完整快照布局：' + JSON.stringify(restoredPayload.files));
+      const restoredVerify = verifyBackup(target);
+      assertTrue(restoredVerify.ok === true, '还原目标应可通过同一严格复算：' + JSON.stringify(restoredVerify));
+      assertTrue(fs.readFileSync(path.join(target, 'main', '.specs', 'CONTEXT.md'), 'utf8') === '# CONTEXT\n',
+        '还原内容应与备份快照一致');
+      assertTrue(fs.readdirSync(restoreParent).join(',') === 'restored',
+        '还原后父目录只应多出目标、不得残留 staging：' + fs.readdirSync(restoreParent).join(', '));
+      assertTrue(fs.readFileSync(path.join(validDir, 'CHECKSUMS.txt'), 'utf8') === manifestText, '还原不得改写备份源');
+      assertTrue(fs.readFileSync(path.join(backupMain, '.flow-comet', 'flow-comet-state.json'), 'utf8') === backupMainState,
+        '还原不得改写活项目 state');
+
+      // 目标已存在（文件 / 目录含空目录 / 符号链接 / 断链）一律拒绝且不改写，也不留 staging。
+      writeFile(restoreParent, 'occupied-file', 'keep\n');
+      const occupiedFile = path.join(restoreParent, 'occupied-file');
+      const existingFileRes = runState(['backup-restore', validName, '--target', occupiedFile, '--yes', '--json'], backupMain);
+      assertExit(existingFileRes, 2);
+      const existingFilePayload = JSON.parse(existingFileRes.output);
+      assertTrue(existingFilePayload.ok === false && existingFilePayload.problems.some((line) => line.includes('目标已存在')),
+        '已存在文件应拒绝：' + JSON.stringify(existingFilePayload));
+      assertTrue(fs.readFileSync(occupiedFile, 'utf8') === 'keep\n', '拒绝时不得改写已存在文件');
+      const occupiedEmptyDir = path.join(restoreParent, 'occupied-empty-dir');
+      fs.mkdirSync(occupiedEmptyDir);
+      const existingDirRes = runState(['backup-restore', validName, '--target', occupiedEmptyDir, '--yes'], backupMain);
+      assertExit(existingDirRes, 2);
+      assertOut(existingDirRes, 'STOP: target-exists');
+      assertTrue(fs.existsSync(occupiedEmptyDir) && fs.readdirSync(occupiedEmptyDir).length === 0,
+        '拒绝时不得改写已存在空目录（Windows rename 会 EPERM）');
+      const linkDest = path.join(restoreParent, 'link-dest');
+      fs.mkdirSync(linkDest);
+      const occupiedLink = path.join(restoreParent, 'occupied-link');
+      fs.symlinkSync(linkDest, occupiedLink, process.platform === 'win32' ? 'junction' : 'dir');
+      const existingLinkRes = runState(['backup-restore', validName, '--target', occupiedLink, '--yes'], backupMain);
+      assertExit(existingLinkRes, 2);
+      assertOut(existingLinkRes, 'STOP: target-exists');
+      assertTrue(fs.lstatSync(occupiedLink).isSymbolicLink() && fs.readdirSync(linkDest).length === 0,
+        '拒绝时不得改写符号链接目标');
+      const brokenLink = path.join(restoreParent, 'broken-link');
+      const brokenDest = path.join(restoreParent, 'missing-link-dest');
+      fs.symlinkSync(brokenDest, brokenLink, process.platform === 'win32' ? 'junction' : 'file');
+      const brokenRes = runState(['backup-restore', validName, '--target', brokenLink, '--yes', '--json'], backupMain);
+      assertExit(brokenRes, 2);
+      const brokenPayload = JSON.parse(brokenRes.output);
+      assertTrue(brokenPayload.ok === false && brokenPayload.problems.some((line) => line.includes('目标已存在')),
+        '断链目标应按 lstat 拒绝：' + JSON.stringify(brokenPayload));
+      assertTrue(fs.lstatSync(brokenLink).isSymbolicLink() && !fs.existsSync(brokenDest),
+        '断链目标应保持原样且不创建指向路径');
+
+      // 父目录必须已存在（缺失拒绝且不创建任何目录/路径）。
+      const missingParentTarget = path.join(restoreParent, 'missing-parent', 'nested', 'restored');
+      const missingParentRes = runState(['backup-restore', validName, '--target', missingParentTarget, '--yes', '--json'], backupMain);
+      assertExit(missingParentRes, 2);
+      const missingParentPayload = JSON.parse(missingParentRes.output);
+      assertTrue(missingParentPayload.ok === false && missingParentPayload.problems.some((line) => line.includes('父目录')),
+        '父目录缺失应拒绝：' + JSON.stringify(missingParentPayload));
+      assertTrue(!fs.existsSync(path.join(restoreParent, 'missing-parent')), '父目录缺失时不得创建任何目录或路径');
+
+      // 备份严格校验失败时先停（不建目标）；修好备份后重跑成功（恢复用例）。
+      const corruptRestoreTarget = path.join(restoreParent, 'from-corrupt');
+      const corruptRestore = runState(['backup-restore', corruptExtra, '--target', corruptRestoreTarget, '--yes', '--json'], backupMain);
+      assertExit(corruptRestore, 2);
+      const corruptRestorePayload = JSON.parse(corruptRestore.output);
+      assertTrue(corruptRestorePayload.ok === false && corruptRestorePayload.problems.some((line) => line.includes('清单外')),
+        '备份校验失败时还原应停下并报问题：' + JSON.stringify(corruptRestorePayload));
+      assertTrue(!fs.existsSync(corruptRestoreTarget), '备份校验失败不得创建目标');
+      fs.rmSync(path.join(corruptExtra, 'extra.txt'));
+      const recoveredRestore = runState(['backup-restore', corruptExtra, '--target', corruptRestoreTarget, '--yes'], backupMain);
+      assertExit(recoveredRestore, 0);
+      assertOut(recoveredRestore, 'RESTORED: ' + corruptRestoreTarget);
+      assertTrue(verifyBackup(corruptRestoreTarget).ok === true, '修复备份后重跑还原应成功且可复算');
+      const leftoverStaging = fs.readdirSync(restoreParent).filter((name) => name.startsWith('.flow-comet-restore-'));
+      assertTrue(leftoverStaging.length === 0, '失败/拒绝路径不得残留 staging：' + leftoverStaging.join(', '));
+      const restoreUsage = runState(['backup-restore', validName], backupMain);
+      assertExit(restoreUsage, 1);
+      assertOut(restoreUsage, 'backup-restore');
     },
   },
 

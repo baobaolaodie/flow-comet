@@ -13,6 +13,7 @@ import { RUNTIME_STATE_PATH, writeJsonAtomic } from '../state-schema.mjs';
 import { nowTimestamp } from '../time-utils.mjs';
 import { isChangeIdShape } from './lifecycle-kernel.mjs';
 import { DEFAULT_BRANCH_PREFIX, normalizeBranchPrefix } from './tree-core.mjs';
+import { copyTreePortable } from './fs-portable.mjs';
 
 // 收尾脚本位置（只用于生成可照抄命令的脚本文本，不导入 CLI 入口）：与 CLI 自身的 SCRIPT_PATH 同源。
 const HANDBACK_SCRIPT_PATH = fileURLToPath(new URL('../change-handback.mjs', import.meta.url));
@@ -214,6 +215,22 @@ export function backupDirFor(mainRoot, changeId, date = new Date()) {
   return path.join(path.resolve(String(mainRoot)), ...BACKUP_DIR_RELATIVE.split('/'), backupDirName(changeId, date));
 }
 
+// 备份 CLI 的 <backup-name-or-dir> 解析（ADR-031）：path.resolve(root, arg) 已是目录 → 显式目录；
+// 否则按备份名解析为 <root>/.specs/backups/<name>；两处都不是目录即拒绝（调用方按校验失败 exit 2）。
+export function resolveBackupDirectory(projectRoot, nameOrDir) {
+  const root = path.resolve(String(projectRoot ?? process.cwd()));
+  const explicit = path.resolve(root, String(nameOrDir));
+  if (isDirectoryPath(explicit)) return { ok: true, dir: explicit, backup: explicit, problems: [] };
+  const named = path.join(root, ...BACKUP_DIR_RELATIVE.split('/'), String(nameOrDir));
+  if (isDirectoryPath(named)) return { ok: true, dir: named, backup: named, problems: [] };
+  return {
+    ok: false,
+    dir: null,
+    backup: named,
+    problems: ['备份目录不存在：' + explicit + '；按备份名的落点也不是目录：' + named],
+  };
+}
+
 // ---------- journal（进度锚：失败可重跑，重跑不重复做已完成的步骤） ----------
 
 export function journalPath(treeRoot, changeId) {
@@ -365,27 +382,89 @@ export function collectChecksums(dir) {
   return rows;
 }
 
+// 备份目录内普通文件的相对路径清单（POSIX 形态，排序）：严格复算的「清单外普通文件」判据与
+// restore 的 files 回报共用这一份遍历，不再各写一份 walk。
+export function listBackupFiles(dir) {
+  const root = path.resolve(String(dir ?? ''));
+  const files = [];
+  const walk = (current) => {
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) { walk(full); continue; }
+      if (entry.isFile()) files.push(toPosix(path.relative(root, full)));
+    }
+  };
+  walk(root);
+  files.sort();
+  return files;
+}
+
+const CHECKSUMS_FILE_NAME = 'CHECKSUMS.txt';
+const CHECKSUM_LINE = /^([0-9a-f]{64})  (.+)$/;
+
+// 校验和清单里的相对路径必须是备份目录内的 POSIX 相对路径：拒绝绝对路径 / 盘符 / 反斜杠 /
+// 空段 / . / ..（在拼接目标前先判定，绝不用越界路径去 stat/读文件）。
+function checksumRelativePathProblems(relative) {
+  const reasons = [];
+  if (relative.includes('\0')) reasons.push('含 NUL');
+  if (relative.startsWith('/')) reasons.push('绝对路径');
+  if (/^[A-Za-z]:/.test(relative)) reasons.push('含盘符');
+  if (relative.includes('\\')) reasons.push('含反斜杠');
+  if (relative.split('/').some((segment) => segment === '' || segment === '.' || segment === '..')) reasons.push('含空段/./..');
+  return reasons;
+}
+
+// 严格复算（只读）：CHECKSUMS 存在且非空、每行 64hex + 两空格 + POSIX 相对路径、无重复、路径不越界、
+// 列出路径是普通文件、sha256 一致、备份目录内除 CHECKSUMS.txt 外不得有清单外普通文件。
+// 任一失败都收集进 problems 并判 ok=false（out-of-bounds / 重复 / 形态非法的行不会用于读文件）。
 export function verifyBackup(dir) {
   const root = path.resolve(String(dir ?? ''));
-  const file = path.join(root, 'CHECKSUMS.txt');
-  const text = readTextIfExists(file);
-  if (text === null) return { ok: false, problems: ['缺少校验和文件：' + file], rows: [] };
+  let rootStat;
+  try { rootStat = fs.lstatSync(root); } catch { return { ok: false, problems: ['备份目录不存在：' + root], rows: [] }; }
+  if (!rootStat.isDirectory()) return { ok: false, problems: ['备份目录不是目录：' + root], rows: [] };
+  const file = path.join(root, CHECKSUMS_FILE_NAME);
+  let manifestStat;
+  try { manifestStat = fs.lstatSync(file); } catch { return { ok: false, problems: ['缺少校验和文件：' + file], rows: [] }; }
+  if (!manifestStat.isFile()) return { ok: false, problems: ['校验和文件不是普通文件：' + file], rows: [] };
+  const text = fs.readFileSync(file, 'utf8');
   if (text.trim() === '') return { ok: false, problems: ['校验和清单为空：' + file], rows: [] };
   const rows = [];
   const problems = [];
+  const seen = new Set();
   for (const line of text.split(/\r?\n/)) {
     if (line.trim() === '') continue;
-    const match = /^([0-9a-f]{64})  (.+)$/.exec(line);
+    const match = CHECKSUM_LINE.exec(line);
     if (!match) { problems.push('校验和行形态非法：' + line); continue; }
     const relative = match[2];
+    const pathProblems = checksumRelativePathProblems(relative);
+    if (pathProblems.length > 0) { problems.push('相对路径越界（' + pathProblems.join('；') + '）：' + relative); continue; }
+    if (seen.has(relative)) { problems.push('校验和清单重复条目：' + relative); continue; }
+    seen.add(relative);
     const target = path.join(root, ...relative.split('/'));
-    const bytes = readBytesIfExists(target);
-    if (bytes === null) { problems.push('备份文件缺失：' + relative); continue; }
+    let entry;
+    try { entry = fs.lstatSync(target); } catch (error) {
+      if (error !== null && error !== undefined && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) {
+        problems.push('备份文件缺失：' + relative);
+        continue;
+      }
+      throw error;
+    }
+    if (!entry.isFile()) { problems.push('备份文件不是普通文件：' + relative); continue; }
+    const bytes = fs.readFileSync(target);
     const actual = createHash('sha256').update(bytes).digest('hex');
     if (actual !== match[1]) problems.push('校验和不符：' + relative);
     rows.push({ rel: relative, sha256: match[1] });
   }
+  for (const rel of listBackupFiles(root)) {
+    if (rel === CHECKSUMS_FILE_NAME) continue;
+    if (!seen.has(rel)) problems.push('清单外普通文件：' + rel);
+  }
   return { ok: problems.length === 0, problems, rows };
+}
+
+// restore 的复制原语：完整快照布局逐目录/逐文件复制（生产与测试共用的便携实现，不经 fs.cpSync）。
+export function copyBackupSnapshot(sourceDir, targetDir) {
+  copyTreePortable(sourceDir, targetDir);
 }
 
 // ---------- 收尾清单与停止报文 ----------
