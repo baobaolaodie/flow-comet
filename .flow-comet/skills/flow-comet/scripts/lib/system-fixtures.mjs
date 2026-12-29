@@ -10,7 +10,8 @@
 //
 // 内容分族（自上而下）：① 状态 / git / 工件与 Return Contract 夹具；② 修复回路真实命令链路夹具；
 // ③ explain 契约对账夹具；④ 多趟链路材料；⑤ 分发面（npm 包形态）判据与包体断言；⑥ 安装器升级
-// 路径清理与镜像根 fail-closed；⑦ 桥接 loader 版本戳重装；⑧ hook 注入命令形态判定。
+// 路径清理与镜像根 fail-closed；⑦ 桥接 loader 版本戳重装；⑧ hook 注入命令形态判定；
+// ⑨ 受限沙箱 git EPERM 预载、K1 假包载体与收尾交接夹具。
 //
 // 路径推导：本模块位于 `<技能包>/scripts/lib/`，`SCRIPTS_DIR` 由 import.meta.url 相对推导——技能树内
 // 兄弟脚本路径一律由它拼接，取用方不再各自推导同一条路径。
@@ -1769,7 +1770,135 @@ export function writeHandbackScenario(baseDir, options = {}) {
   write(tree, '.specs/CHANGELOG.md', HANDBACK_CHANGELOG_BASE.replace('|---|---|---|---|---|\n',
     '|---|---|---|---|---|\n| 2026-12-14 | ' + change + ' | 树行 | — | L-004 |\n'));
   write(main, '.specs/LESSONS.md', HANDBACK_LESSONS_BASE + '### L-004 · [proc] 主仓条目\n主仓正文\n\n');
-  if (options.seedMissing) fs.rmSync(seedDir, { recursive: true, force: true });
   if (options.archiveExists) write(main, '.specs/archive/' + archiveName + '/OLD.md', '主仓已有同名归档\n');
   return { main, tree, change, archiveName, seedDir };
+}
+
+// ---------- ⑨ 受限沙箱 git EPERM 预载 / K1 假包载体（依赖叶化共享夹具） ----------
+
+// 受限沙箱测试预载（K1 / K15 / O1 共用）：dsh Windows ACL 受限令牌沙箱下，pipe stdio 在 spawn 层
+// 被拒 EPERM——git 的 execFileSync / execSync 抛 EPERM，任意 spawnSync 带 pipe stdio 返回
+// error.code=EPERM；只有改走文件型 stdio 回退的共享捕获能继续。FLOW_COMET_GIT_FORCE_EPERM=1 与
+// FLOW_COMET_TEST_GIT_PIPE_EPERM=1 任一启用；FLOW_COMET_TEST_FAKE_FLOWKIT_CLONE 另在预载接缝
+// 模拟 flow-kit clone/checkout 成功（1）或失败（fail），不依赖外网。
+export function writeGitEpermPreload(dir, fileName = 'git-eperm-preload.cjs') {
+  const file = path.join(dir, fileName);
+  fs.writeFileSync(file, [
+    "const cp = require('child_process');",
+    "const fs = require('fs');",
+    "const path = require('path');",
+    "const { syncBuiltinESMExports } = require('module');",
+    "const isGitFile = (file) => path.basename(String(file)).toLowerCase().replace(/\\.exe$/, '') === 'git';",
+    "const isGitCommand = (command) => /^\\s*git(\\.exe)?(\\s|$)/i.test(String(command));",
+    "const fakeCloneMode = process.env.FLOW_COMET_TEST_FAKE_FLOWKIT_CLONE;",
+    "const simulateClone = (args) => {",
+    "  if (!fakeCloneMode || !Array.isArray(args)) return null;",
+    "  const isClone = args[0] === 'clone';",
+    "  const isCheckout = args[0] === '-C' && args[2] === 'checkout';",
+    "  if (!isClone && !isCheckout) return null;",
+    "  if (fakeCloneMode === 'fail') return { ok: false };",
+    "  if (isClone) {",
+    "    const dst = args[args.length - 1];",
+    "    fs.mkdirSync(path.join(dst, 'templates'), { recursive: true });",
+    "    fs.writeFileSync(path.join(dst, 'templates', 'CHANGE.md'), '# fake upstream\\n', 'utf8');",
+    "  }",
+    "  return { ok: true };",
+    "};",
+    "if (fakeCloneMode) {",
+    "  const originalExecFileSync = cp.execFileSync;",
+    "  cp.execFileSync = function (file, args, options) {",
+    "    if (isGitFile(file)) {",
+    "      const sim = simulateClone(args);",
+    "      if (sim) {",
+    "        if (!sim.ok) { const e = new Error('Command failed: git ' + args.join(' ')); e.status = 1; throw e; }",
+    "        return 'ok\\n';",
+    "      }",
+    "    }",
+    "    return originalExecFileSync.apply(this, arguments);",
+    "  };",
+    "  const originalSpawnSync = cp.spawnSync;",
+    "  cp.spawnSync = function (command, args, options) {",
+    "    if (isGitFile(command) || isGitCommand(command)) {",
+    "      const sim = simulateClone(args);",
+    "      if (sim) {",
+    "        if (!sim.ok) return { pid: 0, output: null, status: 1, signal: null, error: undefined };",
+    "        return { pid: 0, output: [null, 'ok\\n', ''], status: 0, signal: null, error: undefined };",
+    "      }",
+    "    }",
+    "    return originalSpawnSync.apply(this, arguments);",
+    "  };",
+    "}",
+    "if (process.env.FLOW_COMET_GIT_FORCE_EPERM === '1' || process.env.FLOW_COMET_TEST_GIT_PIPE_EPERM === '1') {",
+    "  const eperm = (label) => { const error = new Error('spawnSync ' + label + ' EPERM（测试预载模拟受限沙箱管道 stdio 拒绝）'); error.code = 'EPERM'; error.errno = -4048; return error; };",
+    "  const originalExecFileSync = cp.execFileSync;",
+    "  cp.execFileSync = function (file, args, options) { if (isGitFile(file)) throw eperm(String(file)); return originalExecFileSync.apply(this, arguments); };",
+    "  const originalExecSync = cp.execSync;",
+    "  cp.execSync = function (command, options) { if (isGitCommand(command)) throw eperm('git'); return originalExecSync.apply(this, arguments); };",
+    "  const hasPipeStdio = (stdio) => {",
+    "    if (stdio === undefined || stdio === null || stdio === 'pipe' || stdio === 'overlapped') return true;",
+    "    if (!Array.isArray(stdio)) return false;",
+    "    return stdio.some((entry) => entry === undefined || entry === null || entry === 'pipe' || entry === 'overlapped');",
+    "  };",
+    "  const originalSpawnSync = cp.spawnSync;",
+    "  cp.spawnSync = function (command, args, options) {",
+    "    const opts = Array.isArray(args) ? options : args;",
+    "    if (hasPipeStdio(opts && typeof opts === 'object' ? opts.stdio : undefined)) return { pid: 0, output: null, status: null, signal: null, error: eperm(String(command)) };",
+    "    return originalSpawnSync.apply(this, arguments);",
+    "  };",
+    "}",
+    "syncBuiltinESMExports();",
+    "",
+  ].join('\n'), 'utf8');
+  return file;
+}
+
+// 预载注入的 NODE_OPTIONS 值（反斜杠归一为正斜杠，避免 JSON 引号在多平台上的转义歧义）。
+export function preloadNodeOptions(preloadFile) {
+  return '--require ' + JSON.stringify(preloadFile.split('\\').join('/'));
+}
+
+// 强制 EPERM 运行环境（与 writeGitEpermPreload 配套）：git-capture 测试钩子 + 预载注入。
+export function forcedGitEnv(preloadFile, extras = {}) {
+  return {
+    FLOW_COMET_GIT_FORCE_EPERM: '1',
+    NODE_OPTIONS: preloadNodeOptions(preloadFile),
+    ...extras,
+  };
+}
+
+// K1 假包载体：在 <hostDir>/node_modules/<packageName> 落 npm 包的最小真实形态——
+// scripts/ 面照 package.json files 白名单搬运；技能包只铺安装器静态需要的叶模块
+// lib/git-capture.mjs 与随包版本标记 INSTALLED_VERSION，不再为引擎图复制整棵技能树
+// （安装器链若再静态牵连引擎模块，包内直跑会在加载期 ERR_MODULE_NOT_FOUND 当场暴露）。
+export function writeFakePackageCarrier(hostDir, options = {}) {
+  const repoRoot = options.repoRoot ?? REPO_ROOT;
+  const pkg = path.join(hostDir, 'node_modules', 'flow-comet');
+  const manifest = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+  const packedScripts = (manifest.files || []).filter((entry) => typeof entry === 'string' && entry.startsWith('scripts/'));
+  if (packedScripts.length === 0) {
+    throw new Error('package.json 的 files 白名单未声明任何 scripts/ 条目（包内直跑无从构造）');
+  }
+  for (const rel of packedScripts) {
+    const from = path.join(repoRoot, ...rel.split('/'));
+    const to = path.join(pkg, ...rel.split('/'));
+    if (!fs.existsSync(from)) throw new Error('files 白名单声明的路径不在场: ' + rel);
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    if (fs.statSync(from).isDirectory()) copyTreePortable(from, to);
+    else fs.copyFileSync(from, to);
+  }
+  const skillsDeclared = (manifest.files || []).some((entry) => typeof entry === 'string'
+    && (entry === '.flow-comet/skills' || entry.startsWith('.flow-comet/skills/')));
+  const skillFiles = [];
+  if (skillsDeclared) {
+    for (const rel of ['.flow-comet/skills/flow-comet/scripts/lib/git-capture.mjs', '.flow-comet/skills/flow-comet/INSTALLED_VERSION']) {
+      const from = path.join(repoRoot, ...rel.split('/'));
+      const to = path.join(pkg, ...rel.split('/'));
+      if (!fs.existsSync(from)) throw new Error('包载体缺少安装器所需技能文件: ' + rel);
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      fs.copyFileSync(from, to);
+      skillFiles.push(path.relative(path.join(pkg, '.flow-comet', 'skills'), to).split(path.sep).join('/'));
+    }
+  }
+  skillFiles.sort();
+  return { pkg, skillFiles };
 }

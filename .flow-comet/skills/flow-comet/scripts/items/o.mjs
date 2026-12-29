@@ -32,6 +32,7 @@ import {
   commitAll,
   createChangeTree,
   fakeInstallerEnv,
+  forcedGitEnv,
   gitRun,
   handoverLockPath,
   handoverLockRecord,
@@ -45,6 +46,7 @@ import {
   writeChangeArtifactDir,
   writeClaimRecord,
   writeFakeInstaller,
+  writeGitEpermPreload,
   writeGuardProtocol,
   writeHandoverLock,
   writeHandbackScenario,
@@ -81,48 +83,6 @@ function listTmpFiles(root) {
   };
   walk(root);
   return found;
-}
-
-// 受限沙箱测试预载：让子进程里的 pipe 捕获在 spawn 层被拒 EPERM，模拟 dsh Windows ACL 受限令牌沙箱
-// —— git 的 execFileSync / execSync 抛 EPERM，任意 spawnSync 带 pipe stdio 返回 error.code=EPERM
-// （与 Node 在受限会话中的返回形态一致）；只有改走文件型 stdio 回退的共享捕获能继续。
-// FLOW_COMET_GIT_FORCE_EPERM=1 同时保留给 runGitCapture 自身的环境钩子，两条路径独立生效。
-function writeGitEpermPreload(dir) {
-  const file = path.join(dir, 'git-eperm-preload.cjs');
-  fs.writeFileSync(file, [
-    "const cp = require('child_process');",
-    "const path = require('path');",
-    "if (process.env.FLOW_COMET_GIT_FORCE_EPERM === '1') {",
-    "  const isGitFile = (file) => path.basename(String(file)).toLowerCase().replace(/\\.exe$/, '') === 'git';",
-    "  const isGitCommand = (command) => /^\\s*git(\\.exe)?(\\s|$)/i.test(String(command));",
-    "  const eperm = (label) => { const error = new Error('spawnSync ' + label + ' EPERM（测试预载模拟受限沙箱管道 stdio 拒绝）'); error.code = 'EPERM'; error.errno = -4048; return error; };",
-    "  const originalExecFileSync = cp.execFileSync;",
-    "  cp.execFileSync = function (file, args, options) { if (isGitFile(file)) throw eperm(String(file)); return originalExecFileSync.apply(this, arguments); };",
-    "  const originalExecSync = cp.execSync;",
-    "  cp.execSync = function (command, options) { if (isGitCommand(command)) throw eperm('git'); return originalExecSync.apply(this, arguments); };",
-    "  const hasPipeStdio = (stdio) => {",
-    "    if (stdio === undefined || stdio === null || stdio === 'pipe' || stdio === 'overlapped') return true;",
-    "    if (!Array.isArray(stdio)) return false;",
-    "    return stdio.some((entry) => entry === undefined || entry === null || entry === 'pipe' || entry === 'overlapped');",
-    "  };",
-    "  const originalSpawnSync = cp.spawnSync;",
-    "  cp.spawnSync = function (command, args, options) {",
-    "    const opts = Array.isArray(args) ? options : args;",
-    "    if (hasPipeStdio(opts && typeof opts === 'object' ? opts.stdio : undefined)) return { pid: 0, output: null, status: null, signal: null, error: eperm(String(command)) };",
-    "    return originalSpawnSync.apply(this, arguments);",
-    "  };",
-    "}",
-    "",
-  ].join('\n'), 'utf8');
-  return file;
-}
-
-function forcedGitEnv(preloadFile, extras = {}) {
-  return {
-    FLOW_COMET_GIT_FORCE_EPERM: '1',
-    NODE_OPTIONS: '--require ' + JSON.stringify(preloadFile.split('\\').join('/')),
-    ...extras,
-  };
 }
 
 // 收尾交接测试预载：让主仓 `.specs/` 直接子文件的原子写 rename 像被并发写者占住一样失败

@@ -16,6 +16,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { spawnSync } from 'child_process';
+import { builtinModules } from 'module';
 import { pathToFileURL } from 'url';
 import {
   assertExit,
@@ -31,6 +32,7 @@ import {
 } from '../lib/test-helpers.mjs';
 import {
   BUILTIN_PROTOCOL_SOURCE,
+  PREPARE_ENV,
   REPO_ROOT,
   SCRIPTS_DIR,
 } from '../lib/test-fixtures.mjs';
@@ -2779,6 +2781,144 @@ export const ENTRIES = [
         fallbackProcess.status === 3 && fallbackProcess.stdout === 'out-line\n' && fallbackProcess.stderr === 'err-line\n' && !fallbackProcess.error,
         '强制 EPERM 回退下进程捕获应保留退出码与输出（实际 status=' + String(fallbackProcess.status) + ' stdout=' + JSON.stringify(fallbackProcess.stdout) + ' stderr=' + JSON.stringify(fallbackProcess.stderr) + '）'
       );
+      // 默认 cwd 三来源：显式 cwd > FLOW_COMET_RUN_ROOT > process.cwd()（git-capture 只依赖 Node 内置，
+      // 不再经 state-io 的运行根）。三条各造一个 git 工作目录与唯一标记，调用不带 cwd 时按来源命中。
+      const cwdCaseRoots = {
+        explicit: path.join(dir, 'capture-cwd-explicit'),
+        env: path.join(dir, 'capture-cwd-env'),
+        fallback: path.join(dir, 'capture-cwd-fallback'),
+      };
+      for (const [kind, root] of Object.entries(cwdCaseRoots)) {
+        fs.mkdirSync(root, { recursive: true });
+        spawnSync('git', ['init', '-q'], { cwd: root, stdio: 'ignore' });
+        spawnSync('git', ['config', 'fixture.cwd', kind], { cwd: root, stdio: 'ignore' });
+        fs.writeFileSync(path.join(root, 'marker.txt'), kind, 'utf8');
+      }
+      const processCwdProbe = "process.stdout.write(require('fs').readFileSync('marker.txt','utf8'))";
+      const captureCwd = (opts) => ({
+        git: runGitCapture(['config', '--get', 'fixture.cwd'], opts).trim(),
+        process: runProcessCapture(process.execPath, ['-e', processCwdProbe], { encoding: 'utf8', timeout: 120000, ...opts }).stdout,
+      });
+      const prevRunRoot = process.env.FLOW_COMET_RUN_ROOT;
+      const prevProcessCwd = process.cwd();
+      let cwdResults;
+      try {
+        process.env.FLOW_COMET_RUN_ROOT = cwdCaseRoots.env;
+        const explicitResult = captureCwd({ cwd: cwdCaseRoots.explicit });
+        const envResult = captureCwd({});
+        delete process.env.FLOW_COMET_RUN_ROOT;
+        process.chdir(cwdCaseRoots.fallback);
+        const fallbackResult = captureCwd({});
+        cwdResults = { explicit: explicitResult, env: envResult, fallback: fallbackResult };
+      } finally {
+        process.chdir(prevProcessCwd);
+        if (prevRunRoot === undefined) delete process.env.FLOW_COMET_RUN_ROOT;
+        else process.env.FLOW_COMET_RUN_ROOT = prevRunRoot;
+      }
+      assertTrue(cwdResults.explicit.git === 'explicit' && cwdResults.explicit.process === 'explicit',
+        '显式 cwd 应同时决定 runGitCapture/runProcessCapture 目录：' + JSON.stringify(cwdResults.explicit));
+      assertTrue(cwdResults.env.git === 'env' && cwdResults.env.process === 'env',
+        '未传 cwd 时应回退 FLOW_COMET_RUN_ROOT（runGitCapture/runProcessCapture）：' + JSON.stringify(cwdResults.env));
+      assertTrue(cwdResults.fallback.git === 'fallback' && cwdResults.fallback.process === 'fallback',
+        'FLOW_COMET_RUN_ROOT 缺席时默认 cwd 应回退 process.cwd()：' + JSON.stringify(cwdResults.fallback));
+
+      // 依赖方向静态断言：生产脚本不 import test-helpers.mjs；引擎 lib 不 import 带 main() 的 CLI 入口
+      // （测试夹具按显式清单排除）；git-capture.mjs 仅 Node 内置依赖；安装器静态链不加载引擎模块图。
+      const readImportSpecifiers = (file) => {
+        const text = fs.readFileSync(file, 'utf8');
+        const specs = [];
+        const stat = /^\s*(?:import|export)\s+(?:[^;]*?\s+from\s+)?['"]([^'"]+)['"]/gm;
+        let match;
+        while ((match = stat.exec(text)) !== null) specs.push(match[1]);
+        const dyn = /\bimport\(\s*['"]([^'"]+)['"]\s*\)/g;
+        while ((match = dyn.exec(text)) !== null) specs.push(match[1]);
+        return specs;
+      };
+      const listScriptFiles = (root) => {
+        const files = [];
+        const walk = (current) => {
+          for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+            const full = path.join(current, entry.name);
+            if (entry.isDirectory()) walk(full);
+            else if (entry.isFile() && entry.name.endsWith('.mjs')) files.push(full);
+          }
+        };
+        walk(root);
+        return files;
+      };
+      const scriptsRoot = SCRIPTS_DIR;
+      const relScript = (file) => path.relative(scriptsRoot, file).split(path.sep).join('/');
+      // 测试面显式清单：依赖方向规则只约束生产面；夹具/套件是例外，集中列在这里。
+      const testFaceExplicit = new Set([
+        'guard-self-test.mjs',
+        'system-test.mjs',
+        'lib/test-helpers.mjs',
+        'lib/test-fixtures.mjs',
+        'lib/test-assertions.mjs',
+        'lib/system-fixtures.mjs',
+        'lib/text-anchor-checks.mjs',
+      ]);
+      const isTestFace = (rel) => testFaceExplicit.has(rel) || rel.startsWith('scenarios/') || rel.startsWith('items/');
+      const scriptFiles = listScriptFiles(scriptsRoot);
+      const testHelpersFile = path.join(scriptsRoot, 'lib', 'test-helpers.mjs');
+      for (const file of scriptFiles) {
+        const rel = relScript(file);
+        if (isTestFace(rel)) continue;
+        for (const spec of readImportSpecifiers(file)) {
+          if (!spec.startsWith('.')) continue;
+          assertTrue(path.resolve(path.dirname(file), spec) !== testHelpersFile,
+            '生产脚本不得 import test-helpers.mjs：' + rel + ' → ' + spec);
+        }
+      }
+      const cliEntryFiles = new Set();
+      for (const file of scriptFiles) {
+        const rel = relScript(file);
+        if (rel.startsWith('lib/') || rel.startsWith('scenarios/') || rel.startsWith('items/') || isTestFace(rel)) continue;
+        if (/\b(?:async\s+)?function\s+main\s*\(/.test(fs.readFileSync(file, 'utf8'))) cliEntryFiles.add(file);
+      }
+      assertTrue(cliEntryFiles.has(path.join(scriptsRoot, 'change-tree.mjs')) && cliEntryFiles.has(path.join(scriptsRoot, 'change-handback.mjs')),
+        '依赖方向断言应识别带 main() 的 CLI 入口：' + [...cliEntryFiles].map(relScript).join(', '));
+      for (const file of scriptFiles) {
+        const rel = relScript(file);
+        if (!rel.startsWith('lib/') || isTestFace(rel)) continue;
+        for (const spec of readImportSpecifiers(file)) {
+          if (!spec.startsWith('.')) continue;
+          const target = path.resolve(path.dirname(file), spec);
+          assertTrue(!cliEntryFiles.has(target), '引擎 lib 不得 import 带 main() 的 CLI 入口：' + rel + ' → ' + relScript(target));
+        }
+      }
+      const gitCaptureFile = path.join(scriptsRoot, 'lib', 'git-capture.mjs');
+      const gitCaptureSpecs = readImportSpecifiers(gitCaptureFile);
+      const builtinSet = new Set(builtinModules);
+      const nonBuiltin = gitCaptureSpecs.filter((spec) => !(spec.startsWith('node:') || builtinSet.has(spec)));
+      assertTrue(gitCaptureSpecs.length > 0, 'git-capture.mjs 应含内置模块 import（断言非空防失明）');
+      assertTrue(nonBuiltin.length === 0, 'git-capture.mjs 只允许 Node 内置依赖（实际非内置=' + nonBuiltin.join(', ') + '）');
+      // 安装器静态链不加载引擎模块图：从 prepare-env 出发的本地闭包只允许技能包叶模块 git-capture.mjs；
+      // 安装副本无仓库安装器脚本时显式出声跳过（未验证 ≠ 通过）。
+      if (fs.existsSync(PREPARE_ENV)) {
+        const skillRootPrefix = path.join(REPO_ROOT, '.flow-comet', 'skills') + path.sep;
+        const visited = new Set();
+        const installerSkillFiles = new Set();
+        const pending = [PREPARE_ENV];
+        while (pending.length > 0) {
+          const current = pending.pop();
+          if (visited.has(current)) continue;
+          visited.add(current);
+          for (const spec of readImportSpecifiers(current)) {
+            if (!spec.startsWith('.')) continue;
+            const target = path.resolve(path.dirname(current), spec);
+            assertTrue(fs.existsSync(target), '安装器静态 import 目标应存在：' + current + ' → ' + spec);
+            if (target.startsWith(skillRootPrefix)) installerSkillFiles.add(target);
+            if (target.endsWith('.mjs')) pending.push(target);
+          }
+        }
+        const expectedLeaf = path.join(REPO_ROOT, '.flow-comet', 'skills', 'flow-comet', 'scripts', 'lib', 'git-capture.mjs');
+        const loadedRel = [...installerSkillFiles].sort().map((file) => path.relative(REPO_ROOT, file).split(path.sep).join('/'));
+        assertTrue(installerSkillFiles.size === 1 && installerSkillFiles.has(expectedLeaf),
+          '安装器静态链只允许加载技能包叶模块 git-capture.mjs（不加载引擎模块图），实际: ' + JSON.stringify(loadedRel));
+      } else {
+        console.log('SKIP: 安装器静态链断言（当前为安装副本，仓库根无 scripts/prepare-env.mjs）');
+      }
     },
   },
   // ---------- 平台事实与技能册：版本 / surface 三态 / cwd 语义对照 / 节点纪律 ----------

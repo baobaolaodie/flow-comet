@@ -11,8 +11,8 @@ import path from 'path';
 import os from 'os';
 import { execFileSync, spawnSync } from 'child_process';
 import { pathToFileURL } from 'url';
-import { assertExit, assertNotOut, assertOut, assertTrue, baseState, copyTreePortable, runHook, runState, writeFile, writeState } from '../lib/test-helpers.mjs';
-import { SCRIPTS_DIR, collectTreeFiles, resolvePackageContext, K14_COPY_DETAIL, copyDistributionOutcome, assertDistributionOutcomeContract, readBridgeSourceVersion, stampBridgeLoader, assertInstalledCopyBridgeVersionSemantics, seedForeignFlowKit, isManagedHookCommand, hasProjectRootRef, assertManagedHookEntry, collectManagedHookCommands, CHANGE_ID, gitInit, DISTRIBUTION_MARKERS, applyDistributionSurface } from '../lib/system-fixtures.mjs';
+import { assertExit, assertNotOut, assertOut, assertTrue, baseState, runHook, runState, writeFile, writeState } from '../lib/test-helpers.mjs';
+import { SCRIPTS_DIR, collectTreeFiles, resolvePackageContext, K14_COPY_DETAIL, copyDistributionOutcome, assertDistributionOutcomeContract, readBridgeSourceVersion, stampBridgeLoader, assertInstalledCopyBridgeVersionSemantics, seedForeignFlowKit, isManagedHookCommand, hasProjectRootRef, assertManagedHookEntry, collectManagedHookCommands, CHANGE_ID, gitInit, DISTRIBUTION_MARKERS, applyDistributionSurface, writeFakePackageCarrier, writeGitEpermPreload, forcedGitEnv, preloadNodeOptions } from '../lib/system-fixtures.mjs';
 
 const RAW_ENTRIES = [
   // ---------- K. 安装器 ----------
@@ -51,28 +51,15 @@ const RAW_ENTRIES = [
       // 该解析值是单一来源——`--version` 输出它，`init` 写进目标项目的版本标识也是它，
       // 故此处断言它即覆盖两条路径。修复前实测：输出宿主 tag（9.9.9），且 init 把它写进项目。
       const host = path.join(dir, 'trust-host');
-      const pkg = path.join(host, 'node_modules', 'flow-comet');
-      fs.mkdirSync(path.join(pkg, '.flow-comet', 'skills', 'flow-comet'), { recursive: true });
       // 假包载体**按真实包形态落位**：scripts/ 面照 `package.json` 的 `files` 白名单搬运
-      // （目录级条目递归），不照仓库 scripts/ 目录整搬。载体比真实包更宽时，「模块掉出白名单」
-      // 这类缺口在载体里不会 ERR_MODULE_NOT_FOUND——包内直跑照样成功，断言静默失明。
-      const manifest = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
-      const packedScripts = (manifest.files || []).filter((e) => typeof e === 'string' && e.startsWith('scripts/'));
-      if (packedScripts.length === 0) {
-        throw new Error('package.json 的 files 白名单未声明任何 scripts/ 条目（包内直跑无从构造）');
+      // （目录级条目递归），不照仓库 scripts/ 目录整搬；技能包只铺安装器静态需要的叶模块
+      // （lib/git-capture.mjs）与版本标记，不再复制整棵技能树——若安装器链又牵连引擎模块图，
+      // 包内直跑会在加载期 ERR_MODULE_NOT_FOUND 当场暴露。
+      const { pkg, skillFiles: carriedSkillFiles } = writeFakePackageCarrier(host, { repoRoot });
+      const expectedCarriedSkills = ['flow-comet/INSTALLED_VERSION', 'flow-comet/scripts/lib/git-capture.mjs'];
+      if (JSON.stringify(carriedSkillFiles) !== JSON.stringify(expectedCarriedSkills)) {
+        throw new Error('假包载体应只铺安装器所需叶模块与版本标记（不得复制整棵技能树）：' + JSON.stringify(carriedSkillFiles));
       }
-      for (const rel of packedScripts) {
-        const from = path.join(repoRoot, ...rel.split('/'));
-        const to = path.join(pkg, ...rel.split('/'));
-        if (!fs.existsSync(from)) throw new Error('files 白名单声明的路径不在场: ' + rel);
-        fs.mkdirSync(path.dirname(to), { recursive: true });
-        if (fs.statSync(from).isDirectory()) copyTreePortable(from, to);
-        else fs.copyFileSync(from, to);
-      }
-      // 随包技能树（files 白名单含 .flow-comet/skills 整棵）——安装器静态 import 技能包共享模块
-      // （git 捕获 / 状态上下文），载体缺技能树会在模块加载期 ERR_MODULE_NOT_FOUND
-      copyTreePortable(path.join(repoRoot, '.flow-comet', 'skills'), path.join(pkg, '.flow-comet', 'skills'));
-      fs.copyFileSync(srcVersionFile, path.join(pkg, '.flow-comet', 'skills', 'flow-comet', 'INSTALLED_VERSION'));
       execFileSync('git', ['init', '-q'], { cwd: host, stdio: 'ignore' });
       execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: host, stdio: 'ignore' });
       execFileSync('git', ['tag', 'v9.9.9'], { cwd: host, stdio: 'ignore' });
@@ -93,32 +80,13 @@ const RAW_ENTRIES = [
       execFileSync('git', ['init', '-q'], { cwd: pkg, stdio: 'ignore' });
       execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: pkg, stdio: 'ignore' });
       execFileSync('git', ['tag', 'v7.7.7'], { cwd: pkg, stdio: 'ignore' });
-      const forcedPreload = path.join(dir, 'version-eperm-preload.cjs');
-      fs.writeFileSync(forcedPreload, [
-        "const cp = require('child_process');",
-        "const path = require('path');",
-        "const originalExecFileSync = cp.execFileSync;",
-        "cp.execFileSync = function (file) {",
-        "  if (path.basename(String(file)).toLowerCase().replace(/\\.exe$/, '') === 'git') {",
-        "    const error = new Error('spawnSync git EPERM（测试预载模拟受限沙箱管道 stdio 拒绝）');",
-        "    error.code = 'EPERM';",
-        "    error.errno = -4048;",
-        "    throw error;",
-        "  }",
-        "  return originalExecFileSync.apply(this, arguments);",
-        "};",
-        '',
-      ].join('\n'), 'utf8');
+      const forcedPreload = writeGitEpermPreload(dir);
       // 规范路径来自 git：Windows 临时目录短名（8.3）与 git 输出的长路径可能不同，
       // 直接用短名调用会让仓库根比较误判。
       const canonicalPkg = path.normalize(execFileSync('git', ['-C', pkg, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim());
       const forcedVersion = spawnSync(process.execPath, [path.join(canonicalPkg, 'scripts', 'prepare-env.mjs'), '--version'], {
         cwd: canonicalPkg, encoding: 'utf8', timeout: 60000,
-        env: {
-          ...process.env,
-          FLOW_COMET_GIT_FORCE_EPERM: '1',
-          NODE_OPTIONS: '--require ' + JSON.stringify(forcedPreload.split('\\').join('/')),
-        },
+        env: { ...process.env, ...forcedGitEnv(forcedPreload) },
       });
       if (forcedVersion.status !== 0) throw new Error('受限沙箱下 --version 应退 0，实际 ' + forcedVersion.status + '\n' + forcedVersion.stderr);
       const forcedPrinted = String(forcedVersion.stdout || '').trim();
@@ -2108,77 +2076,11 @@ const RAW_ENTRIES = [
         throw new Error('畸形 cordis.patch.yml 不应被覆盖改写');
       }
       // ⑥ flow-kit 的 git 调用在管道 stdio 强制 EPERM 下走共享捕获（文件型 stdio 回退），不冒原始 EPERM
-      const gitPipePreload = path.join(dir, 'k15-git-pipe-eperm-preload.cjs');
-      fs.writeFileSync(gitPipePreload, [
-        "const cp = require('child_process');",
-        "const fs = require('fs');",
-        "const path = require('path');",
-        "const { syncBuiltinESMExports } = require('module');",
-        "const isGitFile = (file) => path.basename(String(file)).toLowerCase().replace(/\\.exe$/, '') === 'git';",
-        "const isGitCommand = (command) => /^\\s*git(\\.exe)?(\\s|$)/i.test(String(command));",
-        "const fakeCloneMode = process.env.FLOW_COMET_TEST_FAKE_FLOWKIT_CLONE;",
-        "const simulateClone = (args) => {",
-        "  if (!fakeCloneMode || !Array.isArray(args)) return null;",
-        "  const isClone = args[0] === 'clone';",
-        "  const isCheckout = args[0] === '-C' && args[2] === 'checkout';",
-        "  if (!isClone && !isCheckout) return null;",
-        "  if (fakeCloneMode === 'fail') return { ok: false };",
-        "  if (isClone) {",
-        "    const dst = args[args.length - 1];",
-        "    fs.mkdirSync(path.join(dst, 'templates'), { recursive: true });",
-        "    fs.writeFileSync(path.join(dst, 'templates', 'CHANGE.md'), '# fake upstream\\n', 'utf8');",
-        "  }",
-        "  return { ok: true };",
-        "};",
-        "if (fakeCloneMode) {",
-        "  const originalExecFileSync = cp.execFileSync;",
-        "  cp.execFileSync = function (file, args, options) {",
-        "    if (isGitFile(file)) {",
-        "      const sim = simulateClone(args);",
-        "      if (sim) {",
-        "        if (!sim.ok) { const e = new Error('Command failed: git ' + args.join(' ')); e.status = 1; throw e; }",
-        "        return 'ok\\n';",
-        "      }",
-        "    }",
-        "    return originalExecFileSync.apply(this, arguments);",
-        "  };",
-        "  const originalSpawnSync = cp.spawnSync;",
-        "  cp.spawnSync = function (command, args, options) {",
-        "    if (isGitFile(command) || isGitCommand(command)) {",
-        "      const sim = simulateClone(args);",
-        "      if (sim) {",
-        "        if (!sim.ok) return { pid: 0, output: null, status: 1, signal: null, error: undefined };",
-        "        return { pid: 0, output: [null, 'ok\\n', ''], status: 0, signal: null, error: undefined };",
-        "      }",
-        "    }",
-        "    return originalSpawnSync.apply(this, arguments);",
-        "  };",
-        "}",
-        "if (process.env.FLOW_COMET_TEST_GIT_PIPE_EPERM === '1') {",
-        "  const eperm = (label) => { const error = new Error('spawnSync ' + label + ' EPERM（测试预载模拟受限沙箱管道 stdio 拒绝）'); error.code = 'EPERM'; error.errno = -4048; return error; };",
-        "  const originalExecFileSync = cp.execFileSync;",
-        "  cp.execFileSync = function (file, args, options) { if (isGitFile(file)) throw eperm(String(file)); return originalExecFileSync.apply(this, arguments); };",
-        "  const originalExecSync = cp.execSync;",
-        "  cp.execSync = function (command, options) { if (isGitCommand(command)) throw eperm('git'); return originalExecSync.apply(this, arguments); };",
-        "  const hasPipeStdio = (stdio) => {",
-        "    if (stdio === undefined || stdio === null || stdio === 'pipe' || stdio === 'overlapped') return true;",
-        "    if (!Array.isArray(stdio)) return false;",
-        "    return stdio.some((entry) => entry === undefined || entry === null || entry === 'pipe' || entry === 'overlapped');",
-        "  };",
-        "  const originalSpawnSync = cp.spawnSync;",
-        "  cp.spawnSync = function (command, args, options) {",
-        "    const opts = Array.isArray(args) ? options : args;",
-        "    if (hasPipeStdio(opts && typeof opts === 'object' ? opts.stdio : undefined)) return { pid: 0, output: null, status: null, signal: null, error: eperm(String(command)) };",
-        "    return originalSpawnSync.apply(this, arguments);",
-        "  };",
-        "}",
-        "syncBuiltinESMExports();",
-        "",
-      ].join('\n'), 'utf8');
+      const gitPipePreload = writeGitEpermPreload(dir, 'k15-git-pipe-eperm-preload.cjs');
       const epermEnv = {
         ...process.env,
         FLOW_COMET_TEST_GIT_PIPE_EPERM: '1',
-        NODE_OPTIONS: '--require ' + JSON.stringify(gitPipePreload.split('\\').join('/')),
+        NODE_OPTIONS: preloadNodeOptions(gitPipePreload),
       };
       const fkTarget = path.join(dir, 'k15-flowkit-eperm-existing-target');
       fs.mkdirSync(fkTarget, { recursive: true });
