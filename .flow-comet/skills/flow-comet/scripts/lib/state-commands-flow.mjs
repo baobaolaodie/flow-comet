@@ -12,7 +12,7 @@ import {
   declarationSkillTargets,
   inspectWorkflowPathSegments,
 } from '../protocol-utils.mjs';
-import { evidencePayloadProblems, looksLikeObjectLiteral, toPersistedProtocolPath } from '../state-schema.mjs';
+import { evidencePayloadProblems, looksLikeObjectLiteral, toPersistedProtocolPath, RUNTIME_DIR, RUNTIME_STATE_FILE_NAME } from '../state-schema.mjs';
 import { formatLocalTimestamp, nowTimestamp } from '../time-utils.mjs';
 import { probeProject, classify, printDetection, validateContext, printGenerationGuide } from '../context-init.mjs';
 import { fileExists, findActiveChange, readState, writeState, specsDir, runRootDir, hasExactSpecsEntry, resolveChangeLocation, inFlightChangeName, stateFile, recoveryActionTextAt } from './state-io.mjs';
@@ -40,6 +40,7 @@ import {
   platformWorktreeRelativePath,
   resolveInstallerCommand,
   seedSnapshotDir,
+  normalizeBranchPrefix,
   worktreePath,
 } from '../change-tree.mjs';
 import { checklistCategoryLabels, describeBackupUsage, formatStopLines, listBackups, readJournal } from '../change-handback.mjs';
@@ -740,6 +741,36 @@ async function readCloseOutJournal({ root, mainRoot, changeName, tree }) {
   return { ...journalRead, treeRoot };
 }
 
+async function readStateBranchPrefixAt(rootDir) {
+  if (typeof rootDir !== 'string' || rootDir === '') return null;
+  try {
+    const raw = await fs.readFile(path.join(rootDir, RUNTIME_DIR, RUNTIME_STATE_FILE_NAME), 'utf8');
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    return typeof parsed.branchPrefix === 'string' && parsed.branchPrefix.trim() !== ''
+      ? normalizeBranchPrefix(parsed.branchPrefix)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+// 树的生效前缀：先读树 state 的 branchPrefix，缺省再看树当前登记的分支名（<prefix><change>），
+// 不按主仓前缀猜——树可以用与主仓不同的分支前缀建出来。
+async function effectiveTreeBranchPrefix(treeRoot, changeName) {
+  const fromState = await readStateBranchPrefixAt(treeRoot);
+  if (fromState !== null) return fromState;
+  try {
+    const branch = String(runGitCapture(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: treeRoot })).trim();
+    if (branch.endsWith(changeName)) {
+      const prefix = branch.slice(0, branch.length - changeName.length);
+      if (prefix !== '') return normalizeBranchPrefix(prefix);
+    }
+  } catch {
+    // 读不到登记分支时回到主仓前缀（不新增猜测）。
+  }
+  return null;
+}
+
 // 收尾提示：清单命令 + 删树确认 + 交接进度与编号映射。只打印，不改退出码、不写 state。
 // archiveRoute=true 时连「收尾清单与删树怎么走」一起给出——那是归档搬目录之后唯一的前进方向。
 export async function printCloseOutLines(options = {}) {
@@ -762,19 +793,23 @@ export async function printCloseOutLines(options = {}) {
       // 交接在主仓执行：树里的命令跑完就删树，故交接脚本取主仓那份副本（删树后它仍在）。
       const skillRoot = typeof platform === 'string' ? platformSkillRoot(mainRoot, platform) : null;
       const handbackScripts = skillRoot === null ? scriptsDir : path.join(skillRoot, 'scripts');
+      const treeRoot = tree.isTree ? root : journalRead.treeRoot;
+      const mainPrefix = normalizeBranchPrefix((await readStateBranchPrefixAt(mainRoot)) ?? 'change/');
+      const treePrefix = treeRoot === null ? null : await effectiveTreeBranchPrefix(treeRoot, changeName);
+      const prefixArgs = treePrefix !== null && treePrefix !== mainPrefix ? ['--branch-prefix', treePrefix] : [];
       // 树里跑完命令就删树，且脚本路径是主仓相对形态：cwd 必须写明在主仓根，否则照抄会在树里找脚本。
       // 清单类别与顺序由收尾实现派生（checklistCategoryLabels 取清单行序），这里不另抄一份类别文案或顺序。
       produced.push('CLOSE-OUT: 收尾清单' + (tree.isTree ? '（在主仓根执行）' : '') + '由 ' + scriptCommand({
         scriptsDir: handbackScripts,
         runRoot: mainRoot,
         script: 'change-handback.mjs',
-        args: ['run', changeName, '--root', quoteArg(mainRoot)],
+        args: ['run', changeName, '--root', quoteArg(mainRoot), ...prefixArgs],
       }) + ' 输出（' + checklistCategoryLabels().join(' / ') + '）');
       produced.push('CLOSE-OUT: 删树要你确认后执行' + (tree.isTree ? '（在主仓根执行）' : '') + ' ' + scriptCommand({
         scriptsDir: handbackScripts,
         runRoot: mainRoot,
         script: 'change-handback.mjs',
-        args: ['remove-tree', changeName, '--root', quoteArg(mainRoot), '--yes'],
+        args: ['remove-tree', changeName, '--root', quoteArg(mainRoot), ...prefixArgs, '--yes'],
       }) + '（分支与提交保留；引擎不自动删）');
     }
     if (!journalPresent) return produced;

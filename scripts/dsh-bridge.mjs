@@ -460,13 +460,69 @@ export function judgeFlowState(readResult) {
   return 'error';
 }
 
+// 去掉 heredoc 正文（保留命令行本身）后的可见命令文本：heredoc 正文里的 claim/handover 字样只是
+// 文档数据，不是入口 marker（守卫的 marker 扫描同样跳过 heredoc 正文；注释仍保留，因为注释里的
+// marker 是合法入口声明）。只做最小的词法扫描，不做完整 shell 解析。
+function commandWithoutHeredocBodies(command) {
+  const lines = String(command).split('\n');
+  const out = [];
+  let pending = [];
+  const openersFor = (line) => {
+    const found = [];
+    let quote = null;
+    for (let index = 0; index < line.length; index += 1) {
+      const char = line[index];
+      if (quote !== null) {
+        if (char === '\\' && quote === '"') { index += 1; continue; }
+        if (char === quote) quote = null;
+        continue;
+      }
+      if (char === "'" || char === '"') { quote = char; continue; }
+      if (char === '\\') { index += 1; continue; }
+      if (char === '#' && (index === 0 || /\s/.test(line[index - 1]))) break;
+      if (char !== '<' || line[index + 1] !== '<' || line[index + 2] === '<') continue;
+      let cursor = index + 2;
+      let stripTabs = false;
+      if (line[cursor] === '-') { stripTabs = true; cursor += 1; }
+      while (cursor < line.length && /\s/.test(line[cursor])) cursor += 1;
+      if (cursor >= line.length) continue;
+      let delimiter = '';
+      if (line[cursor] === "'" || line[cursor] === '"') {
+        const quoteChar = line[cursor];
+        cursor += 1;
+        while (cursor < line.length && line[cursor] !== quoteChar) { delimiter += line[cursor]; cursor += 1; }
+        if (line[cursor] === quoteChar) cursor += 1;
+      } else {
+        while (cursor < line.length && !/[\s;&|<>()]/.test(line[cursor])) { delimiter += line[cursor]; cursor += 1; }
+        if (delimiter.startsWith('\\')) delimiter = delimiter.slice(1);
+      }
+      if (delimiter !== '') found.push({ delimiter, stripTabs });
+      index = cursor - 1;
+    }
+    return found;
+  };
+  for (const line of lines) {
+    if (pending.length > 0) {
+      const current = pending[0];
+      const candidate = current.stripTabs ? line.replace(/^\t+/, '') : line;
+      if (candidate.replace(/\r$/, '') === current.delimiter) pending.shift();
+      continue;
+    }
+    out.push(line);
+    pending = openersFor(line);
+  }
+  return out.join('\n');
+}
+
 // 入口 marker（claim / 交接）的写出口在守卫：空闲态普通调用保持直接放行；命令文本可能携带
 // marker 时必须把调用交给守卫处理。桥接不复制 marker 词法，只做保守的触发检测——多调用一次
 // 只会走守卫既有的空闲判定，不会引入相位限制。
 export function mayCarryEntryMarker(command) {
-  if (typeof command !== 'string' || command === '' || !command.includes('--root')) return false;
-  const claim = /(?:^|[\s;|&(){}'"#`])claim(?=[\s;|&(){}'"#`]|$)/.test(command);
-  const handover = /(?:^|[\s;|&(){}'"#`])handover(?=[\s;|&(){}'"#`]|$)/.test(command);
+  if (typeof command !== 'string' || command === '') return false;
+  const visible = commandWithoutHeredocBodies(command);
+  if (!visible.includes('--root')) return false;
+  const claim = /(?:^|[\s;|&(){}'"#`])claim(?=[\s;|&(){}'"#`]|$)/.test(visible);
+  const handover = /(?:^|[\s;|&(){}'"#`])handover(?=[\s;|&(){}'"#`]|$)/.test(visible);
   return claim || handover;
 }
 

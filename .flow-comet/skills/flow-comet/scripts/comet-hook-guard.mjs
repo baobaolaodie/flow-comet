@@ -125,12 +125,17 @@ function collectPowerShellAssignments(command, masked, ignoredText) {
   const assignments = new Map();
   const recordStatement = (statement) => {
     const line = statement.trim();
-    const match = /^\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:'([^']*)'|"([^"]*)")\s*;?$/.exec(line);
-    if (!match) return;
-    const name = match[1].toLowerCase();
-    const singleQuoted = match[2] !== undefined;
-    const value = singleQuoted ? match[2] : match[3];
-    if (value === '') return;
+    // 任何对简单变量的赋值都先认领变量；不能解析成安全字面量的赋值一律记为未解析（poison），
+    // 不能因为「没匹配字面量正则」就跳过——否则 `$p = $other` 之类会保留更早的字面量候选。
+    const assignment = /^\$([A-Za-z_][A-Za-z0-9_]*)\s*(?:[+\-*/%])?=\s*([\s\S]*)$/.exec(line);
+    if (!assignment) return;
+    const name = assignment[1].toLowerCase();
+    const rhs = assignment[2].trim();
+    const match = /^(?:'([^']*)'|"([^"]*)")\s*;?$/.exec(rhs);
+    if (!match) { assignments.set(name, null); return; }
+    const singleQuoted = match[1] !== undefined;
+    const value = singleQuoted ? match[1] : match[2];
+    if (value === '') { assignments.set(name, null); return; }
     // 双引号在 PowerShell 里会插值 $ 变量/子表达式并解释反引号转义：值已不是字面量，不能当已知路径
     // 展开（fail-closed：变量保持未解析，由写目标检查按原样拦）。同一变量一旦出现这类赋值，此前收集的
     // 字面量候选全部作废（记为未解析、后续字面量赋值也不再放开），不能回退到旧值。单引号与无插值的双引号仍按字面量。

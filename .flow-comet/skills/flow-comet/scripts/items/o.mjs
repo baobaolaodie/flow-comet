@@ -703,6 +703,17 @@ const RAW_ENTRIES = [
       assertOut(reassignedInterpolated, '"decision":"block"');
       assertOut(reassignedInterpolated, '允许范围: .specs/');
       assertNotOut(reassignedInterpolated, maskedOk);
+      const reassignedNonLiteral = runHook(['before_tool', '--platform', 'codex'], project, {
+        session_id: 'session-codex',
+        tool_name: 'Bash',
+        tool_input: {
+          command: "$other = '../src/reassigned-nonliteral.mjs'; $p = '" + maskedOk + "'; $p = $other; Set-Content -Path $p -Value x",
+        },
+      });
+      assertExit(reassignedNonLiteral, 0);
+      assertOut(reassignedNonLiteral, '"decision":"block"');
+      assertOut(reassignedNonLiteral, '允许范围: .specs/');
+      assertNotOut(reassignedNonLiteral, maskedOk);
       const envDrive = runHook(['before_tool', '--platform', 'codex'], project, {
         session_id: 'session-codex',
         tool_name: 'Bash',
@@ -1701,7 +1712,7 @@ const RAW_ENTRIES = [
       const project = path.join(dir, 'prompt');
       writeTreeProject(project);
       const tree = treePathFor(project);
-      gitRun(project, ['worktree', 'add', '-q', '-b', 'change/' + CHANGE_ID, tree]);
+      gitRun(project, ['worktree', 'add', '-q', '-b', 'feat/' + CHANGE_ID, tree]);
       const install = runCli(path.join(project, 'scripts', 'prepare-env.mjs'), ['--target', tree, '--platform', 'claude-code'], project, fakeInstallerEnv());
       assertExit(install, 0);
       writeChangeArtifactDir(tree);
@@ -1716,6 +1727,7 @@ const RAW_ENTRIES = [
       writeBackupDirs(tree, { count: 3 });
       writeTreeState(tree, {
         activeChange: CHANGE_ID, currentNode: 'archive', status: 'running',
+        branchPrefix: 'feat/',
         completedNodes: ['open', 'design', 'plan', 'execute', 'subagent-execute', 'review', 'verify'],
         enteredNodes: ['open', 'design', 'plan', 'execute', 'subagent-execute', 'review', 'verify', 'archive'],
       });
@@ -1737,7 +1749,10 @@ const RAW_ENTRIES = [
       const entry = runCli(guard, ['entry', 'archive'], tree, TREE_ENV);
       assertOut(entry, 'TARGET: ' + CHANGE_ID);
       assertOut(entry, 'CLOSE-OUT: 收尾清单（在主仓根执行）');
-      assertOut(entry, 'remove-tree ' + CHANGE_ID + ' --root "' + project + '" --yes');
+      const entryCloseOut = entry.output.split(/\r?\n/).filter((line) => line.startsWith('CLOSE-OUT: '));
+      assertTrue(entryCloseOut.length >= 2 && entryCloseOut.every((line) => line.includes('--branch-prefix feat/')),
+        '树分支前缀与主仓不同时两条收尾命令都应带 --branch-prefix feat/：' + JSON.stringify(entryCloseOut));
+      assertOut(entry, 'remove-tree ' + CHANGE_ID + ' --root "' + project + '" --branch-prefix feat/ --yes');
       assertOut(entry, 'JOURNAL: 交接进行中——已完成 preflight → renumber');
       assertOut(entry, 'LESSONS: 编号映射 L-004→L-005');
 
@@ -1870,6 +1885,18 @@ const RAW_ENTRIES = [
       const idleEnd = await call('Bash', { workdir: tree, command: 'handover end --root "' + project + '"' }, 0, idleMarkerSession);
       assertTrue(idleEnd.usedNext, '空闲树带 handover end marker 应调用守卫并放行：' + idleEnd.reason);
       assertTrue(!fs.existsSync(handoverLockPath(project)) && !fs.existsSync(idleClaimFile), '空闲树 handover end 应清锁并清 claim');
+      // heredoc 正文里的 marker 字样只是数据：空闲树仍走空闲直放，不能被守卫误判为主仓 change 的越界写。
+      const heredocCommand = [
+        'cat > "notes.md" <<\'EOF\'',
+        '# claim ' + CHANGE_ID + ' --root " "',
+        'EOF',
+      ].join('\n');
+      assertTrue(bridge.mayCarryEntryMarker(heredocCommand) === false, 'heredoc 正文里的 claim 字样不应触发 marker 路由');
+      assertTrue(bridge.mayCarryEntryMarker('claim ' + CHANGE_ID + ' --root "' + tree + '"') === true,
+        '命令/注释上的真实 marker 仍应触发路由');
+      const heredocResult = await call('Bash', { workdir: tree, command: heredocCommand }, 0, 'session-heredoc-dsh');
+      assertTrue(heredocResult.usedNext, '空闲树里只在 heredoc 正文出现 marker 的普通写入应保持空闲直放：' + heredocResult.reason);
+      assertTrue(!fs.existsSync(claimPathFor(project, 'session-heredoc-dsh')), 'heredoc 正文里的 marker 不应落盘 claim');
     },
   },
   {

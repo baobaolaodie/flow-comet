@@ -92,6 +92,7 @@ import {
   describeBackupUsage,
   formatBackupStamp,
   formatStopLines,
+  inspectGitMergeBaseEntry,
   isRenumberExcluded,
   joinUnits,
   listBackups,
@@ -671,6 +672,23 @@ export const ENTRIES = [
       assertOut(codexDqReassigned, '"decision":"block"');
       assertOut(codexDqReassigned, '允许范围: .specs/');
       assertNotOut(codexDqReassigned, codexSpecs);
+      // 非字面量重赋值（`$p = $other` / 表达式等）同样使旧字面量候选作废，不能回退到旧白名单路径。
+      const codexNonLiteralReassign = runHook(['before_tool', '--platform', 'codex'], dir, {
+        session_id: 'sess-codex',
+        tool_name: 'Bash',
+        tool_input: {
+          command: [
+            "$other = '" + reassignEvil + "'",
+            "$p = '" + codexSpecs + "'",
+            "$p = $other",
+            "Set-Content -Path $p -Value x",
+          ].join('\n'),
+        },
+      });
+      assertExit(codexNonLiteralReassign, 0);
+      assertOut(codexNonLiteralReassign, '"decision":"block"');
+      assertOut(codexNonLiteralReassign, '允许范围: .specs/');
+      assertNotOut(codexNonLiteralReassign, codexSpecs);
       // `$env:` 一类带冒号的引用不按普通变量匹配：即使 `$env` 被赋值也不改写。
       const codexEnvDrive = runHook(['before_tool', '--platform', 'codex'], dir, {
         session_id: 'sess-codex',
@@ -1582,6 +1600,11 @@ export const ENTRIES = [
       writeFile(tree, 'docs/guide.md', '见 L-002 的文档引用。\n');
       writeFile(tree, 'notes/extra.md', '见 L-002 的带进并带回条目。\n');
       writeFile(tree, 'src/other.txt', '见 L-002 的非合并面。\n');
+      const binaryBytes = Buffer.from('00ff4c2d303032fe', 'hex');
+      fs.mkdirSync(path.join(tree, 'docs'), { recursive: true });
+      fs.writeFileSync(path.join(tree, 'docs', 'asset.bin'), binaryBytes);
+      fs.mkdirSync(path.join(tree, 'notes'), { recursive: true });
+      fs.writeFileSync(path.join(tree, 'notes', 'asset.bin'), binaryBytes);
       const targets = selectRenumberTargets(tree).map((file) => posix(path.relative(tree, file)));
       assertTrue(targets.includes('.specs/demo/NOTES.md') && targets.includes('.specs/CHANGELOG.md'), '改号目标应包含记录面与变更日志');
       assertTrue(targets.includes('.specs/archive/2026-01-01-demo/CHANGE.md') === false, '不存在的文件不应进目标');
@@ -1590,9 +1613,11 @@ export const ENTRIES = [
       }
       assertTrue(targets.includes('notes/extra.md') === false && targets.includes('src/other.txt') === false,
         '未声明的带进并带回与非合并面不应进默认目标：' + JSON.stringify(targets));
-      const seedListForRenumber = { 'in-and-back': ['notes/extra.md'] };
+      const seedListForRenumber = { 'in-and-back': ['notes/extra.md', 'notes/asset.bin'] };
       const targetsWithSeed = selectRenumberTargets(tree, { seedList: seedListForRenumber }).map((file) => posix(path.relative(tree, file)));
       assertTrue(targetsWithSeed.includes('notes/extra.md'), '带进并带回清单里的文件应参与改号：' + JSON.stringify(targetsWithSeed));
+      assertTrue(!targets.includes('docs/asset.bin') && !targetsWithSeed.includes('notes/asset.bin'),
+        '二进制文件不得进入改号目标：' + JSON.stringify({ targets, targetsWithSeed }));
       const applied = await applyLessonRenumber({ treeRoot: tree, mapping: [{ old: 'L-002', new: 'L-004' }], seedList: seedListForRenumber });
       assertTrue(applied.files === 6, '应改六个文件（根级面/文档/带进并带回，种子/日志/归档清单跳过），实际 ' + applied.files);
       assertTrue(fs.readFileSync(path.join(tree, '.specs', 'demo', 'NOTES.md'), 'utf8').includes('L-004'), '树内记录引用应改写');
@@ -1604,6 +1629,9 @@ export const ENTRIES = [
       assertTrue(fs.readFileSync(path.join(tree, '.specs', 'archive', '2026-01-01-demo', 'KNOWN-ISSUES.md'), 'utf8').includes('L-002'), '归档遗留清单不得改写');
       assertTrue(fs.readFileSync(path.join(tree, '.specs', 'demo', '.handback', 'journal.json'), 'utf8').includes('L-002'), '交接日志不得改写');
       assertTrue(fs.readFileSync(path.join(tree, 'src', 'other.txt'), 'utf8').includes('L-002'), '非合并面不应被改号');
+      assertTrue(fs.readFileSync(path.join(tree, 'docs', 'asset.bin')).equals(binaryBytes)
+        && fs.readFileSync(path.join(tree, 'notes', 'asset.bin')).equals(binaryBytes),
+      '文档与带进并带回里的二进制文件字节必须保持不变');
 
       // ④ 重跑不丢映射：首跑把树里撞车的 L-045 续编成 L-047；改号落盘后重跑，计划本身算不出映射
       //    （新旧号已经相同）——journal 里已完成的续编步骤是权威，映射要复用而不是被空数组覆盖。
@@ -1958,6 +1986,12 @@ export const ENTRIES = [
       const gbBaseBytes = readGitMergeBaseBytes({ repoRoot: gbMain, commit: gbBaseCommit, rel: '.specs/CONTEXT.md' });
       assertTrue(Buffer.isBuffer(gbBaseBytes) && gbBaseBytes.equals(gbCheckoutBytes),
         'git 基点应取检出形态的字节（cat-file --filters），与分叉提交的检出逐字节一致');
+      const gbPresent = inspectGitMergeBaseEntry({ repoRoot: gbMain, commit: gbBaseCommit, rel: '.specs/CONTEXT.md' });
+      assertTrue(gbPresent.status === 'present' && gbPresent.bytes.equals(gbCheckoutBytes), 'lookup 应显式返回 present 与字节');
+      const gbAbsentEntry = inspectGitMergeBaseEntry({ repoRoot: gbMain, commit: gbBaseCommit, rel: 'docs/not-in-base.md' });
+      assertTrue(gbAbsentEntry.status === 'absent', '分叉提交里没有该文件时应显式返回 absent');
+      const gbErrorEntry = inspectGitMergeBaseEntry({ repoRoot: gbMain, commit: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef', rel: '.specs/CONTEXT.md' });
+      assertTrue(gbErrorEntry.status === 'error', 'git 查询失败应显式返回 error，不能当成 absent');
       // ⑦ 反向：种子缺面 + 树不是 git 仓库（回退也不可用）时，照旧停 merge-base-missing（同一个码）。
       const gbPlainMain = path.join(dir, 'gitbase-absent', 'main');
       const gbPlainTree = path.join(dir, 'gitbase-absent', 'tree');
@@ -1979,6 +2013,25 @@ export const ENTRIES = [
       assertTrue(gbNoRepo.status === 'stopped' && gbNoRepo.code === HANDBACK_CODES.MERGE_BASE_MISSING,
         '种子缺面且树不是仓库时应照旧停 merge-base-missing：' + JSON.stringify({ code: gbNoRepo.code, message: gbNoRepo.message }));
       assertTrue(String(gbNoRepo.message).includes('git 的三方基点'), '停因应指出 git 回退也不可用：' + String(gbNoRepo.message));
+      // 单侧缺席也必须区分「基点里确实没有（genuinely new）」与「基点查不到/读取失败」：
+      // 后者不能当作不存在去创建文件（树不是 git 仓库 → 无 merge-base 提交 → 停手，不写主仓）。
+      const gbLookupMain = path.join(dir, 'gitbase-lookup', 'main');
+      const gbLookupTree = path.join(dir, 'gitbase-lookup', 'tree');
+      writeFile(gbLookupMain, 'README.md', '# lookup error fixture\n');
+      writeFile(gbLookupMain, '.flow-comet/change-seed-list.json', JSON.stringify({ 'only-in': [], 'in-and-back': [] }, null, 2) + '\n');
+      assertTrue(git(['init', '-q'], gbLookupMain).status === 0, '缺失基点查找夹具应能初始化主仓');
+      git(['symbolic-ref', 'HEAD', 'refs/heads/dev'], gbLookupMain);
+      git(['add', '-A'], gbLookupMain);
+      assertTrue(gbCommit(gbLookupMain, 'base').status === 0, '缺失基点查找夹具应能提交主仓');
+      writeFile(gbLookupTree, '.flow-comet/flow-comet-state.json', JSON.stringify({ activeChange: null, status: 'completed' }, null, 2) + '\n');
+      writeFile(gbLookupTree, '.specs/archive/2026-12-14-lost/SUMMARY.md', '# SUMMARY\n\n树内交接\n');
+      fs.mkdirSync(path.join(gbLookupTree, '.specs', 'archive', '2026-12-14-lost', '.seed'), { recursive: true });
+      writeFile(gbLookupTree, 'docs/new.md', '树侧新建的文档\n');
+      const gbLookup = await runHandback({ root: gbLookupMain, change: 'lost', tree: gbLookupTree });
+      assertTrue(gbLookup.status === 'stopped' && gbLookup.code === HANDBACK_CODES.MERGE_BASE_MISSING,
+        '单侧缺席且拿不到分叉提交时应停 merge-base-missing，而不是当作新建：' + JSON.stringify({ code: gbLookup.code, message: gbLookup.message }));
+      assertTrue(!fs.existsSync(path.join(gbLookupMain, 'docs', 'new.md')), '查找失败时不得把树侧文件创建回主仓');
+      assertTrue(!fs.existsSync(path.join(gbLookupMain, '.specs', 'backups')), '查找失败应停在计划阶段，尚未开始备份');
       // ⑧ 反向：两侧都有这一面、但分叉提交里没有（分叉之后才建的）时取不到 base——照旧停回同一个码，
       //    并只点名取不到的那一面（能取到的面不误报；停在计划阶段，一个文件都还没写）。
       const gbLateMain = path.join(dir, 'gitbase-late', 'main');
@@ -2359,6 +2412,7 @@ export const ENTRIES = [
       // ⑤ 树根：提示要能说清「这是某平台的树、主仓在哪、树内命令怎么照抄」。
       const tree = path.join(dir, '.claude', 'worktrees', 'demo');
       writeState(tree, runningState('demo', 'archive', {
+        branchPrefix: 'feat/',
         completedNodes: ['open', 'design', 'plan', 'execute', 'subagent-execute', 'review', 'verify'],
         enteredNodes: ['open', 'design', 'plan', 'execute', 'subagent-execute', 'review', 'verify', 'archive'],
       }));
@@ -2379,6 +2433,9 @@ export const ENTRIES = [
       assertTrue(entryArchive.output.includes('change-handback.mjs'), '收尾提示应给出交接脚本');
       assertTrue(entryArchive.output.includes('删树要你确认后执行'), '收尾提示应要求删树前确认');
       assertTrue(entryArchive.output.includes('--yes'), '删树命令应带显式确认');
+      const prefixedCloseOut = entryArchive.output.split(/\r?\n/).filter((line) => line.startsWith('CLOSE-OUT: '));
+      assertTrue(prefixedCloseOut.length >= 2 && prefixedCloseOut.every((line) => line.includes('--branch-prefix feat/')),
+        '树分支前缀与主仓不同时 run 与 remove-tree 两条收尾命令都应带 --branch-prefix feat/：' + JSON.stringify(prefixedCloseOut));
       // 收尾提示的类目顺序必须由清单行序派生（单一来源）：从真实守卫输出取提示里的类别列表，
       // 再按 renderChecklistLines 实际渲染的行序推出期望顺序——任何一侧单独重排都会在这里露出不一致。
       const closeOutLine = entryArchive.output.split(/\r?\n/).find((line) => line.startsWith('CLOSE-OUT: 收尾清单')) ?? '';
@@ -2407,6 +2464,17 @@ export const ENTRIES = [
       }
       const entryArchiveAgain = runGuard(['entry', 'archive'], tree, { ...treeEnv, FLOW_COMET_BACKUP_MAX_COUNT: '1' });
       assertTrue(entryArchiveAgain.status === entryArchive.status, '提示面的事实不得改变入口门禁的退出码');
+      // 反向：主仓 state 用 feat/、树显式用 change/ 时，收尾命令必须显式带出 change/（不能沿用主仓前缀）。
+      writeState(dir, runningState('main-ch', 'review', { branchPrefix: 'feat/' }));
+      writeState(tree, runningState('demo', 'archive', {
+        branchPrefix: 'change/',
+        completedNodes: ['open', 'design', 'plan', 'execute', 'subagent-execute', 'review', 'verify'],
+        enteredNodes: ['open', 'design', 'plan', 'execute', 'subagent-execute', 'review', 'verify', 'archive'],
+      }));
+      const entryArchiveExplicit = runGuard(['entry', 'archive'], tree, treeEnv);
+      const explicitCloseOut = entryArchiveExplicit.output.split(/\r?\n/).filter((line) => line.startsWith('CLOSE-OUT: '));
+      assertTrue(explicitCloseOut.length >= 2 && explicitCloseOut.every((line) => line.includes('--branch-prefix change/')),
+        '主仓自定义前缀时树显式 change/ 也应在两条收尾命令里带出：' + JSON.stringify(explicitCloseOut));
 
       // 普通单检出归档：没有独立工作树证据，不打印会因无树 / 无 .seed 必然失败的 handback 与 remove-tree 命令。
       const single = path.join(dir, 'single-checkout');

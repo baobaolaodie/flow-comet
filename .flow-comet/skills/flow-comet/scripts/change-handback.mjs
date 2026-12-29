@@ -170,6 +170,18 @@ function readTextIfExists(file) {
   try { return fs.readFileSync(file, 'utf8'); } catch { return null; }
 }
 
+// 改号只处理可辨认为 UTF-8 文本的文件：二进制 / 含 NUL / 非法 UTF-8 一律跳过，避免解码再写回损坏字节。
+function decodeSupportedTextFile(file) {
+  let bytes;
+  try { bytes = fs.readFileSync(file); } catch { return null; }
+  if (bytes.includes(0)) return null;
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
 function readBytesIfExists(file) {
   try { return fs.readFileSync(file); } catch { return null; }
 }
@@ -231,24 +243,44 @@ function mergeBaseCommit({ mainRoot, treeRoot, mainHead, treeHead }) {
   return commit === '' ? null : commit;
 }
 
-// 按「检出形态」读分叉提交里的一个文件：cat-file --filters 会把 blob 过一遍与检出相同的换行 /
-// 过滤转换，字节与工作区那份一致。不能用 git show——它给的是仓库里的 blob（自动换行的仓库里是
-// LF，检出是 CRLF），拿它当 base 与两侧不是同一种形态。文件不在该提交里时给 null（不猜）。
-export function readGitMergeBaseBytes(options = {}) {
+// 分叉提交里的一个文件：显式区分「在 / 不在 / 查询失败」——缺失与 git 失败不能混成同一个 null
+// （单侧缺席的分支依赖这个区别决定是删除生效还是停手）。不在该提交里必须由一条对缺失路径也
+// 正常退出的查询确认（ls-tree），cat-file 失败按 error 返回。
+export function inspectGitMergeBaseEntry(options = {}) {
   const repoRoot = path.resolve(String(options.repoRoot ?? ''));
   const commit = String(options.commit ?? '').trim();
   const rel = String(options.rel ?? '').trim().replaceAll('\\', '/');
-  if (commit === '' || rel === '') return null;
+  if (rel === '') return { status: 'error', message: '路径为空' };
+  if (commit === '') return { status: 'error', message: '缺少 git 合并基点提交' };
+  let listing;
   try {
-    return runGitCapture(['cat-file', '--filters', commit + ':' + rel], {
+    listing = runGitCapture(['ls-tree', '-z', '--name-only', commit, '--', rel], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      timeout: 120000,
+    });
+  } catch (error) {
+    return { status: 'error', message: error && error.message ? String(error.message) : String(error) };
+  }
+  const names = String(listing).split('\u0000').filter((name) => name !== '');
+  if (!names.includes(rel)) return { status: 'absent' };
+  try {
+    const bytes = runGitCapture(['cat-file', '--filters', commit + ':' + rel], {
       cwd: repoRoot,
       encoding: 'buffer',
       timeout: 120000,
       maxBuffer: 64 * 1024 * 1024,
     });
+    return { status: 'present', bytes };
   } catch {
-    return null;
+    return { status: 'error', message: '读取分叉提交文件失败：' + rel };
   }
+}
+
+// 按「检出形态」读分叉提交里的一个文件（字节），仅供需要字节的调用方；查询失败与缺失都返回 null。
+export function readGitMergeBaseBytes(options = {}) {
+  const entry = inspectGitMergeBaseEntry(options);
+  return entry.status === 'present' ? entry.bytes : null;
 }
 
 function listWorktrees(projectRoot) {
@@ -1163,7 +1195,7 @@ export function selectRenumberTargets(treeRoot, options = {}) {
     const full = path.join(root, ...normalized.split('/'));
     if (seen.has(full) || !isFile(full)) return;
     seen.add(full);
-    const text = readTextIfExists(full);
+    const text = decodeSupportedTextFile(full);
     if (text !== null && /(?<![A-Za-z0-9])L-\d{3}(?!\d)/.test(text)) targets.push(full);
   };
   const walk = (dir, relBase) => {
@@ -1819,33 +1851,38 @@ export async function buildHandbackPlan(options = {}) {
     const commit = mergeBaseCommit({ mainRoot, treeRoot, mainHead, treeHead });
     const unresolved = [];
     const used = [];
+    const inspectBase = (rel) => (commit === null
+      ? { status: 'error', message: 'missing merge-base commit' }
+      : inspectGitMergeBaseEntry({ repoRoot: mainRoot, commit, rel }));
     for (const file of mergePlan) {
       if (file.action === 'base-missing') {
-        const bytes = commit === null ? null : readGitMergeBaseBytes({ repoRoot: mainRoot, commit, rel: file.rel });
-        if (bytes === null) { unresolved.push(file.rel); continue; }
+        const entry = inspectBase(file.rel);
+        if (entry.status !== 'present') { unresolved.push(file.rel); continue; }
         file.action = 'merge';
-        file.baseBytes = bytes;
+        file.baseBytes = entry.bytes;
         used.push(file.rel);
         continue;
       }
       if (file.action === 'tree-only-no-base') {
-        const bytes = commit === null ? null : readGitMergeBaseBytes({ repoRoot: mainRoot, commit, rel: file.rel });
-        if (bytes === null) { file.action = 'create'; continue; }
+        const entry = inspectBase(file.rel);
+        if (entry.status === 'error') { unresolved.push(file.rel); continue; }
+        if (entry.status === 'absent') { file.action = 'create'; continue; }
         file.action = 'main-deleted';
-        file.baseBytes = bytes;
+        file.baseBytes = entry.bytes;
         used.push(file.rel);
         continue;
       }
       if (file.action === 'main-only-no-base') {
-        const bytes = commit === null ? null : readGitMergeBaseBytes({ repoRoot: mainRoot, commit, rel: file.rel });
-        if (bytes === null) { file.action = 'untouched'; continue; }
+        const entry = inspectBase(file.rel);
+        if (entry.status === 'error') { unresolved.push(file.rel); continue; }
+        if (entry.status === 'absent') { file.action = 'untouched'; continue; }
         file.action = 'tree-deleted';
-        file.baseBytes = bytes;
+        file.baseBytes = entry.bytes;
         used.push(file.rel);
       }
     }
     if (unresolved.length > 0) {
-      throw stop(HANDBACK_CODES.MERGE_BASE_MISSING, '这些文件主仓与树都有、但种子快照里没有，无法判断谁改了什么：' + unresolved.join('、') + '；git 的三方基点也取不到（主仓与树不在同一个仓库，或分叉提交里没有这些文件）', [
+      throw stop(HANDBACK_CODES.MERGE_BASE_MISSING, '这些文件缺少可判定的三方基点，无法判断谁改了什么：' + unresolved.join('、') + '；git 的三方基点也取不到（主仓与树不在同一个仓库、分叉提交读取失败，或无法确认文件在该提交里的有无）', [
         '把建树时主仓的该文件版本放进树的种子快照（' + path.join(seedDir, '<相对路径>') + '）后重跑',
         '或人工合并后把主仓文件对齐，再重跑',
       ]);
