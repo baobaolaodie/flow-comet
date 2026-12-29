@@ -160,6 +160,12 @@ In the default execution mode the coordinating session may not carry out impleme
 
 The boundary is not a sandbox: targets inside a script body, an interpreter or command text are not all analysed, and where host permissions allow it a write can still get around. So the accurate statement is that the whitelist bounds the tools you use, not that it seals writes off entirely; the detail of the tool face is in [Usage](USAGE.md#tool-surface-on-dsh).
 
+### The change root
+
+Every node runs in a root, and the root is resolved per command rather than taken from the session's directory; the rule and the order of the evidence that settles it are on the behaviour page. What follows at this level is that the same session can drive a change whose state, artifacts and code live in a tree: the tree has the platform surface installed, so its own hook, its own protocol and its own state are what the node's gates read, and the project's running change is not consulted.
+
+Two consequences follow for the node's work: paths are written out rather than assumed relative to the session's directory, and a write that resolves to a root this change may not use is outside the boundary — the same refusal the write whitelist gives, one level up.
+
 ### Four decision classes
 
 The executor classifies the matter at hand first, then decides whether to stop and ask. A wrong classification has only two outcomes: deciding for the user what should have been asked, or pushing back to the user what should have been done.

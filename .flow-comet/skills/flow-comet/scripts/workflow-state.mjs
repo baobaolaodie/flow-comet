@@ -8,7 +8,7 @@ import { resolveProtocol, readProtocolFile, validateProtocolSchema } from './pro
 // 各写一份 env/cwd 推导，同一个调用两侧就会给出不同答案（详见该模块头注释）。
 import { resolveRunRoot } from './lib/run-root.mjs';
 import { initStateContext } from './lib/state-io.mjs';
-import { runAdvance, runInit, runNext, runRecord, runSelect, runStatus } from './lib/state-commands-flow.mjs';
+import { runAdvance, runBackupPrune, runInit, runNext, runRecord, runSelect, runStatus } from './lib/state-commands-flow.mjs';
 import { runConfig, runExecutionMode, runSkillLoad, runVerifyFail } from './lib/state-commands-admin.mjs';
 import { runReenter, runReplan } from './lib/state-commands-recovery.mjs';
 import { runBridgeCheck } from './lib/state-bridgecheck.mjs';
@@ -63,13 +63,17 @@ async function main() {
 
   if (command === 'advance') { await runAdvance(protocol); return; }
 
+  // backup-prune：备份的删除面（默认只列候选，--yes 才删）。提示里出现的是同一条命令形态；
+  // 删除是不可逆动作，故本命令自己也不自动删——没有 --yes 就停在候选清单上。
+  if (command === 'backup-prune') { await runBackupPrune(process.argv); return; }
+
   if (command === 'reenter') { await runReenter(protocol, process.argv); return; }
 
   if (command === 'replan') { await runReplan(protocol, process.argv); return; }
 
   if (command === 'explain') { runExplain(protocol, process.argv, __dirname); return; }
 
-  throw new Error('Unknown command: ' + command + '. Use: init, status, next, select, record, verify-fail, advance, execution-mode, config, skill-load, bridge-check, reenter, replan, explain');
+  throw new Error('Unknown command: ' + command + '. Use: init, status, next, select, record, verify-fail, advance, execution-mode, config, skill-load, bridge-check, reenter, replan, explain, backup-prune');
 }
 
 main().catch(error => {

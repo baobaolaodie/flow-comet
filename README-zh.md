@@ -62,6 +62,8 @@ cat .claude/skills/flow-comet/INSTALLED_VERSION    # 写进本项目的版本标
 
 想知道它走到哪儿了，直接问它就行——也可以在项目里用命令行 `status` / `next` 查看（各平台路径见[安装](docs/INSTALLATION-zh.md)）。
 
+两条线可以并行：一个 change 还在跑时，用工作树开下一个——入口那句话写 `/flow-comet 使用worktree：…`，或直接用自然语言说同样的意思——工作流会建一棵带独立引擎副本与协议的树，在那里把 change 跑完，最后把归档与项目级记录交回项目。
+
 工件放在 `.specs/<change-id>/`；归档时整体迁到 `.specs/archive/<日期>-<change-id>/`，并在 `.specs/CHANGELOG.md` 顶部追加一行。逐节点的走查——包括工作流在底层实际执行什么、以及需要手动驱动节点时怎么做——见[使用](docs/USAGE-zh.md)。
 
 ## 选择平台
@@ -159,7 +161,7 @@ flow-comet 自动化的是 [flow-kit](https://github.com/rihebty/flow-kit) 的�
 
 1. 从 `dev` 开分支：`git checkout dev && git checkout -b feat/<描述>`
 2. 修改 skill/脚本请改 `.flow-comet/skills/`（权威源）；TDD——先写 RED 场景
-3. 运行回归：`node .flow-comet/skills/flow-comet/scripts/guard-self-test.mjs` → `ALL 353 SCENARIOS PASSED`
+3. 运行回归：`node .flow-comet/skills/flow-comet/scripts/guard-self-test.mjs` → `ALL 374 SCENARIOS PASSED`
 4. 开 PR 合入 `dev`（squash——change 级提交）；发布 PR `dev → main`（merge——change 级提交进入 main，每次发布后 dev 不再领先）
 
 CI 在每个 PR 与 push 时自动强制仓库约定：回归、安装器可复现性、工作流与双语镜像质量、PR 纪律、版本一致性、死链。本地 hook（提交/推送消息检测）通过 `node scripts/install-commit-hook.mjs` 安装——完整指南见 [CONTRIBUTING-zh.md](CONTRIBUTING-zh.md)。

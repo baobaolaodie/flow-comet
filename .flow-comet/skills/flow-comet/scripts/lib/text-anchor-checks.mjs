@@ -2573,6 +2573,14 @@ export function applyPatchAnchorProblems(dir) {
   for (const rel of ['comet-hook-guard.mjs', 'protocol-utils.mjs', 'state-schema.mjs', 'time-utils.mjs']) {
     fs.copyFileSync(path.join(SCRIPTS_DIR, rel), path.join(probeDir, rel));
   }
+  // 守卫的本地模块依赖（根解析 / claim 判据）随探针一起复制：守卫改为复用 lib/ 之后，平铺副本缺
+  // 它们会在**模块加载阶段**失败（ERR_MODULE_NOT_FOUND），反向构造就退化成「探针起不来」而不是
+  // 「停用补丁解析后拦截用例翻红」——判别力随之消失。依赖集合按守卫的实际 import 面列，不扫目录
+  //（目录里还有别的模块，多抄会让探针行为与真实守卫不同）。
+  fs.mkdirSync(path.join(probeDir, 'lib'), { recursive: true });
+  for (const rel of ['change-root.mjs', 'change-claim.mjs']) {
+    fs.copyFileSync(path.join(SCRIPTS_DIR, 'lib', rel), path.join(probeDir, 'lib', rel));
+  }
   const probeHookPath = path.join(probeDir, 'comet-hook-guard.mjs');
   const probeSource = fs.readFileSync(probeHookPath, 'utf8');
   const entry = probeSource.indexOf('function applyPatchHeredocs(command) {');

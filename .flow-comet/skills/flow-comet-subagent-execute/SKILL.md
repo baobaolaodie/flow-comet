@@ -67,6 +67,15 @@ Division of labor (pass-based collaboration): this node handles parallel delegat
 
 主会话是协调者，不是执行者。禁止在主会话直接修改源码或执行实现。源码只能委托子代理完成，**委托形态按平台（差异只在谁建树）**：**CC = 直接委托子代理**（`isolation: "worktree"` 是属性①的可选实现，非强制）；**dsh = 直接委托平台进程内子代理（无需隔离区；无需隔离区 ≠ 无需边界）**；**Codex = 直接委托原生子代理（`spawn_agent` 等，默认共享工作区）**——三平台同一身份判据放行，见上方「并行安全四属性契约」；三平台通道对照表与平台判级口径见 `../flow-comet/reference/platform-facts.md`。子代理派发失败时，主会话**不得接管实现**——记录当前任务为 BLOCKED 并走 Recovery。协调者只允许更新：TASK.md（标记 done）、`<task>-SUMMARY.md`、handoff evidence（workflow-handoff.mjs result）。
 
+### 多根与工作树（目标根、委派 workdir、共享集）
+
+目标根 = 含该 change state 的那个根（主仓或树）。判根与委派都以它为准，**不按会话根 / cwd 猜**：
+
+- **绝对路径 + 委派 `workdir`**：委派 prompt 写明 `workdir` = 目标根（树里跑就是树根），并要求子代理用绝对路径读写；建树由 `change-tree.mjs` 在建 change 时完成，原生子代理不自动建树。树里跑用**树内引擎副本 + 树内协议**，引擎命令 cwd = 树根；只有 runRoot 指向树、协议仍在主仓的形态会 fail-closed。
+- **`write_files` 互斥**：同一趟里任意两个并行任务的 `write_files` 不得重叠（含 gitignored 面、测试文件与各自的 SUMMARY）；重叠即拆趟或转串行——不靠「反正不同子代理」放行。
+- **共享文件集只服务交接**：交接期守卫放行**共享文件集**（清单与边界以入口册「入口三分支与工作树」为单一来源，本文不复述）；它**不扩节点白名单**，执行期写项目级文件仍按本节点白名单 / 身份通道判。`STATE` / `ROADMAP` 的写入分工见归档册的交接段（由 agent 写，交接脚本不合并这两份）。
+- **子代理写「别的根」的 state / 协议 / claim / 锁不在最小保护集**（守卫只保护当前判定根）——这条边界由 `write_files` 声明 + handoff result 的提交子集 + 零提交资格（`noCommit`）+ review / verify 后校验覆盖；**不加第二层物理防线**，与进程内工具直写的边界同族，如实记录、不声称机械保证。
+
 ### 提交面 pathspec 纪律（要点 · 全文见 `../flow-comet/reference/commit-discipline.md`）
 
 **适用条件**：并发写者共处一个工作树时（CC 非 worktree 委托 / Codex 共享工作区 / dsh 进程内子代理）本条生效；**各自独立工作区（worktree 等）内的局部 `reset` / `clean` 不在禁令内**——但只要本趟有**任一**共享工作区的写者，本条即覆盖整个并行趟。

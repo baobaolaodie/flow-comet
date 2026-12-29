@@ -97,15 +97,15 @@ function isManagedHookCommand(command) {
     return false;
   }
   const normalized = command.replace(/\\/g, '/').trim();
-  // 提取命令中的脚本路径（node <path> 或直接 <path>）——容忍外层引号（含空格路径防护形态）：
-  // 引号由可选的 ["']? 吸收、不并入捕获组，basename 判等保持形态无关（旧相对形态 / 变量引用
-  // 形态 / 绝对路径形态 / 带引号形态均识别）。
-  const pathMatch = normalized.match(/(?:^|\s)["']?([^\s"']+\.mjs)["']?(?:\s|$)/);
-  if (!pathMatch) {
-    return false;
+  // 提取命令中的脚本路径（node <path> 或直接 <path>）——兼容外层引号（含空格路径防护形态）：
+  // 引号包裹形态允许路径内含空格，未加引号形态按空白词元；引号不并入捕获组，取 basename 判等。
+  // 旧相对形态 / 变量引用形态 / 旧无引号绝对路径 / 新带引号绝对路径均识别（幂等替换边界）。
+  for (const pathMatch of normalized.matchAll(/(?:^|\s)["']?([^"']*?\.mjs)["']?(?=\s|$)/g)) {
+    if (pathMatch[1].split('/').pop() === MANAGED_HOOK_COMMAND_MARKER) {
+      return true;
+    }
   }
-  const scriptPath = pathMatch[1].split('/').pop();
-  return scriptPath === MANAGED_HOOK_COMMAND_MARKER;
+  return false;
 }
 
 /**
@@ -259,12 +259,15 @@ export function injectCodexHook(codexDir, target) {
   // 注：上游 HookHandlerConfig::Command 另有 command_windows 平台分字段（declarations.rs）；
   //    本安装器逐机注入，写入路径与宿主 OS 天然一致，无需分字段双写。
   const guardAbsolutePath = path.join(target, '.agents', 'skills', 'flow-comet', 'scripts', MANAGED_HOOK_COMMAND_MARKER);
+  // 绝对路径加双引号：Codex 在 Windows 以 cmd.exe /C 执行 hook 命令（POSIX 走 shell），
+  // 含空格项目根不加引号会被词法拆分 → node 找不到守卫（静默 fail-open）；双引号同时保住
+  // cmd.exe /C 与 POSIX sh 的路径边界，before_tool --platform codex 标记保持在引号外。
   const newGroup = {
     matcher: '*',
     hooks: [
       {
         type: 'command',
-        command: `node ${guardAbsolutePath} before_tool --platform codex`,
+        command: `node "${guardAbsolutePath}" before_tool --platform codex`,
       },
     ],
   };

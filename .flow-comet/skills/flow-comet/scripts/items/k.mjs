@@ -11,7 +11,7 @@ import path from 'path';
 import os from 'os';
 import { execFileSync, spawnSync } from 'child_process';
 import { pathToFileURL } from 'url';
-import { assertExit, assertNotOut, assertOut, baseState, copyTreePortable, runHook, runState, writeFile, writeState } from '../lib/test-helpers.mjs';
+import { assertExit, assertNotOut, assertOut, assertTrue, baseState, copyTreePortable, runHook, runState, writeFile, writeState } from '../lib/test-helpers.mjs';
 import { SCRIPTS_DIR, collectTreeFiles, resolvePackageContext, K14_COPY_DETAIL, copyDistributionOutcome, assertDistributionOutcomeContract, readBridgeSourceVersion, stampBridgeLoader, assertInstalledCopyBridgeVersionSemantics, seedForeignFlowKit, isManagedHookCommand, hasProjectRootRef, assertManagedHookEntry, collectManagedHookCommands, CHANGE_ID, gitInit, DISTRIBUTION_MARKERS, applyDistributionSurface } from '../lib/system-fixtures.mjs';
 
 const RAW_ENTRIES = [
@@ -69,6 +69,9 @@ const RAW_ENTRIES = [
         if (fs.statSync(from).isDirectory()) copyTreePortable(from, to);
         else fs.copyFileSync(from, to);
       }
+      // 随包技能树（files 白名单含 .flow-comet/skills 整棵）——安装器静态 import 技能包共享模块
+      // （git 捕获 / 状态上下文），载体缺技能树会在模块加载期 ERR_MODULE_NOT_FOUND
+      copyTreePortable(path.join(repoRoot, '.flow-comet', 'skills'), path.join(pkg, '.flow-comet', 'skills'));
       fs.copyFileSync(srcVersionFile, path.join(pkg, '.flow-comet', 'skills', 'flow-comet', 'INSTALLED_VERSION'));
       execFileSync('git', ['init', '-q'], { cwd: host, stdio: 'ignore' });
       execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: host, stdio: 'ignore' });
@@ -85,8 +88,49 @@ const RAW_ENTRIES = [
       if (/fatal:/.test(String(nested.stderr || ''))) {
         throw new Error('版本解析不应把 git 的 fatal 输出漏给用户：\n' + nested.stderr);
       }
+      // 受限沙箱（管道 stdio 被拒 EPERM）：版本探测同样经共享安全捕获回退文件型 stdio，
+      // 真仓库根 + tag 的 git describe 结果可预期，不得因 EPERM 静默退回随包版本。
+      execFileSync('git', ['init', '-q'], { cwd: pkg, stdio: 'ignore' });
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: pkg, stdio: 'ignore' });
+      execFileSync('git', ['tag', 'v7.7.7'], { cwd: pkg, stdio: 'ignore' });
+      const forcedPreload = path.join(dir, 'version-eperm-preload.cjs');
+      fs.writeFileSync(forcedPreload, [
+        "const cp = require('child_process');",
+        "const path = require('path');",
+        "const originalExecFileSync = cp.execFileSync;",
+        "cp.execFileSync = function (file) {",
+        "  if (path.basename(String(file)).toLowerCase().replace(/\\.exe$/, '') === 'git') {",
+        "    const error = new Error('spawnSync git EPERM（测试预载模拟受限沙箱管道 stdio 拒绝）');",
+        "    error.code = 'EPERM';",
+        "    error.errno = -4048;",
+        "    throw error;",
+        "  }",
+        "  return originalExecFileSync.apply(this, arguments);",
+        "};",
+        '',
+      ].join('\n'), 'utf8');
+      // 规范路径来自 git：Windows 临时目录短名（8.3）与 git 输出的长路径可能不同，
+      // 直接用短名调用会让仓库根比较误判。
+      const canonicalPkg = path.normalize(execFileSync('git', ['-C', pkg, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim());
+      const forcedVersion = spawnSync(process.execPath, [path.join(canonicalPkg, 'scripts', 'prepare-env.mjs'), '--version'], {
+        cwd: canonicalPkg, encoding: 'utf8', timeout: 60000,
+        env: {
+          ...process.env,
+          FLOW_COMET_GIT_FORCE_EPERM: '1',
+          NODE_OPTIONS: '--require ' + JSON.stringify(forcedPreload.split('\\').join('/')),
+        },
+      });
+      if (forcedVersion.status !== 0) throw new Error('受限沙箱下 --version 应退 0，实际 ' + forcedVersion.status + '\n' + forcedVersion.stderr);
+      const forcedPrinted = String(forcedVersion.stdout || '').trim();
+      if (forcedPrinted !== '7.7.7') {
+        throw new Error('受限沙箱下版本探测应经共享安全捕获取得 git describe 结果 7.7.7，实际 ' + forcedPrinted + '（静默回退随包版本即未走共享安全捕获）');
+      }
+      if (/fatal:/.test(String(forcedVersion.stderr || ''))) {
+        throw new Error('受限沙箱下版本解析不应把 git 的 fatal 输出漏给用户：\n' + forcedVersion.stderr);
+      }
       console.log('  版本标识 = ' + installed + '(git describe 或权威源兜底——多人协作精确检测)✓');
       console.log('  信任边界: 包装在他人仓库内 → 取随包标识 ' + srcVersion + '（不采信宿主 tag）✓');
+      console.log('  受限沙箱: 版本探测经共享 EPERM 安全捕获 → ' + forcedPrinted + ' ✓');
     },
   },
 
@@ -1612,6 +1656,86 @@ const RAW_ENTRIES = [
       const cxAfter = collectManagedHookCommands(JSON.parse(fs.readFileSync(cxHooksPath, 'utf8')));
       if (cxAfter.length !== 1) throw new Error('codex 升级后应恰余 1 条托管条目(旧条目被替换): ' + JSON.stringify(cxAfter));
       assertManagedHookEntry(cxAfter[0], 'codex 升级后托管命令');
+      // ⑥ 含空格项目根：Codex 绝对路径命令须加引号，否则 cmd.exe /C 在空格处分词切断（静默 fail-open）；
+      //    经 cmd.exe /C 真实执行到守卫输出可解析 JSON 判定，且重复安装/旧无引号条目升级都恰保留 1 条托管条目。
+      const cxSpaceTarget = path.join(dir, 'k13 codex flow com et space');
+      fs.mkdirSync(cxSpaceTarget, { recursive: true });
+      const runSpaceInstall = () => spawnSync(process.execPath, [installer, '--target', cxSpaceTarget, '--platform', 'codex'], { cwd: repoRoot, encoding: 'utf8', timeout: 120000 });
+      const rcxSpace = runSpaceInstall();
+      if (rcxSpace.status !== 0) throw new Error('codex 含空格路径安装失败: ' + (rcxSpace.stderr || JSON.stringify(rcxSpace.output)));
+      const cxSpaceHooksPath = path.join(cxSpaceTarget, '.codex', 'hooks.json');
+      const spaceGuardPath = path.join(cxSpaceTarget, '.agents', 'skills', 'flow-comet', 'scripts', 'comet-hook-guard.mjs');
+      const quotedSpaceCmd = `node "${spaceGuardPath}" before_tool --platform codex`;
+      const oldUnquotedSpaceCmd = `node ${spaceGuardPath} before_tool --platform codex`;
+      const spaceManaged = collectManagedHookCommands(JSON.parse(fs.readFileSync(cxSpaceHooksPath, 'utf8')));
+      if (spaceManaged.length !== 1) throw new Error('含空格项目根安装后应恰有 1 条托管条目: ' + JSON.stringify(spaceManaged));
+      // 真实执行：cwd = 含空格项目根，载荷走 Codex PreToolUse JSON（stdin 管道）；清掉 FLOW_COMET_*/
+      // CLAUDE_PROJECT_DIR 环境变量让根按载荷 cwd/安装面锚定（与 Codex 宿主调用同形）。
+      writeState(cxSpaceTarget, { ...baseState('review'), status: 'running' });
+      const spacePayload = {
+        session_id: 'sess-k13-space',
+        cwd: cxSpaceTarget,
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Bash',
+        tool_input: {
+          command: 'Set-Content -LiteralPath "' + path.join(cxSpaceTarget, 'src', 'evil.mjs') + '" -Value "x=1"',
+        },
+      };
+      const spaceHookEnv = { ...process.env };
+      for (const key of ['FLOW_COMET_RUN_ROOT', 'FLOW_COMET_PROTOCOL', 'FLOW_COMET_SESSION_ROOT', 'FLOW_COMET_SESSION_ID', 'FLOW_COMET_AGENT_DEPTH', 'FLOW_COMET_AGENT_DEPTH_SOURCE', 'CLAUDE_PROJECT_DIR']) {
+        delete spaceHookEnv[key];
+      }
+      const isWindows = process.platform === 'win32';
+      const spaceExec = spawnSync(
+        isWindows ? (process.env.ComSpec || 'cmd.exe') : '/bin/sh',
+        isWindows ? ['/C', spaceManaged[0]] : ['-c', spaceManaged[0]],
+        {
+          cwd: cxSpaceTarget,
+          input: JSON.stringify(spacePayload),
+          encoding: 'utf8',
+          timeout: 60000,
+          env: spaceHookEnv,
+          ...(isWindows ? { windowsVerbatimArguments: true } : {}),
+        }
+      );
+      const spaceExecErr = String(spaceExec.stderr || '');
+      if (spaceExec.status !== 0 || /Cannot find module/.test(spaceExecErr)) {
+        throw new Error(
+          '含空格项目根 Codex 托管命令经 ' + (isWindows ? 'cmd.exe /C' : 'sh -c') + ' 执行失败: ' + spaceManaged[0] +
+            ' —— ' + spaceExecErr.split('\n').slice(0, 3).join(' | ')
+        );
+      }
+      let spaceDecision;
+      try {
+        spaceDecision = JSON.parse(String(spaceExec.stdout || '').trim());
+      } catch {
+        throw new Error('含空格项目根 Codex 托管命令输出不是合法 JSON: ' + JSON.stringify(String(spaceExec.stdout || '')) + ' stderr=' + spaceExecErr);
+      }
+      if (spaceDecision.decision !== 'block') throw new Error('含空格项目根 Codex 托管命令应输出 decision:"block": ' + JSON.stringify(spaceDecision));
+      if (spaceManaged[0] !== quotedSpaceCmd) {
+        throw new Error('codex 含空格项目根托管命令应为带引号绝对路径形态: ' + JSON.stringify(spaceManaged[0]) + '，期望 ' + JSON.stringify(quotedSpaceCmd));
+      }
+      // 重复安装：识别新带引号形态并保持恰 1 条。
+      const rcxSpaceAgain = runSpaceInstall();
+      if (rcxSpaceAgain.status !== 0) throw new Error('codex 含空格路径重复安装失败: ' + (rcxSpaceAgain.stderr || JSON.stringify(rcxSpaceAgain.output)));
+      const spaceAgain = collectManagedHookCommands(JSON.parse(fs.readFileSync(cxSpaceHooksPath, 'utf8')));
+      if (spaceAgain.length !== 1 || spaceAgain[0] !== quotedSpaceCmd) {
+        throw new Error('含空格项目根重复安装应保持 1 条带引号托管条目: ' + JSON.stringify(spaceAgain));
+      }
+      // 旧无引号形态（旧安装器在含空格根生成）：被识别并替换成带引号形态，不产生重复条目。
+      const spaceHooks = JSON.parse(fs.readFileSync(cxSpaceHooksPath, 'utf8'));
+      for (const g of spaceHooks.hooks.PreToolUse) {
+        for (const h of (Array.isArray(g.hooks) ? g.hooks : [])) {
+          if (isManagedHookCommand(h.command)) h.command = oldUnquotedSpaceCmd;
+        }
+      }
+      fs.writeFileSync(cxSpaceHooksPath, JSON.stringify(spaceHooks, null, 2) + '\n', 'utf8');
+      const rcxSpaceUp = runSpaceInstall();
+      if (rcxSpaceUp.status !== 0) throw new Error('codex 含空格路径旧条目升级失败: ' + (rcxSpaceUp.stderr || JSON.stringify(rcxSpaceUp.output)));
+      const spaceUp = collectManagedHookCommands(JSON.parse(fs.readFileSync(cxSpaceHooksPath, 'utf8')));
+      if (spaceUp.length !== 1 || spaceUp[0] !== quotedSpaceCmd) {
+        throw new Error('含空格项目根旧无引号托管条目应被识别替换为 1 条带引号条目: ' + JSON.stringify(spaceUp));
+      }
       console.log('  hook 注入形态无关断言(basename+项目根引用特征)+ 新旧幂等升级 ✓');
     },
   },
@@ -1684,9 +1808,31 @@ const RAW_ENTRIES = [
       if (!fs.readFileSync(pluginPath, 'utf8').includes('// BRIDGE_VERSION: ' + srcVersion)) {
         throw new Error('降级重装后已装 loader 应为源戳');
       }
+      // ③ 已装 loader 形态非法（无版本戳标记）→ 告警 + 仍覆盖为源内容（不得误判为同版跳过）
+      fs.writeFileSync(pluginPath, '// malformed loader without version stamp\n', 'utf8');
+      const invalid = runInstall();
+      assertExit(invalid, 0);
+      assertOut(invalid, '版本戳提取失败');
+      if (!fs.readFileSync(pluginPath, 'utf8').includes('// BRIDGE_VERSION: ' + srcVersion)) {
+        throw new Error('非法/不可识别 loader 应被覆盖为权威源内容');
+      }
+      // ③b 同版本戳但正文不同（改正文未同步 bump 版本戳）→ 不得误判同版跳过，必须覆盖为权威源内容
+      const sameStampStale = stampBridgeLoader(loader, srcVersion) + '\n// stale body: same version stamp, different content\n';
+      fs.writeFileSync(pluginPath, sameStampStale, 'utf8');
+      if (fs.readFileSync(pluginPath, 'utf8') === fs.readFileSync(loader, 'utf8')) {
+        throw new Error('夹具错误：同戳异正文 loader 不应与权威源内容一致');
+      }
+      const sameStamp = runInstall();
+      assertExit(sameStamp, 0);
+      assertOut(sameStamp, '版本戳一致（' + srcVersion + '）但内容与权威源不同');
+      assertOut(sameStamp, '桥接 loader 已复制到 $DSH_HOME/plugins/dsh-flow-comet-bridge.mjs');
+      assertNotOut(sameStamp, '跳过写入');
+      if (fs.readFileSync(pluginPath, 'utf8') !== fs.readFileSync(loader, 'utf8')) {
+        throw new Error('同版本戳但正文不同的 loader 应被覆盖为权威源内容');
+      }
       // ③④ 安装副本载体版本比较语义（dev 态同基础健康 / 基础失配仍 FAIL）——助手单点实现
       assertInstalledCopyBridgeVersionSemantics(target, dshHome, srcVersion);
-      console.log('  版本戳重装断言:升级/降级方向措辞与覆盖后新戳 ✓');
+      console.log('  版本戳重装断言:升级/降级方向措辞与覆盖后新戳 + 同戳异正文覆盖 ✓');
       console.log('  dev 态载体版本比较:同基础健康 + 基础失配仍 FAIL ✓');
       console.log('  source 形态:既有断言全跑 → ' + marker + '（copy 文案/marker 与失败路径负例已由分发面回传契约夹具断言）✓');
       return marker;
@@ -1719,13 +1865,378 @@ const RAW_ENTRIES = [
       assertOut(first, '桥接 loader 首次安装');
       if (!fs.existsSync(pluginPath)) throw new Error('首次安装后 loader 应就位');
       // ② 同源重装（已装 = 源版本）→ 「版本一致（A）」逐字措辞 + 磁盘保持源戳
+      // 同版已装 loader 应零写入跳过（不复制、不 mtime 变更、不重写 cordis.patch.yml）
+      const patchPath = path.join(dshHome, 'cordis.patch.yml');
+      const installedBefore = fs.readFileSync(pluginPath, 'utf8');
+      const fixedTime = new Date('2020-01-01T00:00:00.000Z');
+      fs.utimesSync(pluginPath, fixedTime, fixedTime);
+      fs.utimesSync(patchPath, fixedTime, fixedTime);
+      const mtimeBefore = fs.statSync(pluginPath).mtimeMs;
+      const patchMtimeBefore = fs.statSync(patchPath).mtimeMs;
       const re = runInstall();
       assertExit(re, 0);
       assertOut(re, '桥接 loader 版本一致（' + srcVersion + '）');
+      assertOut(re, '跳过写入');
       if (!fs.readFileSync(pluginPath, 'utf8').includes('// BRIDGE_VERSION: ' + srcVersion)) {
         throw new Error('同源重装后 loader 应保持源戳');
       }
-      console.log('  同源重装断言:首次安装 → 版本一致收敛 ✓');
+      if (fs.readFileSync(pluginPath, 'utf8') !== installedBefore) {
+        throw new Error('同源重装不应改写已装 loader 内容');
+      }
+      if (fs.statSync(pluginPath).mtimeMs !== mtimeBefore) {
+        throw new Error('同源重装不应写入已装 loader（mtime 被改写）');
+      }
+      if (fs.statSync(patchPath).mtimeMs !== patchMtimeBefore) {
+        throw new Error('同源重装不应重写 cordis.patch.yml（mtime 被改写）');
+      }
+      // ③ 同源 loader 但 cordis.patch.yml 托管块缺失 → 不得整体跳过：loader 零写入，仅补注入托管块
+      const userOnlyPatch = '# 用户既有块（保留）\n- id: user-skin\n  name: file:///user-skin\n';
+      fs.writeFileSync(patchPath, userOnlyPatch, 'utf8');
+      const loaderBytesBeforeRepair = fs.readFileSync(pluginPath);
+      const loaderMtimeBeforeRepair = fs.statSync(pluginPath).mtimeMs;
+      const repair = runInstall();
+      assertExit(repair, 0);
+      assertOut(repair, '桥接 loader 版本一致（' + srcVersion + '）');
+      assertOut(repair, '托管块注入完成');
+      assertNotOut(repair, '跳过写入');
+      if (!fs.readFileSync(pluginPath).equals(loaderBytesBeforeRepair) ||
+          fs.statSync(pluginPath).mtimeMs !== loaderMtimeBeforeRepair) {
+        throw new Error('同源 loader 补注入托管块不应改写 loader（bytes/mtime 应不变）');
+      }
+      const repairedPatch = fs.readFileSync(patchPath, 'utf8');
+      if (!repairedPatch.includes('# --- flow-comet managed ---') || !repairedPatch.includes('dsh-flow-comet-bridge')) {
+        throw new Error('托管块缺失时应补注入 cordis.patch.yml 托管块: ' + repairedPatch);
+      }
+      const repairedLoaderUrl = pathToFileURL(pluginPath).href;
+      if (!repairedPatch.includes(repairedLoaderUrl)) {
+        throw new Error('补注入的托管块应引用 loader 路径: ' + repairedLoaderUrl);
+      }
+      if (!repairedPatch.includes('user-skin')) {
+        throw new Error('补注入托管块应保留既有用户块: ' + repairedPatch);
+      }
+      // ③b 托管块在场但引用不是当前 loader → 仍判定需补注入（不得只看块标记在场就跳过）
+      const staleRefPatch =
+        '# 用户既有块（保留）\n- id: user-skin\n  name: file:///user-skin\n\n' +
+        '# --- flow-comet managed ---\n- insert:\n    - id: dsh-flow-comet-bridge\n' +
+        "      name: 'file:///stale/other-loader.mjs'\n# --- end flow-comet managed ---\n";
+      fs.writeFileSync(patchPath, staleRefPatch, 'utf8');
+      const loaderMtimeBeforeRefRepair = fs.statSync(pluginPath).mtimeMs;
+      const refRepair = runInstall();
+      assertExit(refRepair, 0);
+      assertOut(refRepair, '托管块注入完成');
+      assertNotOut(refRepair, '跳过写入');
+      if (fs.statSync(pluginPath).mtimeMs !== loaderMtimeBeforeRefRepair) {
+        throw new Error('托管块引用 loader 不匹配时补注入不应改写 loader（mtime 应不变）');
+      }
+      const refRepairedPatch = fs.readFileSync(patchPath, 'utf8');
+      if (!refRepairedPatch.includes(repairedLoaderUrl)) {
+        throw new Error('托管块引用不匹配时应重写为当前 loader 路径: ' + refRepairedPatch);
+      }
+      if (refRepairedPatch.includes('stale/other-loader.mjs')) {
+        throw new Error('托管块旧引用应被替换: ' + refRepairedPatch);
+      }
+      if ((refRepairedPatch.match(/# --- flow-comet managed ---/g) || []).length !== 1) {
+        throw new Error('托管块引用不匹配时重写后应仅 1 个托管块: ' + refRepairedPatch);
+      }
+      // ③ $DSH_HOME 不可写（受限会话模拟）：写入抛 EPERM 时降级为 WARN 且项目级安装照常完成
+      const dshUnwritablePreload = path.join(dir, 'k15-dsh-unwritable-preload.cjs');
+      fs.writeFileSync(dshUnwritablePreload, [
+        "const fs = require('fs');",
+        "const path = require('path');",
+        "const home = process.env.FLOW_COMET_TEST_UNWRITABLE_DSH;",
+        "if (home) {",
+        "  const root = path.resolve(home).toLowerCase();",
+        "  const inside = (p) => { if (typeof p !== 'string') return false; const n = path.resolve(p).toLowerCase(); return n === root || n.startsWith(root + path.sep); };",
+        "  const eperm = (op, p) => { const e = new Error('EPERM: operation not permitted, ' + op + \" '\" + p + \"'\"); e.code = 'EPERM'; e.errno = -4048; return e; };",
+        "  const mkdirSync = fs.mkdirSync;",
+        "  fs.mkdirSync = function (p, ...rest) { if (inside(p)) throw eperm('mkdir', p); return mkdirSync.call(this, p, ...rest); };",
+        "  const copyFileSync = fs.copyFileSync;",
+        "  fs.copyFileSync = function (src, dest, ...rest) { if (inside(dest) || inside(src)) throw eperm('copyfile', String(dest)); return copyFileSync.call(this, src, dest, ...rest); };",
+        "  const writeFileSync = fs.writeFileSync;",
+        "  fs.writeFileSync = function (p, ...rest) { if (inside(p)) throw eperm('open', p); return writeFileSync.call(this, p, ...rest); };",
+        "  const rmSync = fs.rmSync;",
+        "  fs.rmSync = function (p, ...rest) { if (inside(p)) throw eperm('unlink', p); return rmSync.call(this, p, ...rest); };",
+        "  require('module').syncBuiltinESMExports();",
+        "}",
+        "",
+      ].join('\n'), 'utf8');
+      const unwritableTarget = path.join(dir, 'k15-dsh-unwritable-target');
+      fs.mkdirSync(unwritableTarget, { recursive: true });
+      seedForeignFlowKit(unwritableTarget);
+      const unwritableHome = path.join(dir, 'k15-dsh-unwritable-home');
+      const unwritable = spawnSync(process.execPath, [installer, '--target', unwritableTarget, '--platform', 'dsh'], {
+        cwd: repoRoot, encoding: 'utf8', timeout: 120000,
+        env: {
+          ...process.env,
+          DSH_HOME: unwritableHome,
+          FLOW_COMET_TEST_UNWRITABLE_DSH: unwritableHome,
+          NODE_OPTIONS: '--require ' + JSON.stringify(dshUnwritablePreload.split('\\').join('/')),
+        },
+      });
+      if (unwritable.status !== 0) {
+        throw new Error('$DSH_HOME 不可写时安装器应降级仍 exit 0，实际 ' + unwritable.status + '\n' + (unwritable.stderr || unwritable.stdout));
+      }
+      const unwritableOut = String(unwritable.stdout || '') + String(unwritable.stderr || '');
+      for (const token of ['警告', '$DSH_HOME', '--add-dir']) {
+        if (!unwritableOut.includes(token)) throw new Error('$DSH_HOME 不可写降级输出应含 ' + token + '：\n' + unwritableOut);
+      }
+      assertTrue(unwritableOut.includes('跳过桥接 loader 复制'),
+        '$DSH_HOME 不可写告警应点名 loader 复制步骤被跳过：\n' + unwritableOut);
+      assertTrue(unwritableOut.includes('跳过 cordis.patch.yml 托管块注入'),
+        '$DSH_HOME 不可写告警应点名 cordis.patch.yml 托管块注入步骤被跳过（避免以偏概全）：\n' + unwritableOut);
+      assertTrue(!unwritableOut.includes('跳过桥接 loader 复制与 cordis.patch.yml 注入'),
+        '$DSH_HOME 不可写告警不应沿用合并步骤的笼统措辞：\n' + unwritableOut);
+      assertTrue(fs.existsSync(path.join(unwritableTarget, '.dsh', 'skills', 'flow-comet', 'SKILL.md')),
+        '$DSH_HOME 不可写时项目级 .dsh/skills 仍应安装完成');
+      assertTrue(fs.readFileSync(path.join(unwritableTarget, 'AGENTS.md'), 'utf8').includes('<!-- Managed by flow-comet prepare-env -->'),
+        '$DSH_HOME 不可写时 AGENTS.md 托管区仍应安装完成');
+      assertTrue(!fs.existsSync(path.join(unwritableHome, 'plugins', 'dsh-flow-comet-bridge.mjs')),
+        '预载应阻止写入 $DSH_HOME/plugins loader');
+      // ④ 部分写入失败：loader 复制成功而 cordis.patch.yml 写入被拒（EACCES）→ exit 0 + 告警准确指向 patch 步骤；
+      //    权限恢复后重跑仍补注入（loader 已一致不阻断 patch 恢复）
+      const patchErrorPreload = path.join(dir, 'k15-patch-write-error-preload.cjs');
+      fs.writeFileSync(patchErrorPreload, [
+        "const fs = require('fs');",
+        "const path = require('path');",
+        "const { syncBuiltinESMExports } = require('module');",
+        "const code = process.env.FLOW_COMET_TEST_PATCH_WRITE_ERROR;",
+        "const target = process.env.FLOW_COMET_TEST_PATCH_PATH;",
+        "if (code && target) {",
+        "  const resolvedTarget = path.resolve(target).toLowerCase();",
+        "  const isTarget = (p) => typeof p === 'string' && path.resolve(p).toLowerCase() === resolvedTarget;",
+        "  const makeErr = (op, p) => {",
+        "    const detail = code === 'EIO' ? 'i/o error' : 'permission denied';",
+        "    const errno = code === 'EIO' ? -5 : (code === 'EACCES' ? -13 : -4048);",
+        "    const e = new Error(code + ': ' + detail + ', ' + op + \" '\" + p + \"'\");",
+        "    e.code = code; e.errno = errno; return e;",
+        "  };",
+        "  const writeFileSync = fs.writeFileSync;",
+        "  fs.writeFileSync = function (p, ...rest) { if (isTarget(p)) throw makeErr('open', p); return writeFileSync.call(this, p, ...rest); };",
+        "  syncBuiltinESMExports();",
+        "}",
+        "",
+      ].join('\n'), 'utf8');
+      const partialHome = path.join(dir, 'k15-partial-home');
+      const partialTarget = path.join(dir, 'k15-partial-target');
+      fs.mkdirSync(partialTarget, { recursive: true });
+      seedForeignFlowKit(partialTarget);
+      const partialPatchPath = path.join(partialHome, 'cordis.patch.yml');
+      const partialPluginPath = path.join(partialHome, 'plugins', 'dsh-flow-comet-bridge.mjs');
+      const runPartial = (extraEnv) => spawnSync(process.execPath, [installer, '--target', partialTarget, '--platform', 'dsh'], {
+        cwd: repoRoot, encoding: 'utf8', timeout: 120000,
+        env: { ...process.env, DSH_HOME: partialHome, ...(extraEnv || {}) },
+      });
+      const partial = runPartial({
+        FLOW_COMET_TEST_PATCH_WRITE_ERROR: 'EACCES',
+        FLOW_COMET_TEST_PATCH_PATH: partialPatchPath,
+        NODE_OPTIONS: '--require ' + JSON.stringify(patchErrorPreload.split('\\').join('/')),
+      });
+      if (partial.status !== 0) {
+        throw new Error('patch 写入权限失败应降级 exit 0，实际 ' + partial.status + '\n' + (partial.stderr || partial.stdout));
+      }
+      const partialOut = String(partial.stdout || '') + String(partial.stderr || '');
+      assertTrue(partialOut.includes('桥接 loader 已复制'),
+        '部分失败时 loader 复制已完成应如实输出：\n' + partialOut);
+      assertTrue(partialOut.includes('警告') && partialOut.includes('cordis.patch.yml') && partialOut.includes('跳过 cordis.patch.yml 托管块注入'),
+        '部分失败告警应准确指向 cordis.patch.yml 托管块注入步骤：\n' + partialOut);
+      assertTrue(!partialOut.includes('跳过桥接 loader 复制'),
+        'loader 已复制成功，告警不得误称 loader 复制被跳过：\n' + partialOut);
+      assertTrue(fs.existsSync(partialPluginPath) && fs.readFileSync(partialPluginPath, 'utf8') === fs.readFileSync(loader, 'utf8'),
+        '部分失败时 loader 应已复制为权威源内容');
+      assertTrue(!fs.existsSync(partialPatchPath), '预载应阻止 cordis.patch.yml 写入');
+      assertTrue(fs.existsSync(path.join(partialTarget, '.dsh', 'skills', 'flow-comet', 'SKILL.md')),
+        '部分失败时项目级 .dsh/skills 仍应安装完成');
+      assertTrue(fs.readFileSync(path.join(partialTarget, 'AGENTS.md'), 'utf8').includes('<!-- Managed by flow-comet prepare-env -->'),
+        '部分失败时 AGENTS.md 托管区仍应安装完成');
+      const partialLoaderBytes = fs.readFileSync(partialPluginPath);
+      const partialLoaderMtime = fs.statSync(partialPluginPath).mtimeMs;
+      const recovered = runPartial();
+      const recoveredOut = String(recovered.stdout || '') + String(recovered.stderr || '');
+      if (recovered.status !== 0) throw new Error('权限恢复后重跑应成功 exit 0：\n' + recoveredOut);
+      assertTrue(recoveredOut.includes('托管块注入完成'),
+        '权限恢复后重跑应补注入 cordis.patch.yml 托管块：\n' + recoveredOut);
+      assertTrue(fs.existsSync(partialPatchPath), '权限恢复后重跑应写出 cordis.patch.yml');
+      const recoveredPatch = fs.readFileSync(partialPatchPath, 'utf8');
+      if (!recoveredPatch.includes('# --- flow-comet managed ---') ||
+          !recoveredPatch.includes(pathToFileURL(partialPluginPath).href)) {
+        throw new Error('权限恢复后补注入的托管块应引用 loader: ' + recoveredPatch);
+      }
+      if (!fs.readFileSync(partialPluginPath).equals(partialLoaderBytes) ||
+          fs.statSync(partialPluginPath).mtimeMs !== partialLoaderMtime) {
+        throw new Error('权限恢复重跑时 loader 已一致不应重复写入（bytes/mtime 应不变）');
+      }
+      // ⑤ 非权限错误仍致命：patch 写入 EIO → exit 1 + 错误行；既有畸形 cordis.patch.yml → fail-safe 中止注入
+      const eioHome = path.join(dir, 'k15-eio-home');
+      const eioTarget = path.join(dir, 'k15-eio-target');
+      fs.mkdirSync(eioTarget, { recursive: true });
+      seedForeignFlowKit(eioTarget);
+      const eioPatchPath = path.join(eioHome, 'cordis.patch.yml');
+      const eio = spawnSync(process.execPath, [installer, '--target', eioTarget, '--platform', 'dsh'], {
+        cwd: repoRoot, encoding: 'utf8', timeout: 120000,
+        env: {
+          ...process.env,
+          DSH_HOME: eioHome,
+          FLOW_COMET_TEST_PATCH_WRITE_ERROR: 'EIO',
+          FLOW_COMET_TEST_PATCH_PATH: eioPatchPath,
+          NODE_OPTIONS: '--require ' + JSON.stringify(patchErrorPreload.split('\\').join('/')),
+        },
+      });
+      const eioOut = String(eio.stdout || '') + String(eio.stderr || '');
+      if (eio.status === 0) throw new Error('非权限写入错误（EIO）应致命 exit 1，实际 exit 0：\n' + eioOut);
+      assertTrue(eioOut.includes('[flow-comet] 错误') && eioOut.includes('EIO'),
+        '非权限写入错误应输出错误行且含 EIO：\n' + eioOut);
+      assertTrue(fs.existsSync(path.join(eioHome, 'plugins', 'dsh-flow-comet-bridge.mjs')),
+        'EIO 前 loader 复制应已完成（部分写入状态）');
+      assertTrue(!fs.existsSync(eioPatchPath), 'EIO 应阻止 cordis.patch.yml 写入');
+      const badYamlHome = path.join(dir, 'k15-bad-yaml-home');
+      const badYamlTarget = path.join(dir, 'k15-bad-yaml-target');
+      fs.mkdirSync(badYamlTarget, { recursive: true });
+      seedForeignFlowKit(badYamlTarget);
+      fs.mkdirSync(badYamlHome, { recursive: true });
+      const badYamlPatch = path.join(badYamlHome, 'cordis.patch.yml');
+      const badYamlContent = 'not: a-top-level-list\n';
+      fs.writeFileSync(badYamlPatch, badYamlContent, 'utf8');
+      const badYaml = spawnSync(process.execPath, [installer, '--target', badYamlTarget, '--platform', 'dsh'], {
+        cwd: repoRoot, encoding: 'utf8', timeout: 120000,
+        env: { ...process.env, DSH_HOME: badYamlHome },
+      });
+      const badYamlOut = String(badYaml.stdout || '') + String(badYaml.stderr || '');
+      if (badYaml.status === 0) throw new Error('畸形 cordis.patch.yml 应致命 exit 1，实际 exit 0：\n' + badYamlOut);
+      assertTrue(badYamlOut.includes('[flow-comet] 错误') && badYamlOut.includes('cordis.patch.yml 已存在但内容无法解析为 YAML'),
+        '畸形 cordis.patch.yml 应 fail-safe 中止注入并给出错误行：\n' + badYamlOut);
+      if (fs.readFileSync(badYamlPatch, 'utf8') !== badYamlContent) {
+        throw new Error('畸形 cordis.patch.yml 不应被覆盖改写');
+      }
+      // ⑥ flow-kit 的 git 调用在管道 stdio 强制 EPERM 下走共享捕获（文件型 stdio 回退），不冒原始 EPERM
+      const gitPipePreload = path.join(dir, 'k15-git-pipe-eperm-preload.cjs');
+      fs.writeFileSync(gitPipePreload, [
+        "const cp = require('child_process');",
+        "const fs = require('fs');",
+        "const path = require('path');",
+        "const { syncBuiltinESMExports } = require('module');",
+        "const isGitFile = (file) => path.basename(String(file)).toLowerCase().replace(/\\.exe$/, '') === 'git';",
+        "const isGitCommand = (command) => /^\\s*git(\\.exe)?(\\s|$)/i.test(String(command));",
+        "const fakeCloneMode = process.env.FLOW_COMET_TEST_FAKE_FLOWKIT_CLONE;",
+        "const simulateClone = (args) => {",
+        "  if (!fakeCloneMode || !Array.isArray(args)) return null;",
+        "  const isClone = args[0] === 'clone';",
+        "  const isCheckout = args[0] === '-C' && args[2] === 'checkout';",
+        "  if (!isClone && !isCheckout) return null;",
+        "  if (fakeCloneMode === 'fail') return { ok: false };",
+        "  if (isClone) {",
+        "    const dst = args[args.length - 1];",
+        "    fs.mkdirSync(path.join(dst, 'templates'), { recursive: true });",
+        "    fs.writeFileSync(path.join(dst, 'templates', 'CHANGE.md'), '# fake upstream\\n', 'utf8');",
+        "  }",
+        "  return { ok: true };",
+        "};",
+        "if (fakeCloneMode) {",
+        "  const originalExecFileSync = cp.execFileSync;",
+        "  cp.execFileSync = function (file, args, options) {",
+        "    if (isGitFile(file)) {",
+        "      const sim = simulateClone(args);",
+        "      if (sim) {",
+        "        if (!sim.ok) { const e = new Error('Command failed: git ' + args.join(' ')); e.status = 1; throw e; }",
+        "        return 'ok\\n';",
+        "      }",
+        "    }",
+        "    return originalExecFileSync.apply(this, arguments);",
+        "  };",
+        "  const originalSpawnSync = cp.spawnSync;",
+        "  cp.spawnSync = function (command, args, options) {",
+        "    if (isGitFile(command) || isGitCommand(command)) {",
+        "      const sim = simulateClone(args);",
+        "      if (sim) {",
+        "        if (!sim.ok) return { pid: 0, output: null, status: 1, signal: null, error: undefined };",
+        "        return { pid: 0, output: [null, 'ok\\n', ''], status: 0, signal: null, error: undefined };",
+        "      }",
+        "    }",
+        "    return originalSpawnSync.apply(this, arguments);",
+        "  };",
+        "}",
+        "if (process.env.FLOW_COMET_TEST_GIT_PIPE_EPERM === '1') {",
+        "  const eperm = (label) => { const error = new Error('spawnSync ' + label + ' EPERM（测试预载模拟受限沙箱管道 stdio 拒绝）'); error.code = 'EPERM'; error.errno = -4048; return error; };",
+        "  const originalExecFileSync = cp.execFileSync;",
+        "  cp.execFileSync = function (file, args, options) { if (isGitFile(file)) throw eperm(String(file)); return originalExecFileSync.apply(this, arguments); };",
+        "  const originalExecSync = cp.execSync;",
+        "  cp.execSync = function (command, options) { if (isGitCommand(command)) throw eperm('git'); return originalExecSync.apply(this, arguments); };",
+        "  const hasPipeStdio = (stdio) => {",
+        "    if (stdio === undefined || stdio === null || stdio === 'pipe' || stdio === 'overlapped') return true;",
+        "    if (!Array.isArray(stdio)) return false;",
+        "    return stdio.some((entry) => entry === undefined || entry === null || entry === 'pipe' || entry === 'overlapped');",
+        "  };",
+        "  const originalSpawnSync = cp.spawnSync;",
+        "  cp.spawnSync = function (command, args, options) {",
+        "    const opts = Array.isArray(args) ? options : args;",
+        "    if (hasPipeStdio(opts && typeof opts === 'object' ? opts.stdio : undefined)) return { pid: 0, output: null, status: null, signal: null, error: eperm(String(command)) };",
+        "    return originalSpawnSync.apply(this, arguments);",
+        "  };",
+        "}",
+        "syncBuiltinESMExports();",
+        "",
+      ].join('\n'), 'utf8');
+      const epermEnv = {
+        ...process.env,
+        FLOW_COMET_TEST_GIT_PIPE_EPERM: '1',
+        NODE_OPTIONS: '--require ' + JSON.stringify(gitPipePreload.split('\\').join('/')),
+      };
+      const fkTarget = path.join(dir, 'k15-flowkit-eperm-existing-target');
+      fs.mkdirSync(fkTarget, { recursive: true });
+      const fkDir = path.join(fkTarget, 'flow-kit');
+      fs.mkdirSync(fkDir, { recursive: true });
+      const fkGit = (args) => execFileSync('git', args, { encoding: 'utf8', timeout: 60000 });
+      fkGit(['-C', fkDir, 'init', '-q']);
+      fs.writeFileSync(path.join(fkDir, 'fixture.txt'), 'fixture\n', 'utf8');
+      fkGit(['-C', fkDir, 'add', 'fixture.txt']);
+      fkGit(['-C', fkDir, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.com', 'commit', '-q', '-m', 'fixture']);
+      fkGit(['-C', fkDir, 'remote', 'add', 'origin', 'https://github.com/rihebty/flow-kit.git']);
+      const fkHead = fkGit(['-C', fkDir, 'rev-parse', 'HEAD']).trim();
+      const existingFk = spawnSync(process.execPath, [installer, '--target', fkTarget, '--platform', 'dsh'], {
+        cwd: repoRoot, encoding: 'utf8', timeout: 120000,
+        env: { ...epermEnv, DSH_HOME: path.join(dir, 'k15-flowkit-eperm-home') },
+      });
+      const existingFkOut = String(existingFk.stdout || '') + String(existingFk.stderr || '');
+      if (existingFk.status !== 0) throw new Error('强制 EPERM 下已有 flow-kit 安装应 exit 0：\n' + existingFkOut);
+      assertTrue(existingFkOut.includes('已有 flow-kit（HEAD=' + fkHead.slice(0, 7)),
+        '强制 EPERM 下 flow-kit 已有克隆的 origin/HEAD 读取应经共享捕获成功：\n' + existingFkOut);
+      assertNotOut({ status: 0, output: existingFkOut }, 'origin remote 读取失败');
+      assertNotOut({ status: 0, output: existingFkOut }, 'spawnSync git EPERM');
+      // 确定性 clone/checkout 成功与失败分支（不依赖本地 flow-kit/.git 或外网）：预载接缝模拟 git 返回
+      const cloneSuccessTarget = path.join(dir, 'k15-flowkit-clone-success-target');
+      fs.mkdirSync(cloneSuccessTarget, { recursive: true });
+      const cloneSuccess = spawnSync(process.execPath, [installer, '--target', cloneSuccessTarget, '--platform', 'dsh'], {
+        cwd: repoRoot, encoding: 'utf8', timeout: 120000,
+        env: {
+          ...epermEnv,
+          FLOW_COMET_TEST_FAKE_FLOWKIT_CLONE: '1',
+          DSH_HOME: path.join(dir, 'k15-flowkit-clone-success-home'),
+        },
+      });
+      const cloneSuccessOut = String(cloneSuccess.stdout || '') + String(cloneSuccess.stderr || '');
+      if (cloneSuccess.status !== 0) throw new Error('强制 EPERM 下 flow-kit clone 成功分支应 exit 0：\n' + cloneSuccessOut);
+      assertOut({ status: 0, output: cloneSuccessOut }, '已获取 flow-kit（锁定 9b5dda7）');
+      assertNotOut({ status: 0, output: cloneSuccessOut }, 'spawnSync git EPERM');
+      assertNotOut({ status: 0, output: cloneSuccessOut }, 'flow-kit 自动获取失败');
+      assertTrue(fs.existsSync(path.join(cloneSuccessTarget, 'flow-kit', 'templates')),
+        '强制 EPERM 下 flow-kit clone/checkout 成功分支应经共享捕获落盘（文件型 stdio 回退）');
+      const cloneFailTarget = path.join(dir, 'k15-flowkit-clone-fail-target');
+      fs.mkdirSync(cloneFailTarget, { recursive: true });
+      const cloneFail = spawnSync(process.execPath, [installer, '--target', cloneFailTarget, '--platform', 'dsh'], {
+        cwd: repoRoot, encoding: 'utf8', timeout: 120000,
+        env: {
+          ...epermEnv,
+          FLOW_COMET_TEST_FAKE_FLOWKIT_CLONE: 'fail',
+          DSH_HOME: path.join(dir, 'k15-flowkit-clone-fail-home'),
+        },
+      });
+      const cloneFailOut = String(cloneFail.stdout || '') + String(cloneFail.stderr || '');
+      if (cloneFail.status !== 0) throw new Error('强制 EPERM 下 flow-kit clone 失败应降级 exit 0：\n' + cloneFailOut);
+      assertOut({ status: 0, output: cloneFailOut }, '[flow-comet] 警告: flow-kit 自动获取失败');
+      assertNotOut({ status: 0, output: cloneFailOut }, '已获取 flow-kit');
+      assertNotOut({ status: 0, output: cloneFailOut }, 'spawnSync git EPERM');
+      assertTrue(!fs.existsSync(path.join(cloneFailTarget, 'flow-kit')),
+        'flow-kit clone 失败分支不应残留 flow-kit 目录');
+      console.log('  同源重装断言:首次安装 → 版本一致零写入跳过 + 托管块补注入/部分失败恢复/非权限仍致命 + 共享捕获 ✓');
     },
   },
 
