@@ -322,8 +322,8 @@ export const ENTRIES = [
           }
         };
         walkDefs(SCRIPTS_DIR);
-        if (defs.length !== 1 || path.basename(defs[0]) !== 'test-helpers.mjs') {
-          throw new Error('copyTreePortable 的定义必须是唯一且落在 test-helpers.mjs，实际：'
+        if (defs.length !== 1 || path.basename(defs[0]) !== 'fs-portable.mjs') {
+          throw new Error('copyTreePortable 的定义必须是唯一且落在 lib/fs-portable.mjs，实际：'
             + (defs.map((f) => path.basename(f)).join(', ') || '零处'));
         }
       }

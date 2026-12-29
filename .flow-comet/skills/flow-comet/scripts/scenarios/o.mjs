@@ -22,6 +22,7 @@ import {
   assertNotOut,
   assertOut,
   assertTrue,
+  copyTreePortable,
   runGuard,
   runHook,
   runState,
@@ -49,14 +50,30 @@ import {
   formatClaimMarker,
   handoverLockFilePath,
   handoverLockState,
+  isChangeIdShape as claimIsChangeIdShape,
   isSharedProjectPath,
   normalizeSessionId,
   parseClaimMarker,
   readClaim,
   readHandoverLock,
   readSeedList,
+  sameRootPath as claimSameRootPath,
   SHARED_FILE_FACE,
 } from '../lib/change-claim.mjs';
+import {
+  canonicalPathKey,
+  classifyGuardWorkflowState,
+  inFlightChangeName,
+  isChangeIdShape,
+  isRootRunning,
+  isSingleSegmentChangeName,
+  isStateCompleted,
+  rootLifecycleState,
+  samePath,
+} from '../lib/lifecycle-kernel.mjs';
+import { isSingleSegmentChangeName as taskGraphIsSingleSegmentChangeName } from '../lib/task-graph.mjs';
+import { inFlightChangeName as stateIoInFlightChangeName } from '../lib/state-io.mjs';
+import { copyTreePortable as fsPortableCopyTreePortable } from '../lib/fs-portable.mjs';
 import {
   CHANGE_TREE_CODES,
   REQUIRED_TEMPLATES,
@@ -236,7 +253,8 @@ export const ENTRIES = [
       assertTrue(sameRootPath(inside.root, tree), '判定根应为 claim 指明的树');
       assertTrue(inside.allowedSource === 'claim', '允许写根应来自 claim');
       assertTrue(inside.verdict === 'inside' && inside.blocked === false, '树内写入应判在允许写根内');
-      assertTrue(inside.claimRootMatched === true, 'claim.root 匹配标志应为真');
+      assertTrue(inside.writes.length === 1 && inside.writes[0].insideAllowedRoot === true, '树内写入应逐条判在允许写根内');
+      assertTrue(sameRootPath(inside.writes[0].root, tree), '写入目标的根应为 claim.root');
       assertTrue(sameRootPath(inside.protocol.path, path.join(tree, '.claude', 'skills', 'flow-comet', 'reference', 'workflow-protocol.json')), '根内协议应取树的安装面副本');
 
       // ② 反向：同一 claim 下写主仓 → 根外。这是「阶段 1 的会话写回主仓」的真实形态。
@@ -267,7 +285,7 @@ export const ENTRIES = [
       assertTrue(foreign.targetSource === 'session-root', '无 claim 时目标应来自会话根状态');
       assertTrue(sameRootPath(foreign.allowedRoot, main), '允许写根应为会话根');
       assertTrue(foreign.verdict === 'outside' && foreign.writes[0].code === CHANGE_ROOT_CODES.OUTSIDE_ROOT, '写别的根应判根外');
-      assertTrue(foreign.foreignChangeRoots.length === 1 && sameRootPath(foreign.foreignChangeRoots[0].root, tree), '别的 change 根应被点名');
+      assertTrue(foreign.writes[0].rootKind === 'other-change' && sameRootPath(foreign.writes[0].root, tree), '写入目标应指向跑着别的 change 的树根');
 
       // ⑤ 空闲：无 state 的根只有安装面 → 空闲，无允许写根（不替守卫裁决写入）。
       const solo = path.join(dir, 'solo');
@@ -353,9 +371,94 @@ export const ENTRIES = [
       assertTrue(classified.ok === true && classified.rootKind === 'target', '目标 change 的根应分类为目标');
       assertTrue(classifyRoot(main, { targetChange: 'tree-ch' }).rootKind === 'other-change', '跑着别的 change 的根应分类为别的 change');
 
-      // ⑩ 会话根 ≠ 工具工作目录不是冲突，只作提示。
+      // ⑩ 会话根 ≠ 工具工作目录不是冲突：判定根按 claim/证据走，不按会话根猜。
       const hinted = resolveChangeRoot({ sessionRoot: main, claim, evidence: [{ kind: 'workdir', path: tree, write: false }] });
-      assertTrue(hinted.ok === true && hinted.warnings.includes('session-root-differs-from-tool-cwd'), '会话根与工具工作目录不同应给提示而不判冲突');
+      assertTrue(hinted.ok === true && hinted.blocked === false && hinted.verdict === 'unspecified', '会话根与工具工作目录不同不应判冲突或拦截（无写目标）');
+      assertTrue(hinted.evidence[0].rootKind === 'target' && sameRootPath(hinted.evidence[0].root, tree), '工具工作目录应落到树根且不按会话根改判');
+
+      // ⑪ 内核契约：路径等价、change-id 形态与生命周期状态谓词在同一份实现里；
+      //    兼容 re-export 必须指向同一函数对象（不是第二份实现）。
+      assertTrue(sameRootPath === samePath, 'change-root.sameRootPath 应兼容 re-export 内核 samePath');
+      assertTrue(claimSameRootPath === samePath, 'change-claim.sameRootPath 应兼容 re-export 内核 samePath');
+      assertTrue(claimIsChangeIdShape === isChangeIdShape, 'change-claim.isChangeIdShape 应兼容 re-export 内核定义');
+      assertTrue(taskGraphIsSingleSegmentChangeName === isSingleSegmentChangeName, 'task-graph.isSingleSegmentChangeName 应兼容 re-export 内核定义');
+      assertTrue(stateIoInFlightChangeName === inFlightChangeName, 'state-io.inFlightChangeName 应兼容 re-export 内核定义');
+      assertTrue(copyTreePortable === fsPortableCopyTreePortable, 'test-helpers.copyTreePortable 应兼容 re-export fs-portable 实现');
+
+      // 路径等价：已有路径 realpath 优先（符号链接/junction、8.3 短名、大小写），不存在回退词法归一。
+      const pathProbe = path.join(dir, 'kernel-paths');
+      const realDir = path.join(pathProbe, 'RealDir');
+      fs.mkdirSync(realDir, { recursive: true });
+      const linkDir = path.join(pathProbe, 'LinkDir');
+      fs.symlinkSync(realDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+      assertTrue(canonicalPathKey(linkDir) === canonicalPathKey(realDir), 'realpath 优先：链接与其目标应归一为同一键');
+      assertTrue(samePath(linkDir, realDir), 'realpath 优先：链接与其目标应判同一处');
+      const upperDir = path.join(pathProbe, 'CaseProbe');
+      fs.mkdirSync(upperDir, { recursive: true });
+      const lowerDir = path.join(pathProbe, 'caseprobe');
+      const caseInsensitive = process.platform === 'win32' || process.platform === 'darwin';
+      assertTrue(samePath(upperDir, lowerDir) === caseInsensitive, '大小写等价应按平台判定（win32/darwin 不敏感）');
+      assertTrue(samePath(path.join(pathProbe, 'Missing'), path.join(pathProbe, 'missing'), 'win32') === true, '不存在路径回退词法并按 win32 大小写归一');
+      assertTrue(samePath(path.join(pathProbe, 'Missing'), path.join(pathProbe, 'missing'), 'linux') === false, 'linux 上大小写不同不应判同一处');
+      const missingFile = path.join(pathProbe, 'missing-dir', 'file.txt');
+      assertTrue(canonicalPathKey(missingFile) === canonicalPathKey(path.join(pathProbe, 'missing-dir', '.', 'file.txt')), '不存在路径回退词法归一（. 段应消解）');
+      assertTrue(samePath(missingFile, path.join(pathProbe, 'missing-dir', 'other.txt')) === false, '不存在且文件名不同不应判同一处');
+      assertTrue(canonicalPathKey('') === null && canonicalPathKey(42) === null, '空值/非字符串没有规范路径键');
+      if (process.platform === 'win32') {
+        const tmpShort = os.tmpdir();
+        const tmpLong = fs.realpathSync.native(tmpShort);
+        assertTrue(samePath(tmpShort, tmpLong), '临时目录的短/长形态应判同一处');
+        const longDir = path.join(pathProbe, 'LongDirectoryNameForEightThree');
+        fs.mkdirSync(longDir, { recursive: true });
+        const probe = spawnSync('cmd', ['/c', 'for %I in ("' + longDir + '") do @echo %~sI'], {
+          encoding: 'utf8',
+          windowsHide: true,
+          windowsVerbatimArguments: true,
+        });
+        const shortDir = String(probe.stdout || '').trim();
+        if (probe.status === 0 && shortDir !== '' && shortDir.toLowerCase() !== longDir.toLowerCase()) {
+          assertTrue(samePath(shortDir, longDir), '8.3 短名与长名应判同一处');
+        } else {
+          console.error('SKIP: 当前卷未生成 8.3 短名——8.3 断言未覆盖，不是通过');
+        }
+      } else {
+        console.error('SKIP: 8.3 短名仅 Windows——未覆盖，不是通过');
+      }
+
+      // change-id 形态（两个谓词各自既有语义）：change-id 允许首尾空白、首字符字母数字；
+      // 单段目录名要求逐字无首尾空白、拒绝路径分隔符与保留名 archive。
+      assertTrue(isChangeIdShape('demo-change') && isChangeIdShape(' demo ') && !isChangeIdShape('a/b') && !isChangeIdShape('') && !isChangeIdShape('.hidden'), 'isChangeIdShape 既有正反例应保持不变');
+      assertTrue(isSingleSegmentChangeName('demo-change') && !isSingleSegmentChangeName(' demo ') && !isSingleSegmentChangeName('a/b') && !isSingleSegmentChangeName('archive') && !isSingleSegmentChangeName('ARCHIVE') && !isSingleSegmentChangeName('..') && !isSingleSegmentChangeName(''), 'isSingleSegmentChangeName 既有正反例应保持不变');
+
+      // 生命周期状态谓词：按既有语义分别命名，不抹成单一布尔。
+      assertTrue(inFlightChangeName({ activeChange: 'ch-a' }) === 'ch-a' && inFlightChangeName({ activeChange: 'ch-a', status: 'running' }) === 'ch-a', '在办：activeChange 非空且缺 status/running 均算在办');
+      assertTrue(inFlightChangeName({ activeChange: 'ch-a', status: 'completed' }) === null && inFlightChangeName({ activeChange: '', status: 'running' }) === null && inFlightChangeName(null) === null, '在办：completed 或空 activeChange 不算在办');
+      assertTrue(isStateCompleted({ status: 'completed' }) && !isStateCompleted({}) && !isStateCompleted({ status: 'running' }) && !isStateCompleted(null), '树/交接 completed 判定只认 status === completed');
+      const rootRunning = rootLifecycleState({ activeChange: ' ch-b ', status: 'running' });
+      assertTrue(rootRunning.activeChange === 'ch-b' && rootRunning.running === true && isRootRunning({ activeChange: 'ch-b' }) === true, '根 running：activeChange 去空白非空且未 completed');
+      assertTrue(rootLifecycleState({ activeChange: 'ch-b' }).running === true, '根 running：旧 state 缺 status 也算 running');
+      assertTrue(rootLifecycleState({ activeChange: '   ' }).running === false && isRootRunning({ activeChange: ' ch-b ', status: 'completed' }) === false, '根空闲：空 activeChange 或 completed');
+      assertTrue(classifyGuardWorkflowState({ activeChange: 'ch-c', status: 'running' }) === 'running' && classifyGuardWorkflowState({ activeChange: 'ch-c' }) === 'running', '守卫：running 或缺 status 的旧 state 判 running');
+      assertTrue(classifyGuardWorkflowState({ activeChange: '', status: 'running' }) === 'idle' && classifyGuardWorkflowState({ activeChange: null, status: 'weird' }) === 'idle', '守卫：空 activeChange 优先判空闲');
+      assertTrue(classifyGuardWorkflowState({ activeChange: 'ch-c', status: 'completed' }) === 'completed', '守卫：completed 判完成');
+      assertTrue(classifyGuardWorkflowState({ activeChange: 'ch-c', status: 'paused' }) === 'unknown' && classifyGuardWorkflowState(null) === 'unknown', '守卫：未知 status / 非对象 state 判 unknown（调用方 fail-closed）');
+
+      // 根分类消费内核：completed 根算空闲、缺 status 的旧 state 算 running。
+      const doneRoot = path.join(dir, 'done-root');
+      writeState(doneRoot, runningState('done-ch', 'review', { status: 'completed' }));
+      installSurface(doneRoot);
+      const doneClass = classifyRoot(doneRoot, { targetChange: 'done-ch' });
+      assertTrue(doneClass.ok === true && doneClass.running === false && doneClass.rootKind === 'idle', 'completed 根应分类为空闲');
+      const legacyRoot = path.join(dir, 'legacy-root');
+      writeState(legacyRoot, runningState('legacy-ch'));
+      installSurface(legacyRoot);
+      const legacyClass = classifyRoot(legacyRoot, { targetChange: 'legacy-ch' });
+      assertTrue(legacyClass.ok === true && legacyClass.running === true && legacyClass.rootKind === 'target', '缺 status 的旧 state 根应仍算 running');
+
+      // B1：无消费方的结果字段已删，调用方只依赖 root/writes/verdict/blocked。
+      for (const field of ['claimRootMatched', 'foreignChangeRoots', 'warnings']) {
+        assertTrue(!(field in inside) && !(field in foreign) && !(field in hinted), 'change-root 结果不应再保留无人消费字段 ' + field);
+      }
     },
   },
   // ---------- 会话 claim / 交接锁 / 共享集：只测消费面（守卫读的形态与判定） ----------
@@ -927,6 +1030,15 @@ export const ENTRIES = [
       const doneState = runHook(['before_tool'], done, { tool_name: 'Write', tool_input: { file_path: path.join(done, '.flow-comet', 'flow-comet-state.json') } });
       assertExit(doneState, 2);
       assertOut(doneState, 'state 文件');
+
+      // 未知 status 不是空闲：守卫按 fail-closed 拦截（与内核 classifyGuardWorkflowState 的 unknown 同向）。
+      const odd = path.join(dir, 'odd-status');
+      installSurface(odd);
+      writeFile(odd, 'reference/workflow-protocol.json', fs.readFileSync(BUILTIN_PROTOCOL_SOURCE, 'utf8'));
+      writeState(odd, runningState('odd-ch', 'review', { status: 'paused' }));
+      const oddWrite = runHook(['before_tool'], odd, { tool_name: 'Write', tool_input: { file_path: path.join(odd, '.specs', 'odd.md') } });
+      assertExit(oddWrite, 2);
+      assertOut(oddWrite, 'paused');
     },
   },
   // ---------- dsh 桥接：工具根 / 归一 / 根·协议·会话身份透传（纯函数面） ----------
@@ -2728,7 +2840,7 @@ export const ENTRIES = [
 
       // 树内会话的入口分支：先判会话是否在树里，再按树自己的 state 收口（三子句各自取到它那一行再断判据——
       // 抽掉任一句，或把「空 / 已完成」写成照跑，这里就红）。
-      const entryLines = entry.split('\n');
+      const entryLines = entry.split(/\r?\n/);
       const entryBullet = (...tokens) => entryLines.find(
         (line) => line.startsWith('- **') && tokens.every((token) => line.includes(token)),
       );

@@ -2578,7 +2578,7 @@ export function applyPatchAnchorProblems(dir) {
   // 「停用补丁解析后拦截用例翻红」——判别力随之消失。依赖集合按守卫的实际 import 面列，不扫目录
   //（目录里还有别的模块，多抄会让探针行为与真实守卫不同）。
   fs.mkdirSync(path.join(probeDir, 'lib'), { recursive: true });
-  for (const rel of ['change-root.mjs', 'change-claim.mjs']) {
+  for (const rel of ['change-root.mjs', 'change-claim.mjs', 'lifecycle-kernel.mjs']) {
     fs.copyFileSync(path.join(SCRIPTS_DIR, 'lib', rel), path.join(probeDir, 'lib', rel));
   }
   const probeHookPath = path.join(probeDir, 'comet-hook-guard.mjs');
