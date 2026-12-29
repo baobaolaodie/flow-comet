@@ -450,6 +450,8 @@ async function main() {
   // 解析不到 / 多候选判不出 → BLOCK（引擎不猜、也不替人编一条路径）。
   // 失败即 BLOCK，恢复路径只有一条：改**本 change 自己**的归档 KI（archive 相位的 hook 只放行它），
   // 再重跑 exit archive --apply——这一步仍属恢复，不是规范顺序（规范顺序是预检 → 展示确认 → 搬目录）。
+  // 搬后复核阶段（stage: apply）还要求待用户裁决清零、已裁决已知限制带规范出处；仍为待用户裁决的
+  // 条目在此阻断（预检只放行列待裁决项，不代替裁决）。
   let archiveResolution = null;
   if (node.id === 'archive') {
     if (!state.activeChange) {
@@ -479,6 +481,7 @@ async function main() {
         displayDir: archiveResolution.display,
         nodeId: node.id,
         recoveryEndpoint: 'exit',
+        stage: 'apply',
       });
     } else {
       // 活动目录仍在原处 = 还没搬：复核对象是**冻结件**（归档目录里那一份），此刻还没有冻结件，而同一份

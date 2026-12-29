@@ -2111,6 +2111,11 @@ export const ENTRIES = [
   {
     name: '22 exit archive WARN：CHANGELOG.md 表格日期非倒序',
     run: async (dir) => {
+      const limitQuoteSource = '已知限制 · 平台限制（用户裁决：接受为已知限制 — 仅 Windows 上不适用；'
+        + '出处：用户原话：「仅 Windows 上不适用，接受为已知限制」（2026-12-29））';
+      const limitRecordSource = '已知限制 · 平台限制（用户裁决：接受为已知限制 — 仅 Windows 上不适用；'
+        + '出处：确认记录：docs/confirmations/ki-platform.md）';
+      const pendingSource = '已知限制 · 平台限制（待用户裁决）';
       writeFile(dir, '.specs/' + CHANGE_ID + '/CHANGE.md', intakeChangeText());
       writeNodeDeclarationMarkers(dir, 'archive');
       const st = baseState('archive');
@@ -2321,6 +2326,43 @@ export const ENTRIES = [
       assertOut(archivedSecurityScopeBlocked, '模板');
       assertExitRecoveryUsesApply(archivedSecurityScopeBlocked, '归档非编号分区作用域不可读的出口 BLOCK');
       writeFile(dir, archivedDirRel + '/REVIEW.md', '# REVIEW\n\n## 发现\n\n- 无\n');
+      // 搬后复核（apply）：仍为「待用户裁决」一律 BLOCK 并给补裁决/规范形态/出处/恢复指引；
+      // 规范出处（用户原话+日期 / 确认记录）放行；state 字节零改写。
+      writeFile(dir, archivedKnownIssuesRel,
+        '# KNOWN-ISSUES\n\n## 遗留清单\n\n- **待裁决遗留项**\n'
+        + '  - 来源：已知限制 · 平台限制（待用户裁决）\n'
+        + '  - 延期理由：夹具延期理由\n  - 再现：夹具再现步骤\n  - 跟进：夹具跟进动作\n');
+      const archivedPendingBefore = readStateBytes(dir);
+      const archivedPendingBlocked = runGuard(['exit', 'archive', '--apply'], dir);
+      assertExit(archivedPendingBlocked, 1);
+      assertOut(archivedPendingBlocked, '待用户裁决');
+      assertOut(archivedPendingBlocked, '待裁决遗留项');
+      assertOut(archivedPendingBlocked, '补裁决');
+      assertOut(archivedPendingBlocked, '规范形态');
+      assertOut(archivedPendingBlocked, '出处');
+      assertExitRecoveryUsesApply(archivedPendingBlocked, '归档 KI 待裁决的搬后复核 BLOCK');
+      assertStateBytesUnchanged(dir, archivedPendingBefore, '搬后复核阻断待裁决不得写 state');
+      // 缺出处 / 非法形态在搬后复核同样 BLOCK（与预检同一判据）
+      writeFile(dir, archivedKnownIssuesRel,
+        '# KNOWN-ISSUES\n\n## 遗留清单\n\n- **缺出处遗留项**\n'
+        + '  - 来源：已知限制 · 平台限制（用户裁决：接受为已知限制 — 夹具）\n'
+        + '  - 延期理由：夹具延期理由\n  - 再现：夹具再现步骤\n  - 跟进：夹具跟进动作\n');
+      const archivedNoProvenance = runGuard(['exit', 'archive'], dir);
+      assertExit(archivedNoProvenance, 1);
+      assertOut(archivedNoProvenance, '来源不合规');
+      assertOut(archivedNoProvenance, '出处');
+      assertExitRecoveryUsesApply(archivedNoProvenance, '归档 KI 缺出处的搬后复核 BLOCK');
+      // 正例：规范已裁决来源行（用户原话+日期 / 确认记录 两种出处）通过搬后复核（预演不写 state）
+      for (const sourceLine of [limitQuoteSource, limitRecordSource]) {
+        writeFile(dir, archivedKnownIssuesRel,
+          '# KNOWN-ISSUES\n\n## 遗留清单\n\n- **已裁决遗留项**\n'
+          + '  - 来源：' + sourceLine + '\n'
+          + '  - 延期理由：夹具延期理由\n  - 再现：夹具再现步骤\n  - 跟进：夹具跟进动作\n');
+        const archivedResolved = runGuard(['exit', 'archive'], dir);
+        assertExit(archivedResolved, 0);
+        assertOut(archivedResolved, 'ALL CHECKS PASSED');
+      }
+      writeFile(dir, archivedKnownIssuesRel, goodArchivedKnownIssues);
       // 正例 + 提示：--apply 成功 → 归档路径 + 八步要点 + 三条硬边界全部在场，归档照旧收口
       const archivedApplied = runGuard(['exit', 'archive', '--apply'], dir);
       assertExit(archivedApplied, 0);
@@ -2467,7 +2509,7 @@ export const ENTRIES = [
       removePromptFixture();
       writeState(dir, st);
       // 正例（来源三形态真的可放行）：REVIEW 的 [转待办] + 裁决 → KI 的 REVIEW <id> · [转待办]；已知限制
-      // 四类 + 接受裁决 → 通过。两条正例同时是下面负例的对照形态。
+      // 规范已裁决形态（用户原话+日期 / 确认记录两种出处）→ 通过。两条正例同时是下面负例的对照形态。
       const deferredReview = '# REVIEW: 夹具\n\n## 发现\n\n'
         + '- **G1 · 夹具延期发现**：[升级] [转待办]\n'
         + '  用户裁决：接受延期 —— 发现 G1：下一 change 首修\n';
@@ -2477,8 +2519,7 @@ export const ENTRIES = [
         + '  - 再现：夹具再现步骤\n'
         + '  - 跟进：夹具跟进动作\n';
       const deferredKnownIssues = knownIssuesWithSource('REVIEW G1 · [转待办]');
-      const limitKnownIssues = knownIssuesWithSource(
-        '已知限制 · 平台限制（用户裁决：接受为已知限制 — 仅 Windows 上不适用）');
+      const limitKnownIssues = knownIssuesWithSource(limitQuoteSource);
       writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', deferredKnownIssues);
       writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', deferredReview);
       const deferredKnownIssuesPre = runGuard(['exit', 'archive', '--preflight'], dir);
@@ -2489,6 +2530,21 @@ export const ENTRIES = [
       const limitKnownIssuesPre = runGuard(['exit', 'archive', '--preflight'], dir);
       assertExit(limitKnownIssuesPre, 0);
       assertOut(limitKnownIssuesPre, 'ALL CHECKS PASSED');
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', knownIssuesWithSource(limitRecordSource));
+      const limitRecordPre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(limitRecordPre, 0);
+      assertOut(limitRecordPre, 'ALL CHECKS PASSED');
+      // 待裁决中间态：预检放行并列出待裁决项（合规中间态，不冒充已裁决）；只读不写 state。
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', knownIssuesWithSource(pendingSource));
+      const pendingBytes = readStateBytes(dir);
+      const pendingPre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(pendingPre, 0);
+      assertOut(pendingPre, 'ALL CHECKS PASSED');
+      assertOut(pendingPre, 'PENDING:');
+      assertOut(pendingPre, '待用户裁决');
+      assertOut(pendingPre, '夹具遗留项');
+      assertOut(pendingPre, '已知限制 · 平台限制（待用户裁决）');
+      assertStateBytesUnchanged(dir, pendingBytes, '待裁决预检只读（state 字节零改写）');
       // 每条坏形态：写 → 预检 BLOCK（点名文件 / 段 / 字段 / 来源）→ 反向构造（只修这一处）→ 同一预检
       // 通过。单变量对照因此落在「同一夹具、同一命令、只改 KI / REVIEW 内容」上，而不是换一套夹具。
       const expectKnownIssuesBlocked = ({ ki = goodKnownIssues, review = cleanReview, keywords }) => {
@@ -2530,7 +2586,7 @@ export const ENTRIES = [
       });
       expectKnownIssuesBlocked({
         ki: '# KNOWN-ISSUES\n\n## 遗留清单\n\n- **夹具遗留项**\n'
-          + '  - 来源：已知限制 · 平台限制（用户裁决：接受为已知限制 — 夹具）\n'
+          + '  - 来源：已知限制 · 平台限制（待用户裁决）\n'
           + '  - 延期理由：夹具\n  - 再现：夹具\n',
         keywords: ['形状不合规', '缺字段「跟进」'],
       });
@@ -2554,12 +2610,12 @@ export const ENTRIES = [
         keywords: ['来源不合规', '接受延期'],
       });
       expectKnownIssuesBlocked({
-        ki: knownIssuesWithSource('已知限制 · 性能问题（用户裁决：接受为已知限制 — 夹具）'),
+        ki: knownIssuesWithSource('已知限制 · 性能问题（待用户裁决）'),
         keywords: ['来源不合规', '类别不合规'],
       });
       expectKnownIssuesBlocked({
         ki: knownIssuesWithSource('已知限制 · 平台限制'),
-        keywords: ['来源不合规', '接受为已知限制'],
+        keywords: ['来源不合规', '规范形态', '接受为已知限制', '出处'],
       });
       expectKnownIssuesBlocked({
         ki: goodKnownIssues,
@@ -2583,21 +2639,77 @@ export const ENTRIES = [
         keywords: ['来源不合规', '不是合法形态'],
       });
       expectKnownIssuesBlocked({
-        ki: knownIssuesWithSource('已知限制 • 平台限制（用户裁决：接受为已知限制 — 夹具）'),
+        ki: knownIssuesWithSource('已知限制 • 平台限制（待用户裁决）'),
         keywords: ['来源不合规', '不是合法形态'],
       });
-      // 正例（逐字形态与非 — 的裁决分隔符都必须真的放行，否则「收紧」会变成全拦）：
-      // ① 英文逐字形态；② 已知限制裁决用「，」分隔结果与理由。
+      // 正例（无遗留英文逐字形态）：
       writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', '# KNOWN-ISSUES\n\nNo known leftover issues\n');
       writeFile(dir, '.specs/' + CHANGE_ID + '/REVIEW.md', cleanReview);
       const englishKnownIssuesPre = runGuard(['exit', 'archive', '--preflight'], dir);
       assertExit(englishKnownIssuesPre, 0);
       assertOut(englishKnownIssuesPre, 'ALL CHECKS PASSED');
-      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md',
-        knownIssuesWithSource('已知限制 · 平台限制，用户裁决：接受为已知限制，仅 Windows 上不适用'));
-      const commaAdjudicationPre = runGuard(['exit', 'archive', '--preflight'], dir);
-      assertExit(commaAdjudicationPre, 0);
-      assertOut(commaAdjudicationPre, 'ALL CHECKS PASSED');
+      // 已知限制来源行只认两种规范形态：旧分隔符（逗号/冒号/短横等）、括号外注解、同义字样
+      // （用户确认/用户接受）、缺出处、空理由、非法日期与空出处一律按来源不合规拒绝。
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('已知限制 · 平台限制，用户裁决：接受为已知限制，仅 Windows 上不适用'),
+        keywords: ['来源不合规', '规范形态', '旧分隔符'],
+      });
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('已知限制 · 平台限制（用户裁决：接受为已知限制：仅本机适用；出处：确认记录：docs/x.md）'),
+        keywords: ['来源不合规', '规范形态', '旧分隔符'],
+      });
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('已知限制 · 平台限制（用户裁决：接受为已知限制 - 仅本机适用；出处：确认记录：docs/x.md）'),
+        keywords: ['来源不合规', '规范形态', '旧分隔符'],
+      });
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('已知限制 · 平台限制（待用户裁决）备注'),
+        keywords: ['来源不合规', '规范形态', '括号外注解'],
+      });
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('已知限制 · 平台限制（用户裁决：接受为已知限制 — 仅本机适用；出处：确认记录：docs/x.md）备注'),
+        keywords: ['来源不合规', '规范形态', '括号外注解'],
+      });
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('已知限制 · 平台限制（用户确认：接受为已知限制 — 仅本机适用；出处：确认记录：docs/x.md）'),
+        keywords: ['来源不合规', '用户确认'],
+      });
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('已知限制 · 平台限制（用户接受：接受为已知限制 — 仅本机适用；出处：确认记录：docs/x.md）'),
+        keywords: ['来源不合规', '用户接受'],
+      });
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('已知限制 · 平台限制（用户裁决：接受为已知限制 — 仅本机适用）'),
+        keywords: ['来源不合规', '出处'],
+      });
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('已知限制 · 平台限制（用户裁决：接受为已知限制 — ；出处：确认记录：docs/x.md）'),
+        keywords: ['来源不合规', '理由为空'],
+      });
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('已知限制 · 平台限制（用户裁决：接受为已知限制 — 仅本机适用；出处：用户原话：「仅本机适用」（2026-13-01））'),
+        keywords: ['来源不合规', '日期非法'],
+      });
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('已知限制 · 平台限制（用户裁决：接受为已知限制 — 仅本机适用；出处：确认记录：）'),
+        keywords: ['来源不合规', '确认记录为空'],
+      });
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('已知限制 · 平台限制（用户裁决：接受为已知限制 — 仅本机适用；出处：用户原话：「」（2026-12-29））'),
+        keywords: ['来源不合规', '原话为空'],
+      });
+      // 只含合法待裁决项的清单才放行：待裁决项与非法来源/形态混在一起仍按来源不合规阻断。
+      const mixedPendingAndInvalidKi = '# KNOWN-ISSUES\n\n## 遗留清单\n\n'
+        + '- **待裁决项**\n'
+        + '  - 来源：已知限制 · 平台限制（待用户裁决）\n'
+        + '  - 延期理由：夹具\n  - 再现：夹具\n  - 跟进：夹具\n\n'
+        + '- **同义字样坏项**\n'
+        + '  - 来源：已知限制 · 平台限制（用户确认：接受为已知限制 — 夹具；出处：确认记录：docs/x.md）\n'
+        + '  - 延期理由：夹具\n  - 再现：夹具\n  - 跟进：夹具\n';
+      expectKnownIssuesBlocked({
+        ki: mixedPendingAndInvalidKi,
+        keywords: ['来源不合规', '用户确认'],
+      });
       // ---------- 归档门收紧口径（in-place 扩展）----------
       // ⑩ 清单段存在时必须逐条四字段：「无遗留问题」只写在文件头（没有清单段的形态）——段内写它不得
       // 跳过条目校验（否则「清单段 + 一句无遗留」比「清单段为空」更宽松）。
@@ -2609,18 +2721,15 @@ export const ENTRIES = [
         ki: '# KNOWN-ISSUES\n\n## 遗留清单\n\n无遗留问题\nNo known leftover issues\n',
         keywords: ['形状不合规', '遗留清单'],
       });
-      // ⑪ 已知限制裁决的分隔符必须是真分隔符：字符类里的连字符曾构成范围，把「接受为已知限制无需跟进」
-      // 的第一个汉字当成分隔符（理由从第二个汉字开始）。无分隔符必须拒；文档化分隔符仍放行（冒号形态）。
+      // ⑪ 已知限制裁决的分隔符只认真破折号：旧的无分隔符 / 冒号形态一律拒绝（旧分隔符不容错）。
       expectKnownIssuesBlocked({
         ki: knownIssuesWithSource('已知限制 · 平台限制（用户裁决：接受为已知限制无需跟进）'),
-        keywords: ['来源不合规', '接受为已知限制'],
+        keywords: ['来源不合规', '规范形态'],
       });
-      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md',
-        knownIssuesWithSource('已知限制 · 平台限制（用户裁决：接受为已知限制：仅本机适用）'));
-      const colonAdjudicationPre = runGuard(['exit', 'archive', '--preflight'], dir);
-      assertExit(colonAdjudicationPre, 0);
-      assertOut(colonAdjudicationPre, 'ALL CHECKS PASSED');
-      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', goodKnownIssues);
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('已知限制 · 平台限制（用户裁决：接受为已知限制：仅本机适用）'),
+        keywords: ['来源不合规', '规范形态'],
+      });
       // ⑫ 归档侧「接受不修」与 review 出口同一判据：结果匹配 + 非空理由（块内 / 独立段落两处都支持）；
       // 只有前缀、没有理由的裁决不得放行（review 出口拒绝同一记录，归档此前只看前缀）。
       expectKnownIssuesBlocked({
@@ -2751,6 +2860,15 @@ export const ENTRIES = [
       const knownIssuesRecovered = runGuard(['exit', 'archive', '--preflight'], dir);
       assertExit(knownIssuesRecovered, 0);
       assertOut(knownIssuesRecovered, 'ALL CHECKS PASSED');
+      // 历史归档不重判：别的归档目录里的旧格式 KI 不影响本 change 的活动 KI 预检（判据只看当前 change 的 KI）。
+      writeFile(dir, '.specs/archive/2020-01-01-legacy-change/KNOWN-ISSUES.md',
+        '# KNOWN-ISSUES\n\n## 遗留清单\n\n- **旧格式遗留项**\n'
+        + '  - 来源：已知限制 · 平台限制（用户裁决：接受为已知限制，旧理由）\n'
+        + '  - 延期理由：旧\n  - 再现：旧\n  - 跟进：旧\n');
+      const legacyArchivePreflight = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(legacyArchivePreflight, 0);
+      assertOut(legacyArchivePreflight, 'ALL CHECKS PASSED');
+      fs.rmSync(path.join(dir, '.specs/archive/2020-01-01-legacy-change'), { recursive: true, force: true });
       // 反过度修复锚:同一夹具下空 change 的 open 预检照旧 BLOCK——放宽只落在「归档产出」这一类路径上，
       // 其他节点声明的缺件判据一字不动。
       const preflightOpen = runGuard(['exit', 'open', '--preflight'], dir);
