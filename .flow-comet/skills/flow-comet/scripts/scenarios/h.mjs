@@ -1740,6 +1740,88 @@ export const ENTRIES = [
       expectBlocked('转义括号后的 # 之后的真重定向', 'echo a\\(#b > src/a', 'src/a');
       // ⑱ 单行未闭合引号不再按字面量跳过：`printf "a > b` 的引号到行尾都没闭合，按写目标判定。
       expectBlocked('单行未闭合引号之后的比较符按写目标判定', 'printf "a > b', 'b');
+
+      // ⑲ PowerShell ③ 静态求值 / fail-closed / 恢复指引矩阵（与 items/k K3 的 Codex 通道同组语义）：
+      //    · 保留基线：语句级（换行 / 未引号分号）字面量赋值与重赋值、多候选展开；
+      //    · 新增：安全字面量拼接与全字面量 Join-Path 的静态求值；
+      //    · 仍含未解析变量 / 子表达式的写目标一律 fail-closed（即使词法前缀看似在白名单内，
+      //      如 .specs/$p），输出可照抄的改用字面量恢复指引；普通字面量命令不误拦。
+      const psSpecsDir = '.specs/' + CHANGE_ID;
+      const expectBlockedWithRecovery = (label, command, target) => {
+        const res = runHook(['before_tool'], dir, { tool_name: 'Bash', tool_input: { command } });
+        if (res.status !== 2 || !res.output.includes('BLOCKED')) {
+          throw new Error(label + '：期望拦截（exit 2 + BLOCKED），实际 exit ' + res.status + '\n实际输出:\n' + res.output);
+        }
+        if (target !== null && !res.output.includes('命令写入 "' + target + '"')) {
+          throw new Error(label + '：期望点名写目标 ' + target + '\n实际输出:\n' + res.output);
+        }
+        for (const keyword of ['恢复:', '字面量']) {
+          if (!res.output.includes(keyword)) {
+            throw new Error(label + '：拦截输出缺恢复指引关键词 ' + keyword + '\n实际输出:\n' + res.output);
+          }
+        }
+        return res;
+      };
+      // 正例：基线语句级字面量赋值（换行 / 未引号分号重赋值多候选）保持放行。
+      expectPass('PS 字面量赋值换行', "$p = '" + psSpecsDir + "/ps-literal.md'\nNew-Item -Path $p -ItemType File -Value 'x'");
+      expectPass('PS 字面量赋值同行分号', "$p = '" + psSpecsDir + "/ps-semi.md'; Set-Content -Path $p -Value x");
+      expectPass('PS 字面量重赋值多候选都在白名单', [
+        "$p = '" + psSpecsDir + "/ps-a.md'",
+        "$p = '" + psSpecsDir + "/ps-b.md'",
+        'Set-Content -Path $p -Value x',
+      ].join('\n'));
+      // 正例：安全字面量拼接（单 / 双引号混合）与全字面量 Join-Path（位置 / 命名参数）静态求值。
+      expectPass('PS 字面量拼接静态求值', "$p = '.specs/' + '" + CHANGE_ID + "/ps-concat.md'; Set-Content -Path $p -Value x");
+      expectPass('PS 字面量拼接混引号静态求值', "$p = '" + psSpecsDir + "/' + \"ps-concat-dq.md\"; New-Item -Path $p -ItemType File -Value 'x'");
+      expectPass('PS 全字面量 Join-Path 位置参数', "$p = Join-Path '.specs' '" + CHANGE_ID + "/ps-join.md'; Set-Content -Path $p -Value x");
+      expectPass('PS 全字面量 Join-Path 命名参数', "$p = Join-Path -Path '" + psSpecsDir + "' -ChildPath 'ps-join-named.md'; New-Item -Path $p -ItemType File -Value 'x'");
+      expectPass('PS 全字面量 Join-Path 反向命名参数', "$p = Join-Path -ChildPath 'ps-join-rev.md' -Path '" + psSpecsDir + "'; Set-Content -Path $p -Value x");
+      expectPass('PS 全字面量 Join-Path 同行分号', "$p = Join-Path '.specs' '" + CHANGE_ID + "/ps-join-semi.md'; Set-Content -Path $p -Value x");
+      expectPass('PS 字面量拼接同行分号', "$p = '.specs/' + '" + CHANGE_ID + "/ps-concat-semi.md'; Set-Content -Path $p -Value x");
+      expectPass('PS 内联全字面量 Join-Path 静态求值', "Set-Content -Path (Join-Path '.specs' '" + CHANGE_ID + "/ps-inline-join.md') -Value x");
+      expectPass('PS 内联字面量拼接静态求值', "Set-Content -Path ('.specs/' + '" + CHANGE_ID + "/ps-inline-concat.md') -Value x");
+      // 普通字面量命令（单引号 / 无插值双引号直写；读类命令无写入语义）不误拦。
+      expectPass('PS 普通字面量命令不误拦', "Set-Content -Path '" + psSpecsDir + "/ps-direct.md' -Value x");
+      expectPass('PS 无插值双引号字面量命令不误拦', 'Set-Content -Path "' + psSpecsDir + '/ps-direct-dq.md" -Value x');
+      expectPass('PS 读类命令不误拦', "Get-Content -Path '" + psSpecsDir + "/ps-direct.md'");
+      // 反例：静态求值出越权目标仍按真目标拦（不是见拼接 / Join-Path 就放行）。
+      expectBlocked('PS 字面量拼接越权目标', "$p = 'src/' + 'ps-concat-evil.mjs'; Set-Content -Path $p -Value x", 'src/ps-concat-evil.mjs');
+      expectBlocked('PS Join-Path 越权目标', "$p = Join-Path 'src' 'ps-join-evil.mjs'; Set-Content -Path $p -Value x", 'src/ps-join-evil.mjs');
+      // 反例：未解析变量 / 子表达式写目标一律 fail-closed，不得因词法前缀 .specs/ 放行。
+      const psUnresolvedMatrix = [
+        ['悬空变量目标 .specs/$p', 'Set-Content -Path .specs/$p -Value x', '.specs/$p'],
+        ['双引号插值目标 .specs/$p', 'Set-Content -Path ".specs/$p" -Value x', '.specs/$p'],
+        ['非字面量重赋值后的 .specs/$p', '$p = $other; Set-Content -Path .specs/$p -Value x', '.specs/$p'],
+        ['非字面量重赋值 poison 不回退旧候选', "$p = '" + psSpecsDir + "/ps-old.md'; $p = $other; Set-Content -Path $p -Value x", '$p'],
+        ['拼接含变量', "$suffix = 'ps.md'; $p = '.specs/' + $suffix; Set-Content -Path $p -Value x", '$p'],
+        ['Join-Path 含变量', "$name = 'ps.md'; $p = Join-Path '.specs' $name; Set-Content -Path $p -Value x", '$p'],
+        ['双引号插值赋值', '$suffix = "../src/ps-interp.mjs"; $p = ".specs/$suffix"; Set-Content -Path $p -Value x', '$p'],
+        ['子表达式目标', 'Set-Content -Path ".specs/$(Get-Date -Format yyyy).md" -Value x', '.specs/$(Get-Date -Format yyyy).md'],
+        ['内联表达式含未解析变量', "Set-Content -Path (Join-Path '.specs' $p) -Value x", "(Join-Path '.specs' $p)"],
+      ];
+      for (const [label, command, target] of psUnresolvedMatrix) {
+        expectBlockedWithRecovery(label, command, target);
+      }
+      // 关键反例：.specs/$p 的旧词法前缀匹配不得单独构成放行依据；既有报文关键词（允许范围）保持。
+      const psPrefixBypass = runHook(['before_tool'], dir, {
+        tool_name: 'Bash',
+        tool_input: { command: 'Set-Content -Path .specs/$p -Value x' },
+      });
+      assertExit(psPrefixBypass, 2);
+      assertOut(psPrefixBypass, 'BLOCKED');
+      assertOut(psPrefixBypass, '.specs/$p');
+      assertOut(psPrefixBypass, '字面量');
+      assertOut(psPrefixBypass, '允许范围: .specs/');
+      assertNotOut(psPrefixBypass, 'workflow-hook-guard-ok');
+      // 回归对照：变量目标仍按既有白名单报文拦（允许范围: .specs/），且不把旧字面量候选误当写目标。
+      const psLegacyUnresolved = runHook(['before_tool'], dir, {
+        tool_name: 'Bash',
+        tool_input: { command: "$suffix = 'x'; $probe = \".specs/$suffix\"; New-Item -Path $probe -ItemType File -Value 'x'" },
+      });
+      assertExit(psLegacyUnresolved, 2);
+      assertOut(psLegacyUnresolved, 'BLOCKED');
+      assertOut(psLegacyUnresolved, '允许范围: .specs/');
+      assertOut(psLegacyUnresolved, '$probe');
     },
   },
 ];
