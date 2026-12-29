@@ -30,9 +30,11 @@ import { commandContext, declarationCommands, protocolContextArgs, scriptCommand
 // 是一条反向边——为此状态命令族不再 import 门禁族。
 import { COORDINATOR_NOTICE } from './state-explain.mjs';
 // 引擎提示面消费的事实源（全部是纯读导出，导入即用，不产生第二条根链）：平台安装面的相对路径
-// 与根比较取根解析模块、交接锁与共享集取 claim 模块、安装面齐全度与树路径形状取建树模块、
-// 备份列举 / 用量 / 交接日志 / 停因报文取收尾模块——提示里出现的事实只在这几处定义一次。
-import { PLATFORM_SKILL_ROOTS, platformSkillRoot, sameRootPath } from './change-root.mjs';
+// 取根解析模块、路径归一与根比较取生命周期内核、交接锁与共享集取 claim 模块、安装面齐全度与
+// 树路径形状取树核心模块、备份列举 / 用量 / 交接日志 / 停因报文取收尾核心模块——提示里出现的事实
+// 只在这些中立核心/共享模块定义一次，引擎 lib 不再 import 带 main() 的 CLI 入口。
+import { PLATFORM_SKILL_ROOTS, platformSkillRoot } from './change-root.mjs';
+import { canonicalPathKey, isCaseInsensitivePlatform, samePath } from './lifecycle-kernel.mjs';
 import { SHARED_FILE_FACE, readHandoverLock } from './change-claim.mjs';
 import {
   detectPlatformTraces,
@@ -42,8 +44,8 @@ import {
   seedSnapshotDir,
   normalizeBranchPrefix,
   worktreePath,
-} from '../change-tree.mjs';
-import { checklistCategoryLabels, describeBackupUsage, formatStopLines, listBackups, readJournal } from '../change-handback.mjs';
+} from './tree-core.mjs';
+import { checklistCategoryLabels, describeBackupUsage, formatStopLines, listBackups, readJournal } from './handback-core.mjs';
 
 // 本模块位于 <技能包>/scripts/lib：脚本目录由自身位置推导一次（与 guard-evidence-gates 同形态）。
 // 「自己在哪」是本模块可提供的事实，平台化与引号形态本身留在 state-explain。
@@ -108,10 +110,13 @@ async function resolveJsonFileWithinRunRoot(jsonFile) {
   if (path.isAbsolute(rel) || rel === '..' || rel.startsWith('..' + path.sep)) {
     throw new Error('--json-file 路径必须在项目根内: ' + jsonFile);
   }
-  // 统一对 runRoot 也 realpath——Windows 上 runRoot 可能是 8.3 短路径(如 LONGYI~1),
-  // realpath 会展开为长路径,两者直接 relative 会误判越界
-  const realRoot = await fs.realpath(runRoot);
-  const real = await fs.realpath(abs);
+  // 统一对 runRoot 也走内核规范路径键——Windows 上 runRoot 可能是 8.3 短路径(如 LONGYI~1),
+  // 规范路径会展开为真实路径（含符号链接与大小写归一），两者直接 relative 会误判越界
+  const realRoot = canonicalPathKey(runRoot);
+  const real = canonicalPathKey(abs);
+  if (realRoot === null || real === null) {
+    throw new Error('--json-file 路径必须在项目根内: ' + jsonFile);
+  }
   const realRel = path.relative(realRoot, real);
   if (path.isAbsolute(realRel) || realRel === '..' || realRel.startsWith('..' + path.sep)) {
     throw new Error('--json-file 路径经符号链接解析后越出项目根: ' + jsonFile);
@@ -522,7 +527,7 @@ function promptErrorText(error) {
 }
 
 function foldPathText(value) {
-  return process.platform === 'win32' || process.platform === 'darwin' ? value.toLowerCase() : value;
+  return isCaseInsensitivePlatform() ? value.toLowerCase() : value;
 }
 
 function formatBytes(value) {
@@ -585,23 +590,34 @@ export function selectPruneCandidates(items = [], thresholds = {}) {
   return candidates.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
 }
 
-// 树根识别：把根的尾段与建树模块的「平台目录 / worktrees / change」形状逐段比对（形状单源），命中
+// 树根识别：把根的尾段与树核心模块的「平台目录 / worktrees / change」形状逐段比对（形状单源），命中
 // 即回推主仓根（去掉这三段）——与建树时放置 worktree 的位置是同一份事实，不另推导一套路径规则。
+// 先按调用方给的词法根比对（既有输出与命令路径保持原样）；词法根未命中时再按内核规范路径键比对
+//（已有路径 realpath 优先：展开 8.3 短名/符号链接，win32/darwin 大小写归一），并从命中的那一形态
+// 回推主仓根——两种情况都不会出现「用规范路径命中却从词法路径回推」的错根。
 function resolveTreeContext(root, changeName) {
   const absolute = path.resolve(root);
-  const segments = absolute.split(path.sep).filter((segment) => segment !== '');
   const shapes = [];
   for (const platform of Object.keys(PLATFORM_SKILL_ROOTS)) {
     const relative = platformWorktreeRelativePath(platform, changeName === null ? TREE_PATH_PLACEHOLDER : changeName).split('/');
     shapes.push({ platform, tail: relative });
     if (changeName === null) shapes.push({ platform, tail: relative.slice(0, 2) });
   }
-  for (const { platform, tail } of shapes) {
-    if (segments.length <= tail.length) continue;
-    const offset = segments.length - tail.length;
-    const matched = tail.every((segment, index) => foldPathText(segments[offset + index]) === foldPathText(segment));
-    if (!matched) continue;
-    return { isTree: true, platform, mainRoot: path.resolve(absolute, '..', '..', '..') };
+  const canonical = canonicalPathKey(absolute);
+  const passes = [
+    { base: absolute, segments: absolute.split(path.sep).filter((segment) => segment !== '') },
+  ];
+  if (canonical !== null && canonical !== absolute) {
+    passes.push({ base: canonical, segments: canonical.split(path.sep).filter((segment) => segment !== '') });
+  }
+  for (const pass of passes) {
+    for (const { platform, tail } of shapes) {
+      if (pass.segments.length <= tail.length) continue;
+      const offset = pass.segments.length - tail.length;
+      const matched = tail.every((segment, index) => foldPathText(pass.segments[offset + index]) === foldPathText(segment));
+      if (!matched) continue;
+      return { isTree: true, platform, mainRoot: path.resolve(pass.base, '..', '..', '..') };
+    }
   }
   return { isTree: false, platform: null, mainRoot: null };
 }
@@ -692,7 +708,7 @@ export async function printRunContextLines(options = {}) {
   const changeName = typeof options.changeName === 'string' && options.changeName !== '' ? options.changeName : null;
   const script = typeof options.script === 'string' && options.script !== '' ? options.script : 'workflow-state.mjs';
   const lines = ['TARGET: ' + (changeName === null ? '无在办 change' : changeName) + ' · ROOT: ' + root + ' · CWD: ' + cwd
-    + '（' + (sameRootPath(root, cwd) ? '同根' : '不同根——引擎按 ROOT 判定') + '）'];
+    + '（' + (samePath(root, cwd) ? '同根' : '不同根——引擎按 ROOT 判定') + '）'];
   await printPromptSection(lines, 'TREE', () => {
     const tree = resolveTreeContext(root, changeName);
     if (!tree.isTree) return [];

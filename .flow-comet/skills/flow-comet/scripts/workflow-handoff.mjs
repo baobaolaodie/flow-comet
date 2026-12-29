@@ -17,6 +17,9 @@ import { nowTimestamp, formatLocalTimestamp, parseTimestamp } from './time-utils
 // 运行根（本次调用把哪个目录当项目根）由 lib/run-root.mjs 单源解析：与 workflow-state 入口、
 // 守卫族同一份事实——各写一份 env/cwd 推导，同一个调用两侧就会给出不同答案。
 import { resolveRunRoot } from './lib/run-root.mjs';
+// 路径判等走生命周期内核（物理 realpath 优先 + 平台大小写归一）：runRoot 与 git top-level 的
+// 相等判定不再自持平台阈值副本。
+import { samePath } from './lib/lifecycle-kernel.mjs';
 // 路径上下文（runRoot / specsRoot / statePath）：节点视图解析要经 state-io 的运行根，与 workflow-state
 // 入口同源；初始化在下方 runRoot 解析之后。
 import { initStateContext, findActiveChange, resolveChangeLocation } from './lib/state-io.mjs';
@@ -196,21 +199,17 @@ async function classifyWriteFilesProvablyIgnored(entries) {
     relPaths.push(rel);
   }
   let realRoot;
-  let realTop;
+  let top;
   try {
     realRoot = await fs.realpath(runRoot);
     const out = runGitCapture(['rev-parse', '--show-toplevel'], { cwd: runRoot });
-    const top = String(out).split('\n').map((s) => s.trim()).filter(Boolean)[0];
+    top = String(out).split('\n').map((s) => s.trim()).filter(Boolean)[0];
     if (!top) return { eligible: false, reason: 'non-git' };
-    realTop = await fs.realpath(top);
   } catch {
     return { eligible: false, reason: 'non-git' }; // 非 git 仓 / git 不可用 / 命令错误
   }
-  // windows 路径大小写不敏感（realpath 双方同源，仍按平台归一比较）
-  const sameRoot = process.platform === 'win32'
-    ? realRoot.toLowerCase() === realTop.toLowerCase()
-    : realRoot === realTop;
-  if (!sameRoot) return { eligible: false, reason: 'non-git' }; // runRoot 必须是 git top-level
+  // runRoot 必须是 git top-level（内核判据：既有路径物理 realpath 优先，win32/darwin 大小写归一）
+  if (!samePath(runRoot, top)) return { eligible: false, reason: 'non-git' };
   for (const rel of relPaths) {
     try {
       await inspectWorkflowPathSegments(realRoot, path.resolve(realRoot, rel), 'write_files 字面路径');

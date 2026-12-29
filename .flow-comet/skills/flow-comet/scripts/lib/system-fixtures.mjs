@@ -24,8 +24,8 @@ import { assertExit, assertOut, copyTreePortable, runGuard, runHook, runState, w
 import { NODE_ARTIFACT_TEMPLATES } from '../protocol-utils.mjs';
 // 变更级夹具复用的生产规则（树落点 / 平台根 / 备份命名各只有一处实现，夹具不自拼第二份）
 import { PLATFORM_SKILL_ROOTS } from './change-root.mjs';
-import { worktreePath } from '../change-tree.mjs';
-import { backupDirName } from '../change-handback.mjs';
+import { worktreePath } from './tree-core.mjs';
+import { backupDirName } from './handback-core.mjs';
 
 // 路径推导基准：技能包 scripts/ 目录（与套件入口同基准）
 export const SCRIPTS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
