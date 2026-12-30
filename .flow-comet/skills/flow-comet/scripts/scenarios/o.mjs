@@ -2946,6 +2946,17 @@ export const ENTRIES = [
       assertTrue(missingParentPayload.ok === false && missingParentPayload.problems.some((line) => line.includes('父目录')),
         '父目录缺失应拒绝：' + JSON.stringify(missingParentPayload));
       assertTrue(!fs.existsSync(path.join(restoreParent, 'missing-parent')), '父目录缺失时不得创建任何目录或路径');
+      // 父路径含非目录组件（<已存在普通文件>/child）：归 target-parent-missing，保持 exit 2 与固定 JSON。
+      const fileParentTarget = path.join(occupiedFile, 'child');
+      const fileParentRes = runState(['backup-restore', validName, '--target', fileParentTarget, '--yes', '--json'], backupMain);
+      assertExit(fileParentRes, 2);
+      const fileParentPayload = JSON.parse(fileParentRes.output);
+      assertTrue(JSON.stringify(Object.keys(fileParentPayload).sort()) === JSON.stringify(['backup', 'files', 'ok', 'problems', 'target'])
+        && fileParentPayload.ok === false && fileParentPayload.backup === validDir && fileParentPayload.target === fileParentTarget
+        && fileParentPayload.problems.some((line) => line.includes('父目录')),
+      '父路径含普通文件组件应归 target-parent-missing 并输出固定 JSON：' + JSON.stringify(fileParentPayload));
+      assertTrue(fs.readFileSync(occupiedFile, 'utf8') === 'keep\n' && !fs.existsSync(fileParentTarget),
+        '父路径含普通文件组件被拒时不得改写普通文件或创建子路径');
 
       // 备份严格校验失败时先停（不建目标）；修好备份后重跑成功（恢复用例）。
       const corruptRestoreTarget = path.join(restoreParent, 'from-corrupt');

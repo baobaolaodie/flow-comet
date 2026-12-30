@@ -295,6 +295,14 @@ const RAW_ENTRIES = [
       expectCodexPsAllowed('PS 普通字面量命令', "Set-Content -Path '" + psSpecsDir + "/codex-direct.md' -Value x");
       expectCodexPsAllowed('PS 内联全字面量 Join-Path 静态求值', "Set-Content -Path (Join-Path '.specs' '" + CHANGE_ID + "/codex-inline-join.md') -Value x");
       expectCodexPsAllowed('PS 内联字面量拼接静态求值', "Set-Content -Path ('.specs/' + '" + CHANGE_ID + "/codex-inline-concat.md') -Value x");
+      // 已解析的字面量含 $ / 反引号只是普通文件名：单引号 / 静态拼接 / Join-Path / 字面量赋值后放行。
+      const psTick = String.fromCharCode(96);
+      expectCodexPsAllowed('PS 单引号字面量含 $ 不误拦', "Set-Content -Path '" + psSpecsDir + "/codex-lit-$p.md' -Value x");
+      expectCodexPsAllowed('PS 单引号字面量含反引号不误拦', "Set-Content -Path '" + psSpecsDir + "/codex-lit" + psTick + "tick.md' -Value x");
+      expectCodexPsAllowed('PS 字面量赋值变量含 $ 放行', "$lit = '" + psSpecsDir + "/codex-var-$p.md'; Set-Content -Path $lit -Value x");
+      expectCodexPsAllowed('PS 纯字面量拼接含 $ 放行', "$p = '.specs/' + '" + CHANGE_ID + "/codex-concat-$p.md'; Set-Content -Path $p -Value x");
+      expectCodexPsAllowed('PS 全字面量 Join-Path 含反引号放行', "$p = Join-Path '.specs' '" + CHANGE_ID + "/codex-join" + psTick + "tick.md'; Set-Content -Path $p -Value x");
+      expectCodexPsAllowed('PS 内联全字面量 Join-Path 含 $ 放行', "Set-Content -Path (Join-Path '.specs' '" + CHANGE_ID + "/codex-inline-$p.md') -Value x");
       const concatEvilReason = expectCodexPsBlocked('PS 拼接越权目标', "$p = 'src/' + 'codex-concat-evil.mjs'; Set-Content -Path $p -Value x", 'src/codex-concat-evil.mjs');
       if (!concatEvilReason.includes('允许范围: .specs/')) throw new Error('PS 拼接越权拦截理由应保留既有允许范围报文: ' + concatEvilReason);
       const joinEvilReason = expectCodexPsBlocked('PS Join-Path 越权目标', "$p = Join-Path 'src' 'codex-join-evil.mjs'; Set-Content -Path $p -Value x", 'src/codex-join-evil.mjs');
@@ -305,8 +313,16 @@ const RAW_ENTRIES = [
       expectCodexPsBlocked('PS 拼接含变量未解析', "$suffix = 'x.md'; $p = '.specs/' + $suffix; Set-Content -Path $p -Value x", '$p', true);
       expectCodexPsBlocked('PS Join-Path 含变量未解析', "$name = 'x.md'; $p = Join-Path '.specs' $name; Set-Content -Path $p -Value x", '$p', true);
       expectCodexPsBlocked('PS 双引号插值目标 .specs/$p', 'Set-Content -Path ".specs/$p" -Value x', '.specs/$p', true);
+      expectCodexPsBlocked('PS 双引号插值变量已知仍拦截', "$p = '" + psSpecsDir + "/codex-known.md'; Set-Content -Path \"$p\" -Value x", '$p', true);
+      expectCodexPsBlocked('PS 带冒号环境变量目标', 'Set-Content -Path .specs/$env:TEMP/x.md -Value x', '.specs/$env:TEMP/x.md', true);
       expectCodexPsBlocked('PS 子表达式目标', 'Set-Content -Path ".specs/$(Get-Date -Format yyyy).md" -Value x', '.specs/$(Get-Date -Format yyyy).md', true);
       expectCodexPsBlocked('PS 内联表达式含未解析变量', "Set-Content -Path (Join-Path '.specs' $p) -Value x", "(Join-Path '.specs' $p)", true);
+      const commaJoinReason = expectCodexPsBlocked('PS Join-Path 裸逗号数组参数', 'Set-Content -Path (Join-Path -Path .specs/a,..\\outside -ChildPath pwn) -Value x', '(Join-Path -Path .specs/a,..\\outside -ChildPath pwn)', true);
+      if (!commaJoinReason.includes('允许范围: .specs/')) throw new Error('PS Join-Path 裸逗号拦截理由应保留既有允许范围报文: ' + commaJoinReason);
+      expectCodexPsBlocked('PS Join-Path 赋值裸逗号数组参数', '$p = Join-Path -Path .specs/a,..\\outside -ChildPath pwn; Set-Content -Path $p -Value x', '$p', true);
+      expectCodexPsBlocked('PS Join-Path 数组子表达式参数', "Set-Content -Path (Join-Path -Path @('.specs/" + CHANGE_ID + "') -ChildPath x) -Value x", null, true);
+      expectCodexPsBlocked('PS Join-Path 赋值数组子表达式参数', "$p = Join-Path -Path @('.specs/" + CHANGE_ID + "') -ChildPath x; Set-Content -Path $p -Value x", '$p', true);
+      expectCodexPsBlocked('PS Join-Path 逗号分隔字面量参数', "Set-Content -Path (Join-Path '.specs' 'a','b') -Value x", "(Join-Path '.specs' 'a','b')", true);
       // 目的地型命令同样消费静态求值结果：Join-Path 目标在白名单内放行、越权拦。
       expectCodexPsAllowed('PS 目的地型 Join-Path 白名单', "$dst = Join-Path '.specs' '" + CHANGE_ID + "/codex-dest.md'; Copy-Item '.specs/" + CHANGE_ID + "/codex-lit-a.md' -Destination $dst");
       expectCodexPsBlocked('PS 目的地型 Join-Path 越权', "$dst = Join-Path 'src' 'codex-dest-evil.mjs'; Copy-Item '.specs/" + CHANGE_ID + "/codex-lit-a.md' -Destination $dst", 'src/codex-dest-evil.mjs');

@@ -1783,6 +1783,15 @@ export const ENTRIES = [
       // 普通字面量命令（单引号 / 无插值双引号直写；读类命令无写入语义）不误拦。
       expectPass('PS 普通字面量命令不误拦', "Set-Content -Path '" + psSpecsDir + "/ps-direct.md' -Value x");
       expectPass('PS 无插值双引号字面量命令不误拦', 'Set-Content -Path "' + psSpecsDir + '/ps-direct-dq.md" -Value x');
+      // 已解析的字面量即使含 $ / 反引号也只是普通文件名（单引号不插值；静态拼接 / Join-Path /
+      // 字面量赋值后的值都是数据，不是未解析语法），不得再按未解析形态拦截。
+      const psTick = String.fromCharCode(96);
+      expectPass('PS 单引号字面量含 $ 不误拦', "Set-Content -Path '" + psSpecsDir + "/ps-lit-$p.md' -Value x");
+      expectPass('PS 单引号字面量含反引号不误拦', "Set-Content -Path '" + psSpecsDir + "/ps-lit" + psTick + "tick.md' -Value x");
+      expectPass('PS 字面量赋值变量含 $ 放行', "$lit = '" + psSpecsDir + "/ps-var-$p.md'; Set-Content -Path $lit -Value x");
+      expectPass('PS 纯字面量拼接含 $ 放行', "$p = '.specs/' + '" + CHANGE_ID + "/ps-concat-$p.md'; Set-Content -Path $p -Value x");
+      expectPass('PS 全字面量 Join-Path 含反引号放行', "$p = Join-Path '.specs' '" + CHANGE_ID + "/ps-join" + psTick + "tick.md'; Set-Content -Path $p -Value x");
+      expectPass('PS 内联全字面量 Join-Path 含 $ 放行', "Set-Content -Path (Join-Path '.specs' '" + CHANGE_ID + "/ps-inline-$p.md') -Value x");
       expectPass('PS 读类命令不误拦', "Get-Content -Path '" + psSpecsDir + "/ps-direct.md'");
       // 反例：静态求值出越权目标仍按真目标拦（不是见拼接 / Join-Path 就放行）。
       expectBlocked('PS 字面量拼接越权目标', "$p = 'src/' + 'ps-concat-evil.mjs'; Set-Content -Path $p -Value x", 'src/ps-concat-evil.mjs');
@@ -1796,8 +1805,16 @@ export const ENTRIES = [
         ['拼接含变量', "$suffix = 'ps.md'; $p = '.specs/' + $suffix; Set-Content -Path $p -Value x", '$p'],
         ['Join-Path 含变量', "$name = 'ps.md'; $p = Join-Path '.specs' $name; Set-Content -Path $p -Value x", '$p'],
         ['双引号插值赋值', '$suffix = "../src/ps-interp.mjs"; $p = ".specs/$suffix"; Set-Content -Path $p -Value x', '$p'],
+        ['双引号插值变量已知仍拦截', "$p = '" + psSpecsDir + "/ps-known.md'; Set-Content -Path \"$p\" -Value x", '$p'],
+        ['双引号插值目标变量已知仍拦截', "$p = '" + psSpecsDir + "/ps-known.md'; Set-Content -Path \".specs/$p.md\" -Value x", '.specs/$p.md'],
+        ['带冒号环境变量目标', 'Set-Content -Path .specs/$env:TEMP/x.md -Value x', '.specs/$env:TEMP/x.md'],
         ['子表达式目标', 'Set-Content -Path ".specs/$(Get-Date -Format yyyy).md" -Value x', '.specs/$(Get-Date -Format yyyy).md'],
         ['内联表达式含未解析变量', "Set-Content -Path (Join-Path '.specs' $p) -Value x", "(Join-Path '.specs' $p)"],
+        ['Join-Path 裸逗号数组参数', 'Set-Content -Path (Join-Path -Path .specs/a,..\\outside -ChildPath pwn) -Value x', '(Join-Path -Path .specs/a,..\\outside -ChildPath pwn)'],
+        ['Join-Path 赋值裸逗号数组参数', '$p = Join-Path -Path .specs/a,..\\outside -ChildPath pwn; Set-Content -Path $p -Value x', '$p'],
+        ['Join-Path 数组子表达式参数', "Set-Content -Path (Join-Path -Path @('.specs/" + CHANGE_ID + "') -ChildPath x) -Value x", null],
+        ['Join-Path 赋值数组子表达式参数', "$p = Join-Path -Path @('.specs/" + CHANGE_ID + "') -ChildPath x; Set-Content -Path $p -Value x", '$p'],
+        ['Join-Path 逗号分隔字面量参数', "Set-Content -Path (Join-Path '.specs' 'a','b') -Value x", "(Join-Path '.specs' 'a','b')"],
       ];
       for (const [label, command, target] of psUnresolvedMatrix) {
         expectBlockedWithRecovery(label, command, target);

@@ -124,7 +124,8 @@ function stripTargetQuotes(raw) {
 // "$probe = '…'" 后 "New-Item -Path $probe"）。只做静态可证明的受限求值（不实现完整解释器）：
 //   · 语句级（换行或未引用的分号）单引号字面量（不插值）与无 $ / 反引号的双引号字面量；
 //   · 纯字面量 + 拼接（每段都是上述字面量）；
-//   · 全字面量 Join-Path（位置两参或 -Path/-ChildPath 命名参数，参数均为字面量）。
+//   · 全字面量 Join-Path（位置两参或 -Path/-ChildPath 命名参数，参数均为单个字面量或安全裸路径
+//     标量；裸逗号、@(...) 数组子表达式等数组形态一律拒绝——无法静态证明单目标即 fail-closed）。
 // 任何非静态右侧表达式（变量、子表达式、括号表达式、+= 等复合赋值）一律记为未解析（poison），
 // 不放宽成猜测；同一变量多次赋不同静态值时收集全部候选值（PowerShell 按语句顺序取值，守卫只在
 // 命令级提取写目标、不按语句位置求值，只取最终值会让「先前写越权路径、随后重赋白名单路径」的整条
@@ -156,6 +157,8 @@ function tokenizePowerShellText(text) {
       index = literal.end;
       continue;
     }
+    // 裸逗号是 PowerShell 的参数数组分隔符：Join-Path 参数呈数组形态即无法静态证明单目标，fail-closed。
+    if (text[index] === ',') return null;
     let end = index;
     while (end < text.length && !/\s/.test(text[end])) end += 1;
     const raw = text.slice(index, end);
@@ -165,9 +168,11 @@ function tokenizePowerShellText(text) {
   return tokens;
 }
 
+// 安全裸路径标量：拒绝空白、引号、$、反引号、括号、@、逗号（PowerShell 参数数组分隔符）、
+// 语句分隔符、拼接算符与类型 / 脚本块括号——无法证明是单个路径标量的裸参数不得当 Join-Path 参数。
 function isSafeBarePowerShellArgument(value) {
   if (typeof value !== 'string' || value === '') return false;
-  return !/[\s$'"()@;|&+]/.test(value) && !value.includes(String.fromCharCode(96));
+  return !/[\s$'"()@,;|&+{}\[\]<>]/.test(value) && !value.includes(String.fromCharCode(96));
 }
 
 function evaluatePowerShellJoinPath(rhs) {
@@ -290,49 +295,76 @@ function collectPowerShellAssignments(command, masked, ignoredText) {
   return assignments;
 }
 
-// 取写目标候选：括号包裹的静态字面量表达式（全字面量 Join-Path / 纯字面量拼接）先静态求值；
-// 其余按同命令内的字面量变量展开。求值不成功的括号表达式保留原样，由下方未解析目标判据 fail-closed 拦。
+// 取写目标候选（单一实现）：返回 { value, unresolved } 数组。value 已按 stripTargetQuotes 归一
+// （与既有写目标同形）；unresolved 表示该候选无法静态证明为单个已解析字面量路径，调用方必须
+// fail-closed 拦截（即使其文本前缀落在白名单内）。
+// 区分来源而不是在归一后按字符复查：单引号字面量、无插值双引号、受限静态求值成功的纯字面量
+// 拼接 / 全字面量 Join-Path，以及由字面量赋值变量展开得到的值都是已解析字面量——值里含 $
+// 或反引号只是普通文件名，不再按未解析语法误拦；未解析变量、双引号插值、$() / @( 与未求值
+// 括号表达式保持 unresolved。
 function expandPowerShellTargetCandidates(raw, assignments) {
   const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (trimmed === '') return [];
+  // 括号内联表达式先经受限制静态求值（全字面量 Join-Path / 纯字面量拼接）；求值失败时按未解析拦截。
   if (trimmed.startsWith('(') && trimmed.endsWith(')')) {
     const evaluated = evaluatePowerShellStaticValue(trimmed);
-    if (evaluated !== null && evaluated !== '') return [evaluated];
+    if (evaluated !== null && evaluated !== '') return [{ value: evaluated, unresolved: false }];
+    return [{ value: stripTargetQuotes(raw), unresolved: true }];
   }
-  return expandPowerShellVariables(raw, assignments);
+  // 引号开头：完整单个字面量才是已解析（单引号不插值、无 $/反引号的双引号是字面量）；
+  // 双引号插值 / 反引号转义或引号内杂有额外内容一律未解析。
+  if (trimmed.startsWith("'") || trimmed.startsWith('"')) {
+    const literal = readPowerShellLiteralAt(trimmed, 0);
+    if (literal !== null && literal.end === trimmed.length) {
+      return [{ value: literal.value, unresolved: false }];
+    }
+    return [{ value: stripTargetQuotes(raw), unresolved: true }];
+  }
+  return expandPowerShellVariablesDetailed(raw, assignments)
+    .map(({ value, unresolved }) => ({ value: stripTargetQuotes(value), unresolved }));
 }
 
-// 写目标仍含未解析的 PowerShell 变量 / 子表达式 / 未求值表达式形态：一律 fail-closed 拦截。
+// 写目标仍含未解析的 PowerShell 变量 / 子表达式 / 未求值表达式形态：fail-closed 拦截。
 // $ 覆盖变量引用（$p、花括号变量形式）、$env:X、$(...) 与 $((...))；反引号是 PowerShell 转义残留；
-// @( 与 token 开头的 ( 是未求值的数组 / 括号表达式（内联 (Join-Path ...) 不在受限静态求值范围内）。
+// @( 与 token 开头的 ( 是未求值的数组 / 括号表达式——括号内联表达式先经受限制静态求值
+// （expandPowerShellTargetCandidates：全字面量 Join-Path / 纯字面量拼接），求值失败或结果仍含
+// 未解析形态时才在此 fail-closed。
 function hasUnresolvedPowerShellTargetSyntax(target) {
   if (typeof target !== 'string') return false;
   return /[$]/.test(target) || target.includes(String.fromCharCode(96)) || /@\(/.test(target) || /^\s*[(@]/.test(target);
 }
 
-// 写目标 token 的 PowerShell 变量展开：只展开同一命令里赋过字面量值的变量；单引号字符串在
-// PowerShell 中不展开（保持原样），带冒号的 `$env:X` 一类引用不误匹配。同一变量有多个候选值时
-// 返回全部展开结果（调用方逐个作为写目标检查，fail-closed）；无展开则原样返回单元素数组。
-function expandPowerShellVariables(raw, assignments) {
-  if (assignments.size === 0 || typeof raw !== 'string') return [raw];
-  const trimmed = raw.trim();
-  if (trimmed.startsWith("'") && trimmed.endsWith("'")) return [raw];
+// 未加引号写目标的变量展开：只展开同一命令里赋过字面量值的变量；任何未赋值 / 被 poison 的
+// 简单变量、带冒号的 $env:X 引用或非普通变量的 $ 都保持未解析（fail-closed）。返回
+// { value, unresolved } 候选数组：unresolved 只看原始模板里变量占位之外的残留语法，替换进来的
+// 字面量值内容（可能含 $ / 反引号）是数据，不算未解析。同一变量多候选值时返回全部结果。
+function expandPowerShellVariablesDetailed(raw, assignments) {
+  if (typeof raw !== 'string') return [{ value: '', unresolved: true }];
   const variableRe = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*)(?![:A-Za-z0-9_]))/g;
-  let match;
-  while ((match = variableRe.exec(raw)) !== null) {
-    const values = assignments.get((match[1] ?? match[2]).toLowerCase());
-    if (values === undefined || values === null) continue;
-    const prefix = raw.slice(0, match.index);
-    const suffix = raw.slice(match.index + match[0].length);
-    const results = [];
-    for (const value of values) {
-      for (const expandedSuffix of expandPowerShellVariables(suffix, assignments)) {
-        const candidate = prefix + value + expandedSuffix;
-        if (!results.includes(candidate)) results.push(candidate);
-      }
+  let failed = false;
+  const masked = raw.replace(variableRe, (_full, braceName, plainName) => {
+    const values = assignments.get((braceName ?? plainName).toLowerCase());
+    if (values === undefined || values === null) failed = true;
+    return 'x';
+  });
+  if (failed) return [{ value: raw, unresolved: true }];
+  const templateUnresolved = hasUnresolvedPowerShellTargetSyntax(masked);
+  const results = [];
+  const expand = (text, acc) => {
+    variableRe.lastIndex = 0;
+    const match = variableRe.exec(text);
+    if (match === null) {
+      const candidate = acc + text;
+      if (!results.includes(candidate)) results.push(candidate);
+      return;
     }
-    return results;
-  }
-  return [raw];
+    const before = text.slice(0, match.index);
+    const values = assignments.get((match[1] ?? match[2]).toLowerCase());
+    const after = text.slice(match.index + match[0].length);
+    for (const value of values) expand(after, acc + before + value);
+  };
+  expand(raw, '');
+  return results.map((value) => ({ value, unresolved: templateUnresolved }));
 }
 
 // 注释起点（词首 `#`）：行首，或前一字符是空白 / `; | & (`——`foo#bar` 里的不是注释。
@@ -636,16 +668,26 @@ function destinationCommandEntries(command, masked, starts) {
   return entries;
 }
 
-function codexWriteTargetsFromCommand(command) {
+// 写目标候选提取：返回 { target, unresolved } 数组（去重；同目标的任一候选未解析即保持未解析，
+// fail-closed）。codexWriteTargetsFromCommand 是其字符串视图，供只需目标文本的调用方使用。
+function codexWriteTargetCandidatesFromCommand(command) {
   if (typeof command !== 'string' || command.trim() === '') return [];
   const targets = [];
   let assignments = new Map();
+  const addCandidate = (target, unresolved) => {
+    const existing = targets.find((candidate) => candidate.target === target);
+    if (existing !== undefined) {
+      if (unresolved) existing.unresolved = true;
+      return;
+    }
+    targets.push({ target, unresolved: Boolean(unresolved) });
+  };
   // 目标归一化(剥引号 / 过滤空值与空设备 / 去重)——下方各模式共用,防多处口径漂移
   const addTarget = (raw) => {
     // 先求值括号包裹的静态字面量表达式 / 展开同命令内的 PowerShell 字面量变量（多候选逐个检查，
     // fail-closed），再走既有归一（变量目标与字面量目标同流判）。
-    for (const expanded of expandPowerShellTargetCandidates(raw, assignments)) {
-      const t = stripTargetQuotes(expanded); // 去空白 / 剥引号（单一实现见 stripTargetQuotes）
+    for (const candidate of expandPowerShellTargetCandidates(raw, assignments)) {
+      const t = candidate.value;
       if (!t) continue;
       // 空设备不是写入目标，但"是设备"取决于执行它的 shell：
       //   - `nul` 只在 Windows 是空设备（大小写不敏感）；POSIX shell 上 `>nul` 会真的
@@ -656,7 +698,7 @@ function codexWriteTargetsFromCommand(command) {
       const lower = t.toLowerCase();
       const isDevice =
         lower === '/dev/null' || (lower === 'nul' && process.platform === 'win32');
-      if (!isDevice && !targets.includes(t)) targets.push(t); // 去重
+      if (!isDevice) addCandidate(t, candidate.unresolved);
     }
   };
   // 重定向符是否落在引号 / 注释 / heredoc 正文里，由**同一份**命令结构扫描回答：下方目的地型命令
@@ -765,9 +807,9 @@ function codexWriteTargetsFromCommand(command) {
   while ((m = apiRe.exec(command)) !== null) {
     const isCopyMove = m[1] === 'Copy' || m[1] === 'Move';
     const rawTarget = (isCopyMove ? m[3] : m[2]) || '';
-    for (const expanded of expandPowerShellTargetCandidates(rawTarget, assignments)) {
-      const t = expanded.trim().replace(/^["']|["']$/g, '');
-      if (t && t !== 'NUL' && t !== '/dev/null' && !targets.includes(t)) targets.push(t);
+    for (const candidate of expandPowerShellTargetCandidates(rawTarget, assignments)) {
+      const t = candidate.value;
+      if (t && t !== 'NUL' && t !== '/dev/null') addCandidate(t, candidate.unresolved);
     }
   }
   // apply_patch heredoc 的补丁摘要行（见上方 applyPatchHeredocs）：`*** Update File: <p>` /
@@ -783,6 +825,11 @@ function codexWriteTargetsFromCommand(command) {
     }
   }
   return targets;
+}
+
+function codexWriteTargetsFromCommand(command) {
+  return codexWriteTargetCandidatesFromCommand(command)
+    .map((candidate) => candidate.target);
 }
 
 // 目录型目的地会展开出「<目录>/<源文件名>」这类**有效文件目标**的命令（KI 门专用）：移动与拷贝同
@@ -808,7 +855,7 @@ async function effectiveFileTargetsFromCommand(command) {
     const destinationRaw = entry.namedTarget ?? entry.targetDirectory
       ?? (entry.positionals.length > 0 ? entry.positionals[entry.positionals.length - 1] : '');
     const destinationCandidates = expandPowerShellTargetCandidates(destinationRaw, assignments)
-      .map((token) => stripTargetQuotes(token))
+      .map((candidate) => candidate.value)
       .filter((token) => token !== '');
     if (destinationCandidates.length === 0) continue;
     const explicitDirectory = entry.namedTarget !== null || entry.targetDirectory !== null;
@@ -818,7 +865,7 @@ async function effectiveFileTargetsFromCommand(command) {
       ? [...entry.namedSources, ...entry.positionals]
       : [...entry.namedSources, ...entry.positionals.slice(0, -1)];
     const sourceCandidates = sourceTokens
-      .flatMap((token) => expandPowerShellVariables(token, assignments).map((value) => stripTargetQuotes(value)))
+      .flatMap((token) => expandPowerShellTargetCandidates(token, assignments).map((candidate) => candidate.value))
       .filter((token) => token !== '');
     for (const destination of destinationCandidates) {
       const sources = sourceCandidates.filter((token) => token !== destination);
@@ -2209,7 +2256,7 @@ async function main() {
   // CC 侧 settings.local.json 的 matcher 含 Bash(协调者禁令物理化——Bash 写源码同样被拦截)
   if (hookInput && typeof hookInput === 'object' && hookInput.tool_name === 'Bash') {
     const command = hookInput.tool_input && typeof hookInput.tool_input === 'object' ? hookInput.tool_input.command : null;
-    const writeTargets = codexWriteTargetsFromCommand(command);
+    const writeTargets = codexWriteTargetCandidatesFromCommand(command);
     // 空闲态（无 state / 无 activeChange / completed）按既有语义零拦截，只保留一条例外：
     // **状态文件**恒拦——否则删掉 state 文件就能重建 executionMode=direct 的状态造成持久降级。
     // 协议文件、链接/硬链拒绝、隔离区放行与白名单仍只在活跃流程生效（用户裁决 2026-11-09）。
@@ -2220,7 +2267,8 @@ async function main() {
       for (const effectiveTarget of await effectiveFileTargetsFromCommand(command)) {
         await enforceKnownIssuesPhaseGate(await resolveWriteTarget(effectiveTarget), knownIssuesPhase);
       }
-      for (const t of writeTargets) {
+      for (const candidate of writeTargets) {
+        const t = candidate.target;
         const resolvedTarget = await resolveWriteTarget(t);
         const targetRel = resolvedTarget ? resolvedTarget.targetRel : null;
         // 状态文件的两条判据并列（路径 + 物理身份）：硬链接是同一文件的第二个名字，路径前缀
@@ -2236,7 +2284,8 @@ async function main() {
         if (!currentNode) continue;
         // 写目标仍含未解析变量/子表达式：在隔离区/交接/白名单早退之前一律 fail-closed 拦截，
         // 即使词法前缀看似在白名单内（如 .specs/$p）；恢复指引要求改用可静态解析的字面量路径。
-        if (hasUnresolvedPowerShellTargetSyntax(t)) {
+        // 是否未解析由候选展开按来源标记（字面量值里合法的 $ / 反引号不在此列）。
+        if (candidate.unresolved) {
           const unresolvedWhitelist = PHASE_WRITE_WHITELIST[currentNode];
           const unresolvedEffective = unresolvedWhitelist || (declared ? null : ['.specs/']);
           blockUnresolvedPowerShellTarget(t, currentNode, unresolvedEffective);

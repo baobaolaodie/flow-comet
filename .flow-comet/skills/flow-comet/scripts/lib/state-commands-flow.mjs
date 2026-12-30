@@ -1027,9 +1027,11 @@ export async function runBackupVerify(argv = process.argv) {
 }
 
 // 目标存在性按 lstat 判：文件 / 目录（含空目录）/ 符号链接 / 断链都是「已存在」；ENOENT 才算不存在。
+// ENOTDIR（POSIX 父路径含非目录组件）：目标本身不可能存在，与 ENOENT 同归「不存在」，
+// 由下方父目录检查归入 target-parent-missing 拒绝（exit 2 固定 JSON，不落成意外错误 exit 1）。
 function existingRestoreTargetEntry(targetAbs) {
   try { return fsSync.lstatSync(targetAbs); } catch (error) {
-    if (error !== null && error !== undefined && error.code === 'ENOENT') return null;
+    if (error !== null && error !== undefined && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return null;
     throw error;
   }
 }
