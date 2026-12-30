@@ -935,7 +935,7 @@ export async function runBackupPrune(argv = process.argv) {
     + (remaining.oldest === null ? '' : ' · 最旧 ' + remaining.oldest));
 }
 
-// ---------- 备份复算 / 还原 CLI（ADR-031） ----------
+// ---------- 备份复算 / 还原 CLI（只读严格复算；还原到不存在目标，不碰活项目与 state） ----------
 // 与 backup-prune 同族但契约独立：<backup> 按核心 resolveBackupDirectory 解析；verify 只读严格复算；
 // restore 先 verify，再按 lstat 拒绝已存在目标（含空目录 / 符号链接 / 断链）、要求父目录已存在、
 // 缺 --yes 只列计划；通过后同父级 staging 复制完整快照并严格复算，再原子 rename 到不存在目标。

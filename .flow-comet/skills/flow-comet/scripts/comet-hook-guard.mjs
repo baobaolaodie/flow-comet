@@ -126,7 +126,8 @@ function stripTargetQuotes(raw) {
 //   · 纯字面量 + 拼接（每段都是上述字面量）；
 //   · 全字面量 Join-Path（位置两参或 -Path/-ChildPath 命名参数，参数均为单个字面量或安全裸路径
 //     标量；裸逗号、@(...) 数组子表达式等数组形态一律拒绝——无法静态证明单目标即 fail-closed）。
-// 任何非静态右侧表达式（变量、子表达式、括号表达式、+= 等复合赋值）一律记为未解析（poison），
+// 静态求值支持外层括号包裹的纯字面量拼接与全字面量 Join-Path（整段被括号包裹时剥一层再按同一受限语法求值）；
+// 其余非静态右侧表达式（变量、子表达式、其他括号表达式、+= 等复合赋值）一律记为未解析（poison），
 // 不放宽成猜测；同一变量多次赋不同静态值时收集全部候选值（PowerShell 按语句顺序取值，守卫只在
 // 命令级提取写目标、不按语句位置求值，只取最终值会让「先前写越权路径、随后重赋白名单路径」的整条
 // 命令被放行；保留全部候选并逐个检查写目标是 fail-closed）。注释 / heredoc 正文 / 多行字符串里的
@@ -324,11 +325,11 @@ function expandPowerShellTargetCandidates(raw, assignments) {
     .map(({ value, unresolved }) => ({ value: stripTargetQuotes(value), unresolved }));
 }
 
-// 写目标仍含未解析的 PowerShell 变量 / 子表达式 / 未求值表达式形态：fail-closed 拦截。
-// $ 覆盖变量引用（$p、花括号变量形式）、$env:X、$(...) 与 $((...))；反引号是 PowerShell 转义残留；
-// @( 与 token 开头的 ( 是未求值的数组 / 括号表达式——括号内联表达式先经受限制静态求值
-// （expandPowerShellTargetCandidates：全字面量 Join-Path / 纯字面量拼接），求值失败或结果仍含
-// 未解析形态时才在此 fail-closed。
+// 未加引号模板的残留语法判据：唯一调用点在 expandPowerShellVariablesDetailed——遮蔽已知变量占位后
+// 才对模板调用。残留仍含 $（未解析变量引用、$env:X、$(...) / $((...))）、反引号或 token 开头的 ( / @(
+// 即 fail-closed；已成功静态求值的字面量值（可含 $ / 反引号）由候选来源标为 resolved、不经本检查。
+// 括号内联表达式先在 expandPowerShellTargetCandidates 经受限制静态求值（全字面量 Join-Path / 纯字面量
+// 拼接），求值失败才按 unresolved 进入拦截出口。
 function hasUnresolvedPowerShellTargetSyntax(target) {
   if (typeof target !== 'string') return false;
   return /[$]/.test(target) || target.includes(String.fromCharCode(96)) || /@\(/.test(target) || /^\s*[(@]/.test(target);
@@ -1535,18 +1536,19 @@ function blockUnsafeWriteTarget(rawTarget, reason, label = '写入') {
   );
 }
 
-// 未解析变量/子表达式写目标的统一拦截出口：fail-closed（即使词法前缀看似落在允许范围内），并给
-// 可照抄的改用字面量恢复指引；报文保留既有「不在当前节点 ... 允许范围 / 允许范围:」形态以兼容
-// 既有断言与执行者习惯。
+// 未解析目标的统一拦截出口：写目标仍未解析（未解析变量/子表达式，或无法静态证明为单个路径标量的数组 /
+// 裸逗号参数）时 fail-closed（即使词法前缀看似落在允许范围内），并给可照抄的改用字面量恢复指引；
+// 报文保留既有「不在当前节点 ... 允许范围 / 允许范围:」形态以兼容既有断言与执行者习惯。
 function blockUnresolvedPowerShellTarget(rawTarget, node, effectiveWhitelist) {
   const scope = effectiveWhitelist === null
     ? '请在协议 writeWhitelist 中为节点 "' + node + '" 声明允许的路径前缀'
     : '允许范围: ' + effectiveWhitelist.join(', ');
   hookBlock(
     'BLOCKED: 命令写入 "' + rawTarget + '" 不在当前节点 "' + node + '" 允许范围'
-      + '（写目标仍含未解析变量/子表达式，按 fail-closed 拦截）',
+      + '（写目标仍含未解析变量/子表达式，或参数为无法静态证明的数组/裸逗号形态，按 fail-closed 拦截）',
     '恢复: 改用字面量路径——把写目标改为字面量路径（例: Set-Content -Path ".specs/<文件>"；'
-      + '支持单引号/无插值双引号字面量赋值、纯字面量 + 拼接与全字面量 Join-Path）；' + scope,
+      + '支持单引号/无插值双引号字面量赋值、纯字面量 + 拼接与全字面量 Join-Path；'
+      + 'Join-Path 参数只接受单个字面量或安全裸路径标量，裸逗号与 @(...) 等数组形态一律拒绝）；' + scope,
   );
 }
 
@@ -2282,9 +2284,9 @@ async function main() {
         // 空闲（无 state / 无 activeChange / completed）：只剩 state 文件一条拦截，其余与
         // 既有 (no active workflow) 同语义——放行（用户裁决：空闲态零拦截）。
         if (!currentNode) continue;
-        // 写目标仍含未解析变量/子表达式：在隔离区/交接/白名单早退之前一律 fail-closed 拦截，
-        // 即使词法前缀看似在白名单内（如 .specs/$p）；恢复指引要求改用可静态解析的字面量路径。
-        // 是否未解析由候选展开按来源标记（字面量值里合法的 $ / 反引号不在此列）。
+        // 写目标仍未解析（未解析变量/子表达式，或数组/裸逗号参数）：在隔离区/交接/白名单早退之前
+        // 一律 fail-closed 拦截，即使词法前缀看似在白名单内（如 .specs/$p）；恢复指引要求改用可静态
+        // 解析的字面量路径。是否未解析由候选展开按来源标记（字面量值里合法的 $ / 反引号不在此列）。
         if (candidate.unresolved) {
           const unresolvedWhitelist = PHASE_WRITE_WHITELIST[currentNode];
           const unresolvedEffective = unresolvedWhitelist || (declared ? null : ['.specs/']);

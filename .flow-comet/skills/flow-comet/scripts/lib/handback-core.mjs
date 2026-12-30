@@ -215,7 +215,7 @@ export function backupDirFor(mainRoot, changeId, date = new Date()) {
   return path.join(path.resolve(String(mainRoot)), ...BACKUP_DIR_RELATIVE.split('/'), backupDirName(changeId, date));
 }
 
-// 备份 CLI 的 <backup-name-or-dir> 解析（ADR-031）：path.resolve(root, arg) 已是目录 → 显式目录；
+// 备份 CLI 的 <backup-name-or-dir> 解析：显式目录优先（path.resolve(root, arg) 已是目录 → 显式目录），
 // 否则按备份名解析为 <root>/.specs/backups/<name>；两处都不是目录即拒绝（调用方按校验失败 exit 2）。
 export function resolveBackupDirectory(projectRoot, nameOrDir) {
   const root = path.resolve(String(projectRoot ?? process.cwd()));

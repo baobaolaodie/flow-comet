@@ -22,7 +22,7 @@
 
 ### 变更
 
-- **PowerShell 写目标在明确边界内判定，带单引号的 hook 路径也能被识别**：守卫保留语句级字面量赋值与重赋值（以换行或未加引号的分号分隔），静态求值安全字面量拼接与全字面量的 `Join-Path` 表达式，仍含未解析变量或子表达式的写目标一律 fail-closed 拦截——即使文本前缀看起来在允许范围内——并给出改用字面量路径的指引；它不实现 PowerShell 解释器。安装器现在也能识别项目根或守卫路径含单引号且无空白的托管 hook 命令，并幂等替换。([#203](https://github.com/baobaolaodie/flow-comet/pull/203))
+- **PowerShell 写目标在明确边界内判定，带单引号的 hook 路径也能被识别**：守卫保留语句级字面量赋值与重赋值（以换行或未加引号的分号分隔），静态求值安全字面量拼接与全字面量的 `Join-Path` 表达式（`Join-Path` 的每个参数只接受单个字面量或安全裸路径标量；裸逗号与 `@(...)` 等数组形态一律按 fail-closed 拒绝），仍含未解析变量或子表达式的写目标一律 fail-closed 拦截——即使文本前缀看起来在允许范围内——并给出改用字面量路径的指引；它不实现 PowerShell 解释器。安装器现在也能识别项目根或守卫路径含单引号且无空白的托管 hook 命令，并幂等替换。([#203](https://github.com/baobaolaodie/flow-comet/pull/203))
 - **生命周期与路径判定收敛到同一个共享内核，安装器只加载叶模块**：路径相等、change-id 判据与生命周期状态谓词现在只住在一个内核里，已存在路径按物理路径优先解析（Windows 短名、链接与大小写归一），不存在的路径回退词法归一；根解析、claim、状态视图、建树与交接逻辑、hook 守卫与 handoff 都消费它，同时保留兼容 re-export。引擎共享模块不再 import 测试辅助模块或带入口的 CLI 脚本，安装器的捕获辅助模块只用 Node 内置模块；门禁行为与命令保持不变。([#203](https://github.com/baobaolaodie/flow-comet/pull/203))
 - **技能文档把每条共享规则只留在一处**：共用的多根规则现在只写在入口册里、不再在几册间重复，模板权威说明改为短指针，entry-detail 与 fix-loop 里的重复段落被移除，平台说明写明 PowerShell 写面支持与边界；没有改动任何规则、门禁、退出码或命令契约。([#203](https://github.com/baobaolaodie/flow-comet/pull/203))
 - **README 显示 npm 包版本**：中英两份 README 在既有徽标行中、紧邻发布版本徽标加入 npm 版本徽标，链接到 npm 包页面。([#203](https://github.com/baobaolaodie/flow-comet/pull/203))
