@@ -323,6 +323,10 @@ const RAW_ENTRIES = [
       expectCodexPsBlocked('PS Join-Path 数组子表达式参数', "Set-Content -Path (Join-Path -Path @('.specs/" + CHANGE_ID + "') -ChildPath x) -Value x", null, true);
       expectCodexPsBlocked('PS Join-Path 赋值数组子表达式参数', "$p = Join-Path -Path @('.specs/" + CHANGE_ID + "') -ChildPath x; Set-Content -Path $p -Value x", '$p', true);
       expectCodexPsBlocked('PS Join-Path 逗号分隔字面量参数', "Set-Content -Path (Join-Path '.specs' 'a','b') -Value x", "(Join-Path '.specs' 'a','b')", true);
+      expectCodexPsBlocked('PS Join-Path 根路径父参数', "Set-Content -Path (Join-Path '/' 'tmp/codex-root.md') -Value x", "(Join-Path '/' 'tmp/codex-root.md')", true);
+      expectCodexPsBlocked('PS Join-Path 反斜杠根父参数', "Set-Content -Path (Join-Path '" + String.fromCharCode(92) + "' 'tmp/codex-root.md') -Value x", "(Join-Path '" + String.fromCharCode(92) + "' 'tmp/codex-root.md')", true);
+      expectCodexPsBlocked('PS 路径裸逗号数组参数', 'Set-Content -Path .specs/a,..\\outside -Value x', '.specs/a,..\\outside', true);
+      expectCodexPsBlocked('PS 路径内联表达式后逗号数组', "Set-Content -Path (Join-Path '.specs' '" + CHANGE_ID + "/ok.md'),src/evil.mjs -Value x", "(Join-Path '.specs' '" + CHANGE_ID + "/ok.md')", true);
       // 目的地型命令同样消费静态求值结果：Join-Path 目标在白名单内放行、越权拦。
       expectCodexPsAllowed('PS 目的地型 Join-Path 白名单', "$dst = Join-Path '.specs' '" + CHANGE_ID + "/codex-dest.md'; Copy-Item '.specs/" + CHANGE_ID + "/codex-lit-a.md' -Destination $dst");
       expectCodexPsBlocked('PS 目的地型 Join-Path 越权', "$dst = Join-Path 'src' 'codex-dest-evil.mjs'; Copy-Item '.specs/" + CHANGE_ID + "/codex-lit-a.md' -Destination $dst", 'src/codex-dest-evil.mjs');
@@ -1789,11 +1793,11 @@ const RAW_ENTRIES = [
       if (spaceUp.length !== 1 || spaceUp[0] !== quotedSpaceCmd) {
         throw new Error('含空格项目根旧无引号托管条目应被识别替换为 1 条带引号条目: ' + JSON.stringify(spaceUp));
       }
-      // ⑦ 含单引号且无空白的项目根/守卫路径：安装产物托管命令仍被 basename 识别 →
-      //    重复安装幂等（恰 1 条）、旧无引号绝对形态被识别并替换为带引号形态；真实 Codex
-      //    hook 执行下 PowerShell 静态求值放行与未解析目标 fail-closed 同判。
+      // ⑦ 含单引号的项目根/守卫路径：安装产物托管命令仍被 basename 识别 →
+      //    重复安装幂等（恰 1 条）；无空白环境下还验证旧无引号绝对形态被识别并替换为带引号形态；
+      //    真实 Codex hook 执行下 PowerShell 静态求值放行与未解析目标 fail-closed 同判。
       const qTarget = path.join(dir, "k13'quote");
-      if (/\s/.test(qTarget)) throw new Error('K13 单引号路径夹具不应含空白: ' + qTarget);
+      const qHasWhitespace = /\s/.test(qTarget);
       fs.mkdirSync(qTarget, { recursive: true });
       const qGuardPath = path.join(qTarget, '.agents', 'skills', 'flow-comet', 'scripts', 'comet-hook-guard.mjs');
       const qQuotedCmd = `node "${qGuardPath}" before_tool --platform codex`;
@@ -1820,7 +1824,9 @@ const RAW_ENTRIES = [
       const qOldUnquotedCmd = `node ${qGuardPath} before_tool --platform codex`;
       for (const g of qHooks.hooks.PreToolUse) {
         for (const h of (Array.isArray(g.hooks) ? g.hooks : [])) {
-          if (isManagedHookCommand(h.command)) h.command = qOldUnquotedCmd;
+          // 继承的临时根含空白时，未加引号绝对路径在 shell 语义下本身不成立，跳过该旧形态替换子断言；
+          // 仍验证重装幂等与用户 hook 保留（无空白环境继续完整覆盖旧形态替换）。
+          if (!qHasWhitespace && isManagedHookCommand(h.command)) h.command = qOldUnquotedCmd;
         }
       }
       fs.writeFileSync(qHooksPath, JSON.stringify(qHooks, null, 2) + '\n', 'utf8');

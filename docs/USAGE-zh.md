@@ -47,13 +47,13 @@
 
 ## 备份
 
-每份备份都是 `.specs/backups/<name>/` 下的完整快照目录，内含被备份的文件与 `CHECKSUMS.txt` 清单。两条命令可以安全检查与还原它；两者都不切换分支、不改活项目，也不写状态。
+每份备份都是 `.specs/backups/<name>/` 下的完整快照目录，内含被备份的文件与 `CHECKSUMS.txt` 清单。两条命令可以安全检查与还原它；两者都不切换分支、不写状态，`backup-verify` 严格只读；`backup-restore` 只写入你选定的新目标（选在项目内时会在项目内创建还原副本），不会覆盖既有文件。
 
-`workflow-state.mjs backup-verify <backup-name-or-dir> [--root <dir>] [--json]` 严格只读地校验一份备份。参数按根解析后已是目录时按显式备份目录处理；否则按备份名解析到 `<root>/.specs/backups/<name>`——两处都不是目录即校验失败。`CHECKSUMS.txt` 必须作为普通文件在场且非空；每行必须是 `<64 个小写十六进制字符>  <POSIX 相对路径>`（两个空格），不得有重复条目，相对路径不得是绝对路径、带盘符、含反斜杠，或含空段 / `.` / `..`；列出的每条路径都必须作为普通文件存在（目录或符号链接不算），SHA-256 复算必须一致，且备份目录里除 `CHECKSUMS.txt` 外不得有清单外的普通文件。任何一项失败都会令校验失败并列出问题。退出码：成功 0；校验失败（含备份无法解析）2；用法错误或意外错误 1。`--json` 对成功与 exit 2 结果都打印单个对象 `{ok, backup, rows, problems}`（`rows` 列出它读取的清单行 `{rel, sha256}`，`problems` 列出失败项）；用法错误（exit 1）不保证输出 JSON。
+`workflow-state.mjs backup-verify <backup-name-or-dir> [--root <dir>] [--json]` 严格只读地校验一份备份。参数按根解析后已是目录时按显式备份目录处理；否则按备份名解析到 `<root>/.specs/backups/<name>`——两处都不是目录即校验失败。`CHECKSUMS.txt` 必须作为普通文件在场且非空；每行必须是 `<64 个小写十六进制字符>  <POSIX 相对路径>`（两个空格），不得有重复条目，相对路径不得是绝对路径、带盘符、含反斜杠，或含空段 / `.` / `..`；列出的每条路径都必须作为普通文件存在（目录或符号链接不算），SHA-256 复算必须一致，且备份目录里除 `CHECKSUMS.txt` 外不得有清单外的普通文件。任何一项失败都会令校验失败并列出问题。退出码：成功 0；校验失败（含备份无法解析）2；用法错误或意外错误 1。`--json` 对成功与 exit 2 结果都打印单个对象 `{ok, backup, rows, problems}`（`rows` 列出清单中已有普通文件的已解析条目 `{rel, sha256}`——校验和不符的条目保留在 `rows` 并同时写入 `problems`；行形态非法、重复、越界、缺失或非普通文件的条目只出现在 `problems`；`problems` 列出失败项）；用法错误（exit 1）不保证输出 JSON。
 
-`workflow-state.mjs backup-restore <backup-name-or-dir> --target <dir> [--root <dir>] [--yes] [--json]` 把备份还原到一个尚不存在的目标路径。`--root` 缺省取命令解析到的 change 根，`<backup-name-or-dir>` 与 `--target` 都按该根解析。命令按顺序执行：先对备份跑同一套严格校验（失败 exit 2）；再用 `lstat` 检查目标——已存在的文件、目录（含空目录）、符号链接或断链一律拒绝、exit 2 且不写入任何东西；目标父目录必须已存在（缺失 exit 2，且不创建任何目录或路径）；缺少 `--yes` 时停在 exit 2，只列出计划与目标、什么都不创建。带 `--yes` 时，命令把完整快照复制到目标同父级的 staging 目录，对 staging 副本跑同一套严格校验，再原子 rename 到不存在的目标。任何一步失败都会清理 staging，目标不会出现；活项目、分支与状态始终不被修改，还原出的文件由你按备份里的 `README.txt` 自行取用。退出码：成功 0；所有拒绝或确认停止 2（找不到备份、校验失败、目标已存在、父目录缺失、缺 `--yes`、staging 复算失败）；用法错误或意外 I/O 错误 1。`--json` 对成功与 exit 2 结果都打印单个对象 `{ok, backup, target, files, problems}`（`files` 列出还原出的文件）；用法错误（exit 1）不保证输出 JSON。
+`workflow-state.mjs backup-restore <backup-name-or-dir> --target <dir> [--root <dir>] [--yes] [--json]` 把备份还原到一个尚不存在的目标路径。`--root` 缺省取命令解析到的 change 根，`<backup-name-or-dir>` 与 `--target` 都按该根解析。命令按顺序执行：先对备份跑同一套严格校验（失败 exit 2）；再用 `lstat` 检查目标——已存在的文件、目录（含空目录）、符号链接或断链一律拒绝、exit 2 且不写入任何东西；目标父目录必须已存在（缺失 exit 2，且不创建任何目录或路径）且不能位于备份目录之内（目标落在备份内会以 exit 2 拒绝）；缺少 `--yes` 时停在 exit 2，只列出计划与目标、什么都不创建。带 `--yes` 时，命令把完整快照复制到目标同父级的 staging 目录，对 staging 副本跑同一套严格校验，再原子 rename 到不存在的目标。任何一步失败都会清理 staging，目标不会出现；项目里既有文件、分支与状态始终不被修改；命令只写入你选定的新目标（选在项目内时会在项目内创建还原副本），还原出的文件由你按备份里的 `README.txt` 自行取用。退出码：成功 0；所有拒绝或确认停止 2（找不到备份、校验失败、目标已存在、父目录缺失、目标位于备份目录之内、缺 `--yes`、staging 复算失败）；用法错误或意外 I/O 错误 1。`--json` 对成功与 exit 2 结果都打印单个对象 `{ok, backup, target, files, problems}`（`files` 列出还原出的文件）；用法错误（exit 1）不保证输出 JSON。
 
-两条命令拒绝时，报文会点名原因与恢复步骤（核对备份与清单后重跑；在已存在的父目录下换一个尚不存在的目标；核对计划后加 `--yes`）。还原被设计成沙盒副本而不是原地回滚，是有意为之：它不会静默覆盖活项目，也不会切换分支。
+两条命令拒绝时，报文会点名原因与恢复步骤（核对备份与清单后重跑；在已存在的父目录下换一个尚不存在的目标；核对计划后加 `--yes`）。还原被设计成沙盒副本而不是原地回滚，是有意为之：它只写入你点名的新目标，因此不会静默覆盖既有文件，也不会切换分支。
 
 ```bash
 node <skills>/flow-comet/scripts/workflow-state.mjs backup-verify <backup-name> --json

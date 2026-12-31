@@ -2512,6 +2512,7 @@ export function applyPatchPayloadMatrix() {
   add('身份 + Update File 同名异路径协议文件', patchCommand(['*** Update File: ' + sameNameElsewhere]), 'allow');
   // ③ 协调者白名单态（无身份）：.specs/ 放行；源码拦截；state 文件仍受拦（保护集无条件）
   add('无身份 + Update File .specs/ 工件', patchCommand(['*** Update File: ' + specsTarget]), 'allow', false);
+  add('无身份 + Update File .specs/ 工件名含 $', patchCommand(['*** Update File: .specs/' + CHANGE_ID + '/$price.md']), 'allow', false);
   add('无身份 + Update File 源码', patchCommand(['*** Update File: ' + srcTarget]), 'block', false);
   add('无身份 + Update File state 文件', patchCommand(['*** Update File: ' + stateTarget]), 'block', false);
   // ④ 定界符变体 × state 文件 × 身份态 → 仍受拦

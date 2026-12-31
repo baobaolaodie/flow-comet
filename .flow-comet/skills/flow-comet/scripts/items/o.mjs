@@ -1684,6 +1684,19 @@ const RAW_ENTRIES = [
       '父路径含普通文件组件应归 target-parent-missing 并输出固定 JSON：' + JSON.stringify(fileParentPayload));
       assertTrue(readText(occupiedFile) === 'keep\n' && !fs.existsSync(fileParentTarget),
         '父路径含普通文件组件被拒时不得改写普通文件或创建子路径');
+      // 目标位于备份目录之内：拒绝（exit 2 + 固定 JSON），不在备份源内建目标/staging。
+      const backupEntriesBeforeInside = fs.readdirSync(validBackup).sort();
+      const insideBackupTarget = path.join(validBackup, 'restored-inside');
+      const insideBackupRes = runCli(STATE_SCRIPT, ['backup-restore', validName, '--target', insideBackupTarget, '--root', project, '--yes', '--json'], project, env);
+      assertExit(insideBackupRes, 2);
+      const insideBackupPayload = parseCommandJson(insideBackupRes);
+      assertTrue(JSON.stringify(Object.keys(insideBackupPayload).sort()) === JSON.stringify(['backup', 'files', 'ok', 'problems', 'target'])
+        && insideBackupPayload.ok === false && insideBackupPayload.backup === validBackup && insideBackupPayload.target === insideBackupTarget
+        && insideBackupPayload.problems.some((line) => line.includes('备份目录之内')),
+      '目标位于备份目录之内应拒绝并输出固定 JSON：' + JSON.stringify(insideBackupPayload));
+      assertTrue(!fs.existsSync(insideBackupTarget)
+        && fs.readdirSync(validBackup).sort().join(',') === backupEntriesBeforeInside.join(','),
+      '目标位于备份目录之内被拒时不得创建目标、残留 staging 或改写备份');
 
       // 备份严格校验失败先停；修好备份后重跑成功（恢复用例）。
       const corruptRestoreTarget = path.join(restoreParent, 'from-corrupt');

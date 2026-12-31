@@ -1828,7 +1828,7 @@ const KI_REVIEW_SOURCE_RE = /^REVIEW\s+([^\s·]+)\s*·\s*\[(转待办|升级)\](
 const KI_KNOWN_LIMIT_HEAD_RE = /^已知限制\s*·\s*([^\s（(，,；;）)]+)/u;
 const KI_KNOWN_LIMIT_PENDING_RE = /^已知限制\s*·\s*([^\s（(，,；;）)]+)（待用户裁决）$/u;
 const KI_KNOWN_LIMIT_RESOLVED_RE = /^已知限制\s*·\s*([^\s（(，,；;）)]+)（用户裁决：接受为已知限制\s*—\s*(.*?)\s*；出处：(.*)）$/u;
-const KI_KNOWN_LIMIT_QUOTE_PROVENANCE_RE = /^用户原话：「([^」]*)」（(\d{4}-\d{2}-\d{2})）$/u;
+const KI_KNOWN_LIMIT_QUOTE_PROVENANCE_RE = /^用户原话：「(.*)」（(\d{4}-\d{2}-\d{2})）$/u;
 const KI_CANONICAL_KNOWN_LIMIT_TEXT = '「已知限制 · <类别>（待用户裁决）」或「已知限制 · <类别>（用户裁决：接受为已知限制 — <非空理由>；出处：<出处>）」（出处只接受「用户原话：「<非空原话>」（<YYYY-MM-DD>）」或「确认记录：<非空引用/路径>」）';
 
 // 发现的前导 id（映射口径）：标题的首个 token（F1 / F-1 / m-1 / R1），归一时去掉连字符与
@@ -1857,6 +1857,20 @@ function isValidKnownLimitDate(text) {
   return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
 }
 
+// 已裁决形态外层括号内允许引用路径出现成对括号，但不得提前闭合或把后续括号后缀并入出处
+// （如「...（确认记录：docs/x.md）（备注）」）；按括号平衡判定，保证结尾不是吞掉尾注的假匹配。
+function hasBalancedKnownLimitParentheses(text) {
+  let depth = 0;
+  for (const ch of text) {
+    if (ch === '（') depth += 1;
+    else if (ch === '）') {
+      depth -= 1;
+      if (depth < 0) return false;
+    }
+  }
+  return depth === 0;
+}
+
 // 已知限制来源行分类（唯一解析；source 判据与 pending 列表共用，不另写第二份）：
 //   none / invalid-category / invalid（detail 为可执行指引）/ pending / resolved。
 function analyzeKnownLimitSource(source) {
@@ -1874,6 +1888,14 @@ function analyzeKnownLimitSource(source) {
     return { kind: 'pending', category };
   }
   const resolved = text.match(KI_KNOWN_LIMIT_RESOLVED_RE);
+  if (resolved !== null && !hasBalancedKnownLimitParentheses(resolved[2] + '；出处：' + resolved[3])) {
+    return {
+      kind: 'invalid',
+      category,
+      detail: '不是规范形态：只接受' + KI_CANONICAL_KNOWN_LIMIT_TEXT
+        + '；括号外注解不被接受（决定后的括号或文字不得并入出处）',
+    };
+  }
   if (resolved === null) {
     const hints = [];
     if (!/；出处：/u.test(text)) hints.push('缺出处（须写「；出处：<出处>」）');

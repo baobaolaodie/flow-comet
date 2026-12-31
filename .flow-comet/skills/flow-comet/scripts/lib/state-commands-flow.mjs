@@ -1056,6 +1056,16 @@ function guardRestoreTarget(targetAbs) {
   return { ok: true, parentDir };
 }
 
+// 目标的父目录是否与备份目录相同或位于其中（先做规范路径归一，覆盖符号链接别名）：
+// 若允许，staging 会落进备份源，copyBackupSnapshot 复制源时把自身递归拷入自身。
+function restoreTargetInsideBackup(backupDir, parentDir) {
+  const backupKey = canonicalPathKey(backupDir);
+  const parentKey = canonicalPathKey(parentDir);
+  if (backupKey === null || parentKey === null) return false;
+  const rel = path.relative(backupKey, parentKey);
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
+}
+
 function emitBackupRestoreStop(options, targetAbs, backupPath, code, message, recovery, problems, extraLines = []) {
   const payload = { ok: false, backup: backupPath, target: targetAbs, files: [], problems };
   if (options.json) emitBackupJson(payload);
@@ -1123,6 +1133,12 @@ export async function runBackupRestore(argv = process.argv) {
     emitBackupRestoreStop(options, targetAbs, backupDir, 'target-parent-missing', '目标父目录不存在：' + guard.parentDir + '——不创建任何目录或路径', [
       '先创建目标父目录（或改选已存在父目录下的目标路径）后重跑；本命令自身不创建父目录',
     ], ['目标父目录不存在：' + guard.parentDir + '（未创建任何目录或路径）']);
+    return;
+  }
+  if (restoreTargetInsideBackup(backupDir, guard.parentDir)) {
+    emitBackupRestoreStop(options, targetAbs, backupDir, 'target-inside-backup', '目标位于备份目录之内：' + guard.parentDir + '——拒绝在备份源内创建目标或 staging', [
+      '改选备份目录之外的尚不存在目标路径后重跑；备份目录本身保持只读',
+    ], ['目标位于备份目录之内：' + guard.parentDir + '（未创建任何目录或路径）']);
     return;
   }
   if (!options.yes) {

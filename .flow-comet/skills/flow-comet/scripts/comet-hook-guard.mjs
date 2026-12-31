@@ -227,8 +227,10 @@ function evaluatePowerShellJoinPath(rhs) {
   if (/^[A-Za-z]:/.test(childValue) || /^[\\/]/.test(childValue)) return null;
   const left = pathValue.replace(/[\\/]+$/u, '');
   const right = childValue.replace(/^[\\/]+/u, '');
-  if (right === '') return null;
-  return left === '' ? right : left + '/' + right;
+  // 根路径父参数（/ 或 \，以及盘符根）不是项目相对路径；空值同样无法静态证明单目标：
+  // 与子路径带根同理按未解析处理（fail-closed）。
+  if (left === '' || right === '' || /^[A-Za-z]:$/.test(left)) return null;
+  return left + '/' + right;
 }
 
 function evaluatePowerShellStaticValue(rhs) {
@@ -702,6 +704,16 @@ function codexWriteTargetCandidatesFromCommand(command) {
       if (!isDevice) addCandidate(t, candidate.unresolved);
     }
   };
+  // 字面路径目标（apply_patch 摘要行）：不是 PowerShell 表达式，不做变量展开/未解析判定；
+  // 仅做与其它目标相同的引号剥离、空设备过滤与去重。
+  const addLiteralTarget = (raw) => {
+    const t = stripTargetQuotes(raw);
+    if (!t) return;
+    const lower = t.toLowerCase();
+    const isDevice =
+      lower === '/dev/null' || (lower === 'nul' && process.platform === 'win32');
+    if (!isDevice) addCandidate(t, false);
+  };
   // 重定向符是否落在引号 / 注释 / heredoc 正文里，由**同一份**命令结构扫描回答：下方目的地型命令
   // 复用这次扫描的 masked/starts——只算一次，不复制扫描逻辑。掩码必须早于重定向规则：候选文本由该
   // 规则先生成，而 `printf "a > b"` 里的 `>` 是引号内的字面量，不是写目标；`echo "a > b" > src/a`
@@ -768,6 +780,20 @@ function codexWriteTargetCandidatesFromCommand(command) {
           }
         }
       }
+      if (re !== redirectRe) {
+        // PowerShell 参数数组：路径型 cmdlet 的 -Path 以逗号分隔多个目标时，正则只会捕获
+        // 前一项（如 (Join-Path '.specs' 'ok'),src/evil.md），或把多个裸目标捕成一个含逗号
+        // token（如 .specs/a,..\outside）。两者都无法静态证明为单个目标，按未解析
+        // fail-closed 拦截，避免只检查第一项/把数组当字面路径。
+        const rawArg = m[1];
+        const next = command.slice(m.index + m[0].length);
+        const quotedArg = rawArg.startsWith('"') || rawArg.startsWith("'");
+        const parenthesizedArg = rawArg.startsWith('(') && rawArg.endsWith(')');
+        if (/^\s*,/.test(next) || (!quotedArg && !parenthesizedArg && rawArg.includes(','))) {
+          addCandidate(stripTargetQuotes(rawArg), true);
+          continue;
+        }
+      }
       addTarget(m[1]);
     }
   }
@@ -822,7 +848,7 @@ function codexWriteTargetCandidatesFromCommand(command) {
   for (const body of applyPatchHeredocs(command)) {
     for (const rawLine of body.split('\n')) {
       const header = patchHeaderRe.exec(rawLine.replace(/\r$/, ''));
-      if (header) addTarget(header[1]);
+      if (header) addLiteralTarget(header[1]);
     }
   }
   return targets;

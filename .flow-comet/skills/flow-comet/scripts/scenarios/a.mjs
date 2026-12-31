@@ -2534,6 +2534,19 @@ export const ENTRIES = [
       const limitRecordPre = runGuard(['exit', 'archive', '--preflight'], dir);
       assertExit(limitRecordPre, 0);
       assertOut(limitRecordPre, 'ALL CHECKS PASSED');
+      // 用户原话可含引号；确认记录路径可含成对括号：规范形态按最终闭合定界，不误拒。
+      const limitQuoteInner = '已知限制 · 平台限制（用户裁决：接受为已知限制 — 仅 Windows 上不适用；'
+        + '出处：用户原话：「接受「平台限制」这个分类」（2026-12-29））';
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', knownIssuesWithSource(limitQuoteInner));
+      const limitQuoteInnerPre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(limitQuoteInnerPre, 0);
+      assertOut(limitQuoteInnerPre, 'ALL CHECKS PASSED');
+      const limitRecordParen = '已知限制 · 平台限制（用户裁决：接受为已知限制 — 仅 Windows 上不适用；'
+        + '出处：确认记录：docs/confirm（copy）.md）';
+      writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', knownIssuesWithSource(limitRecordParen));
+      const limitRecordParenPre = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(limitRecordParenPre, 0);
+      assertOut(limitRecordParenPre, 'ALL CHECKS PASSED');
       // 待裁决中间态：预检放行并列出待裁决项（合规中间态，不冒充已裁决）；只读不写 state。
       writeFile(dir, '.specs/' + CHANGE_ID + '/KNOWN-ISSUES.md', knownIssuesWithSource(pendingSource));
       const pendingBytes = readStateBytes(dir);
@@ -2669,6 +2682,10 @@ export const ENTRIES = [
       expectKnownIssuesBlocked({
         ki: knownIssuesWithSource('已知限制 · 平台限制（用户裁决：接受为已知限制 — 仅本机适用；出处：确认记录：docs/x.md）备注'),
         keywords: ['来源不合规', '规范形态', '括号外注解'],
+      });
+      expectKnownIssuesBlocked({
+        ki: knownIssuesWithSource('已知限制 · 平台限制（用户裁决：接受为已知限制 — 仅本机适用；出处：确认记录：docs/x.md）（备注）'),
+        keywords: ['来源不合规', '括号外注解'],
       });
       expectKnownIssuesBlocked({
         ki: knownIssuesWithSource('已知限制 · 平台限制（用户确认：接受为已知限制 — 仅本机适用；出处：确认记录：docs/x.md）'),
