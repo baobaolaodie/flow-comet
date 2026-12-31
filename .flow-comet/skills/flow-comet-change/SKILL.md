@@ -7,7 +7,7 @@ description: "flow-kit CHANGE 阶段协议：反问澄清、change-id 自动生�
 
 本 Skill 为 flow-comet 的 open 节点提供 flow-kit 的 CHANGE 反问协议。
 
-> **模板权威**：本技能产出工件的段形 = 上游模板 + 本仓登记的增量段；唯一权威：`flow-kit/templates/**`（段与正文），条件段 / 结构子段 / 增量段与指纹见 `../flow-comet/reference/artifact-templates.json`。
+> **模板权威**：本技能产出工件的段形 = **上游模板 + 本仓登记的增量段**——唯一权威 = `flow-kit/templates/**`（段与正文），条件段 / 结构子段 / 增量段与指纹由 `../flow-comet/reference/artifact-templates.json` 登记；`.specs/archive/**` 是历史证据、**不是模板来源**——不得以「上一轮就是这么写的」对齐段形。
 
 ## 上游段表不采用（覆盖声明）
 

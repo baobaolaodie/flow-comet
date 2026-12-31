@@ -49,7 +49,7 @@ Responsibility: 委托 [P] 并行任务给子代理，要求加载 flow-comet-de
 
 guard 校验见 workflow-guard.mjs 的委托出口门禁（必填段 + 6 维自查实质内容 + 自检方法声明三值 + LESSONS 扫描段与命中核对）与模板骨架派生（段标题 / 段序 / 首部字段 / 增量段位置）；「填得好不好」由 review 把关。
 
-> **模板权威**：本节点产出工件的段形 = 上游模板 + 本仓登记的增量段；唯一权威：`flow-kit/templates/**`（段与正文），条件段 / 结构子段 / 增量段与指纹见 `../flow-comet/reference/artifact-templates.json`。
+> **模板权威**：本节点产出工件的段形 = **上游模板 + 本仓登记的增量段**——唯一权威 = `flow-kit/templates/**`（段与正文），条件段 / 结构子段 / 增量段与指纹由 `../flow-comet/reference/artifact-templates.json` 登记；`.specs/archive/**` 是历史证据、**不是模板来源**——不得以「上一轮就是这么写的」对齐段形。
 
 加载顺序：先读 `READ PROMPT:`（`4-dev`），再读 `READ TEMPLATE:`（`SUMMARY`）。
 

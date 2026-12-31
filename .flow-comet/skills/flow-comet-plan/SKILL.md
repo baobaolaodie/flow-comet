@@ -25,7 +25,7 @@ Responsibility: 拆原子任务（XML 格式）+ 波次划分。生成 TASK.md�
 
 guard 校验见 workflow-guard.mjs NODE_TRANSITION_GATES / W1-B：任务块结构、每任务 `<verify>`、**新格式任务的 7 字段在场**、以及 TASK.md 的模板骨架（段标题 / 段序 / 首部字段值非空）都由 guard 拦（缺任一 = 出口 BLOCKED；其中 7 字段一项在「旧式一字段模板形态（无 `<name>`）」下仅 WARN——分级依据是模板形态，不是 change 新旧）；「填得好不好」——字段内容质量与任务粒度——由 review 把关。
 
-> **模板权威**：本节点产出工件的段形 = 上游模板 + 本仓登记的增量段；唯一权威：`flow-kit/templates/**`（段与正文），条件段 / 结构子段 / 增量段与指纹见 `../flow-comet/reference/artifact-templates.json`。
+> **模板权威**：本节点产出工件的段形 = **上游模板 + 本仓登记的增量段**——唯一权威 = `flow-kit/templates/**`（段与正文），条件段 / 结构子段 / 增量段与指纹由 `../flow-comet/reference/artifact-templates.json` 登记；`.specs/archive/**` 是历史证据、**不是模板来源**——不得以「上一轮就是这么写的」对齐段形。
 
 加载顺序：先读 `READ PROMPT:`（`3-task`），再读 `READ TEMPLATE:`（`TASK`）。
 

@@ -24,7 +24,7 @@ Responsibility: CHANGE 反问 + REQUIREMENT 需求分析。生成 CHANGE.md 和 
 
 模板缺席（`flow-kit/templates/` 不在场）时骨架无从派生：该工件**不校验**并输出「未校验（模板缺失）」，不拿内置骨架顶替。guard 校验见 workflow-guard.mjs 的出口门禁与模板骨架派生（条件段 / 结构子段 / 增量段的位置与必填性来自 `../flow-comet/reference/artifact-templates.json` 登记）；「填得好不好」由 review 把关。
 
-> **模板权威**：本节点产出工件的段形 = 上游模板 + 本仓登记的增量段；唯一权威：`flow-kit/templates/**`（段与正文），条件段 / 结构子段 / 增量段与指纹见 `../flow-comet/reference/artifact-templates.json`。
+> **模板权威**：本节点产出工件的段形 = **上游模板 + 本仓登记的增量段**——唯一权威 = `flow-kit/templates/**`（段与正文），条件段 / 结构子段 / 增量段与指纹由 `../flow-comet/reference/artifact-templates.json` 登记；`.specs/archive/**` 是历史证据、**不是模板来源**——不得以「上一轮就是这么写的」对齐段形。
 
 加载顺序：先读 `READ PROMPT:`（`0-change`、`1-requirement`），再读 `READ TEMPLATE:`（`CHANGE`、`REQUIREMENT`）。
 
