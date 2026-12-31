@@ -323,8 +323,8 @@ const RAW_ENTRIES = [
       expectCodexPsBlocked('PS Join-Path 数组子表达式参数', "Set-Content -Path (Join-Path -Path @('.specs/" + CHANGE_ID + "') -ChildPath x) -Value x", null, true);
       expectCodexPsBlocked('PS Join-Path 赋值数组子表达式参数', "$p = Join-Path -Path @('.specs/" + CHANGE_ID + "') -ChildPath x; Set-Content -Path $p -Value x", '$p', true);
       expectCodexPsBlocked('PS Join-Path 逗号分隔字面量参数', "Set-Content -Path (Join-Path '.specs' 'a','b') -Value x", "(Join-Path '.specs' 'a','b')", true);
-      expectCodexPsBlocked('PS Join-Path 根路径父参数', "Set-Content -Path (Join-Path '/' 'tmp/codex-root.md') -Value x", "(Join-Path '/' 'tmp/codex-root.md')", true);
-      expectCodexPsBlocked('PS Join-Path 反斜杠根父参数', "Set-Content -Path (Join-Path '" + String.fromCharCode(92) + "' 'tmp/codex-root.md') -Value x", "(Join-Path '" + String.fromCharCode(92) + "' 'tmp/codex-root.md')", true);
+      expectCodexPsBlocked('PS Join-Path 根路径父参数', "Set-Content -Path (Join-Path '/' '" + psSpecsDir + "/codex-root.md') -Value x", "(Join-Path '/' '" + psSpecsDir + "/codex-root.md')", true);
+      expectCodexPsBlocked('PS Join-Path 反斜杠根父参数', "Set-Content -Path (Join-Path '" + String.fromCharCode(92) + "' '" + psSpecsDir + "/codex-root.md') -Value x", "(Join-Path '" + String.fromCharCode(92) + "' '" + psSpecsDir + "/codex-root.md')", true);
       expectCodexPsBlocked('PS 路径裸逗号数组参数', 'Set-Content -Path .specs/a,..\\outside -Value x', '.specs/a,..\\outside', true);
       expectCodexPsBlocked('PS 路径内联表达式后逗号数组', "Set-Content -Path (Join-Path '.specs' '" + CHANGE_ID + "/ok.md'),src/evil.mjs -Value x", "(Join-Path '.specs' '" + CHANGE_ID + "/ok.md')", true);
       // 目的地型命令同样消费静态求值结果：Join-Path 目标在白名单内放行、越权拦。

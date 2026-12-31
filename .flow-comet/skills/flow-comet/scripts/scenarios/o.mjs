@@ -2863,7 +2863,7 @@ export const ENTRIES = [
       assertOut(verifyBadFlag, 'backup-verify');
 
       // ⑦ backup-restore：先严格 verify；目标按 lstat 必须不存在；父目录必须存在；缺 --yes 只列计划；
-      // 成功经同父级 staging 严格复算后原子落位，不切分支/不改活项目 state。
+      // 成功经同父级 staging 严格复算后原子落位，不切分支/不改 state。
       const restoreParent = path.join(backupMain, 'restore-sink');
       fs.mkdirSync(restoreParent, { recursive: true });
       const target = path.join(restoreParent, 'restored');
@@ -2970,6 +2970,14 @@ export const ENTRIES = [
       assertTrue(!fs.existsSync(insideBackupTarget) && verifyBackup(validDir).ok === true
         && fs.readdirSync(validDir).sort().join(',') === backupEntriesBeforeInside.join(','),
       '目标位于备份目录之内被拒时不得创建目标、残留 staging 或改写备份');
+      const subInsideBackupTarget = path.join(validDir, 'main', 'restored-inside-sub');
+      const subInsideBackupRes = runState(['backup-restore', validName, '--target', subInsideBackupTarget, '--yes', '--json'], backupMain);
+      assertExit(subInsideBackupRes, 2);
+      const subInsideBackupPayload = JSON.parse(subInsideBackupRes.output);
+      assertTrue(subInsideBackupPayload.ok === false && subInsideBackupPayload.problems.some((line) => line.includes('备份目录之内')),
+        '备份目录子目录目标应同样拒绝：' + JSON.stringify(subInsideBackupPayload));
+      assertTrue(!fs.existsSync(subInsideBackupTarget) && fs.readdirSync(validDir).sort().join(',') === backupEntriesBeforeInside.join(','),
+        '备份子目录目标被拒时不得创建目标、残留 staging 或改写备份');
 
       // 备份严格校验失败时先停（不建目标）；修好备份后重跑成功（恢复用例）。
       const corruptRestoreTarget = path.join(restoreParent, 'from-corrupt');

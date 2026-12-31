@@ -1815,8 +1815,8 @@ export const ENTRIES = [
         ['Join-Path 数组子表达式参数', "Set-Content -Path (Join-Path -Path @('.specs/" + CHANGE_ID + "') -ChildPath x) -Value x", null],
         ['Join-Path 赋值数组子表达式参数', "$p = Join-Path -Path @('.specs/" + CHANGE_ID + "') -ChildPath x; Set-Content -Path $p -Value x", '$p'],
         ['Join-Path 逗号分隔字面量参数', "Set-Content -Path (Join-Path '.specs' 'a','b') -Value x", "(Join-Path '.specs' 'a','b')"],
-        ['Join-Path 根路径父参数', "Set-Content -Path (Join-Path '/' 'tmp/ps-root-parent.md') -Value x", "(Join-Path '/' 'tmp/ps-root-parent.md')"],
-        ['Join-Path 反斜杠根父参数', "Set-Content -Path (Join-Path '" + String.fromCharCode(92) + "' 'tmp/ps-root-parent.md') -Value x", "(Join-Path '" + String.fromCharCode(92) + "' 'tmp/ps-root-parent.md')"],
+        ['Join-Path 根路径父参数', "Set-Content -Path (Join-Path '/' '" + psSpecsDir + "/ps-root-parent.md') -Value x", "(Join-Path '/' '" + psSpecsDir + "/ps-root-parent.md')"],
+        ['Join-Path 反斜杠根父参数', "Set-Content -Path (Join-Path '" + String.fromCharCode(92) + "' '" + psSpecsDir + "/ps-root-parent.md') -Value x", "(Join-Path '" + String.fromCharCode(92) + "' '" + psSpecsDir + "/ps-root-parent.md')"],
         ['Path 裸逗号数组参数', 'Set-Content -Path .specs/a,..\\outside -Value x', '.specs/a,..\\outside'],
         ['Path 内联表达式后逗号数组', "Set-Content -Path (Join-Path '.specs' 'ps-ok.md'),src/ps-evil.mjs -Value x", "(Join-Path '.specs' 'ps-ok.md')"],
       ];

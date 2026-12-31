@@ -587,6 +587,8 @@ function unquotedSegmentEnd(command, masked, from) {
 // 正文，下游命令的参数会被读成写入目标而误拦。
 // 未闭合形态按「正文到命令末尾」处理：产出与否取决于正文里是否真有补丁摘要行，最坏是多产出一个目标
 // （偏拦截方向），不会漏掉补丁真正要写的文件。
+// 定界符被引号包裹（<<'X' / <<"X"）时正文不做 shell 展开；裸定界符（<<X）会做参数与命令替换，
+// 调用方不能把其中的摘要行当字面路径信任。
 function applyPatchHeredocs(command) {
   const bodies = [];
   const startRe = /^(?:[^;&|<>]*[;&|]+[ \t]*)?[ \t]*apply_patch\b[^;&|<>]*<<(-?)[ \t]*("[^"]*"|'[^']*'|[^\s;&|<>]+)/i;
@@ -605,7 +607,8 @@ function applyPatchHeredocs(command) {
         break;
       }
     }
-    bodies.push(lines.slice(index + 1, bodyEnd).join('\n'));
+    const quotedDelimiter = /^["']/.test(start[2]);
+    bodies.push({ body: lines.slice(index + 1, bodyEnd).join('\n'), quotedDelimiter });
     index = bodyEnd; // 正文不再参与起始扫描（同一段正文不会被解析两次）
   }
   return bodies;
@@ -704,7 +707,7 @@ function codexWriteTargetCandidatesFromCommand(command) {
       if (!isDevice) addCandidate(t, candidate.unresolved);
     }
   };
-  // 字面路径目标（apply_patch 摘要行）：不是 PowerShell 表达式，不做变量展开/未解析判定；
+  // 字面路径目标（引用定界符的 apply_patch 摘要行）：不是 PowerShell 表达式，不做变量展开/未解析判定；
   // 仅做与其它目标相同的引号剥离、空设备过滤与去重。
   const addLiteralTarget = (raw) => {
     const t = stripTargetQuotes(raw);
@@ -843,12 +846,16 @@ function codexWriteTargetCandidatesFromCommand(command) {
   // `*** Add File: <p>` / `*** Delete File: <p>` / `*** Move to: <p>` 各带一个写入目标，
   // 抽取后与其余形态**同流**——本函数的返回值既是白名单判定的输入，也是最小保护集判定的输入
   // （调用方共用），故此处不新增第二份判定；路径归一与同一性比较沿用既有 resolveWriteTarget 与
-  // protocol-utils 的包含性判据。值经既有 addTarget 归一（剥引号 / 过滤空设备 / 去重）。
+  // protocol-utils 的包含性判据。带引号定界符（<<'PATCH' / <<"PATCH"）抑制 shell 展开，摘要行按
+  // 字面路径处理；裸定界符（<<PATCH）仍会做 shell 变量/命令替换，继续按 PowerShell 目标检查
+  // （$ / 反引号 / $(...) 等未解析形态 fail-closed，避免摘出其中的逃逸目标）。
   const patchHeaderRe = /^\*\*\*\s+(?:Update File|Add File|Delete File|Move to):\s*(.+?)\s*$/;
-  for (const body of applyPatchHeredocs(command)) {
+  for (const { body, quotedDelimiter } of applyPatchHeredocs(command)) {
     for (const rawLine of body.split('\n')) {
       const header = patchHeaderRe.exec(rawLine.replace(/\r$/, ''));
-      if (header) addLiteralTarget(header[1]);
+      if (!header) continue;
+      if (quotedDelimiter) addLiteralTarget(header[1]);
+      else addTarget(header[1]);
     }
   }
   return targets;

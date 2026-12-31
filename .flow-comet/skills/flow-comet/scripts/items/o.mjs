@@ -1697,6 +1697,14 @@ const RAW_ENTRIES = [
       assertTrue(!fs.existsSync(insideBackupTarget)
         && fs.readdirSync(validBackup).sort().join(',') === backupEntriesBeforeInside.join(','),
       '目标位于备份目录之内被拒时不得创建目标、残留 staging 或改写备份');
+      const subInsideBackupTarget = path.join(validBackup, 'main', 'restored-inside-sub');
+      const subInsideBackupRes = runCli(STATE_SCRIPT, ['backup-restore', validName, '--target', subInsideBackupTarget, '--root', project, '--yes', '--json'], project, env);
+      assertExit(subInsideBackupRes, 2);
+      const subInsideBackupPayload = parseCommandJson(subInsideBackupRes);
+      assertTrue(subInsideBackupPayload.ok === false && subInsideBackupPayload.problems.some((line) => line.includes('备份目录之内')),
+        '备份目录子目录目标应同样拒绝：' + JSON.stringify(subInsideBackupPayload));
+      assertTrue(!fs.existsSync(subInsideBackupTarget) && fs.readdirSync(validBackup).sort().join(',') === backupEntriesBeforeInside.join(','),
+        '备份子目录目标被拒时不得创建目标、残留 staging 或改写备份');
 
       // 备份严格校验失败先停；修好备份后重跑成功（恢复用例）。
       const corruptRestoreTarget = path.join(restoreParent, 'from-corrupt');

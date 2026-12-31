@@ -935,11 +935,11 @@ export async function runBackupPrune(argv = process.argv) {
     + (remaining.oldest === null ? '' : ' · 最旧 ' + remaining.oldest));
 }
 
-// ---------- 备份复算 / 还原 CLI（只读严格复算；还原到不存在目标，不碰活项目与 state） ----------
+// ---------- 备份复算 / 还原 CLI（只读严格复算；还原到不存在目标，不改 state） ----------
 // 与 backup-prune 同族但契约独立：<backup> 按核心 resolveBackupDirectory 解析；verify 只读严格复算；
 // restore 先 verify，再按 lstat 拒绝已存在目标（含空目录 / 符号链接 / 断链）、要求父目录已存在、
 // 缺 --yes 只列计划；通过后同父级 staging 复制完整快照并严格复算，再原子 rename 到不存在目标。
-// 两个命令都绝不切分支、不改活项目文件、不改 state。
+// 两个命令都不切分支、不改 state；verify 只读；restore 只写入选定新目标（可在项目内）、不覆盖既有文件。
 
 const BACKUP_CLI_USAGE = {
   'backup-verify': 'backup-verify <backup-name-or-dir> [--root <dir>] [--json]',
@@ -1144,7 +1144,7 @@ export async function runBackupRestore(argv = process.argv) {
   if (!options.yes) {
     emitBackupRestoreStop(options, targetAbs, backupDir, 'confirmation-required', '还原需要显式确认 --yes：只列出计划，未创建任何目录或路径', [
       '确认目标路径与备份无误后，重跑同一条命令并加 --yes',
-      '本命令不切换分支、不改活项目文件或 state；还原内容需按备份 README 手动取用',
+      '本命令不切换分支、不改 state；确认后只写入目标路径；还原内容需按备份 README 手动取用',
     ], ['confirmation-required: 缺 --yes，只列出计划，未创建任何路径'], [
       'PLAN: ' + verified.rows.length + ' 个文件 · 严格校验通过 · 将复制到目标同父级 staging、严格复算后原子 rename 到不存在目标',
     ]);
@@ -1163,7 +1163,7 @@ export async function runBackupRestore(argv = process.argv) {
   else {
     console.log('RESTORED: ' + targetAbs + '（' + published.files.length + ' 个文件）');
     console.log('VERIFY: ok — ' + backupDir + '（严格复算通过）');
-    console.log('NOTE: 未切换分支、未修改活项目文件或 state；按备份 README 手动取用恢复内容');
+    console.log('NOTE: 未切换分支、未改写既有文件或 state；还原内容已写入目标，请按备份 README 手动取用');
   }
   process.exitCode = 0;
 }
