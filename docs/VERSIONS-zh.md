@@ -39,5 +39,5 @@
 3. `git tag vX.Y.Z` + push --tags
 4. prepare-env 发布到全部已安装副本（主仓 `.claude/` + 各目标项目）——功能改动时；dsh 上这一步同时重写 `$DSH_HOME/plugins/` 的全局桥接，分发后需重启宿主，并确认 loader 与项目副本都带上新版本
 5. 从 tag 提交执行 `npm publish`（预发布版本必须显式 `--tag`）
-6. 为该 tag 创建 GitHub Release（notes 取 CHANGELOG 对应版本段；预发布版必须标 pre-release）
+6. 推送 tag 后由 `.github/workflows/release.yml` 自动创建或更新 GitHub Release：正文前半是对应的 `CHANGELOG.md` 版本段，后半接 GitHub 自动生成的 notes（`What's Changed` 与完整变更对比链接）；tag 带预发布后缀时自动标为 pre-release。若确需手动补建，正文与自动生成保持一致。
 7. 将 `dev` fast-forward 同步到 `main`（发布 merge 后立即执行）——发布 PR merge 使 dev tip 成为 main 祖先，dev 上 `git merge main` 为零提交 fast-forward，dev 与 main 完全一致（无 sync merge 提交）
