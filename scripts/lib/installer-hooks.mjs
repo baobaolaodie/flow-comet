@@ -97,15 +97,40 @@ function isManagedHookCommand(command) {
     return false;
   }
   const normalized = command.replace(/\\/g, '/').trim();
-  // 提取命令中的脚本路径（node <path> 或直接 <path>）——兼容外层引号（含空格路径防护形态）：
-  // 引号包裹形态允许路径内含空格，未加引号形态按空白词元；引号不并入捕获组，取 basename 判等。
-  // 旧相对形态 / 变量引用形态 / 旧无引号绝对路径 / 新带引号绝对路径均识别（幂等替换边界）。
-  for (const pathMatch of normalized.matchAll(/(?:^|\s)["']?([^"']*?\.mjs)["']?(?=\s|$)/g)) {
-    if (pathMatch[1].split('/').pop() === MANAGED_HOOK_COMMAND_MARKER) {
-      return true;
+  // 命令词元切分：引号只从词元起始处进入引号态并剥离（引号内允许空格与另一种引号）；
+  // 未加引号路径中段出现的单引号（如 C:/a'b/.../comet-hook-guard.mjs，Windows 路径合法且无空白）
+  // 是普通字符，不能开启引号态而吞掉后续参数。旧相对形态 / 变量引用形态 / 旧无引号绝对路径 /
+  // 新带引号绝对路径（含单引号且无空白的项目根 / 守卫路径）均按脚本 basename 识别（幂等替换边界）。
+  const tokens = [];
+  let current = '';
+  let quote = null;
+  let inToken = false;
+  for (const ch of normalized) {
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+      else current += ch;
+      continue;
     }
+    if ((ch === '"' || ch === "'") && !inToken) {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(current);
+        current = '';
+        inToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    inToken = true;
   }
-  return false;
+  if (inToken) tokens.push(current);
+  return tokens.some(
+    (token) => token.endsWith('.mjs') && token.split('/').pop() === MANAGED_HOOK_COMMAND_MARKER,
+  );
 }
 
 /**

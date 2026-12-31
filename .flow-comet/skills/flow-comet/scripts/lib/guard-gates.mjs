@@ -1801,9 +1801,10 @@ export async function runSkillLoadMarkerGate({ node, state }) {
 //      无遗留只有两种显式写法 / 条目 = 顶层列表项 + 四字段缩进子行（各恰一次、非空、条目内无其它
 //      非空行）；记录段、文件头元信息、散文、多余字段一律拒绝。
 //   ② 来源：REVIEW <id> · [转待办]（REVIEW 侧处置正确 + [升级] 承接 + 接受延期裁决）/
-//      已知限制 · <类别>（来源行含「用户裁决：接受为已知限制 — 理由」）/ REVIEW <id> · [升级]
-//      （REVIEW 侧含「用户裁决：接受不修 — 理由」）。REVIEW 的发现解析与延期裁决复用
-//      reviewFindingsItems / reviewDeferredFindingProblems，不写第二份。
+//      已知限制 · <类别>（仅两种规范形态：待用户裁决；或用户裁决：接受为已知限制 — 非空理由；
+//      出处：用户原话+日期 或 确认记录）/ REVIEW <id> · [升级]（REVIEW 侧含「用户裁决：接受不修 — 理由」）。
+//      REVIEW 的发现解析与延期裁决复用 reviewFindingsItems / reviewDeferredFindingProblems，不写第二份。
+//      待裁决中间态只允许出现在已知限制来源行：预检放行并列出待裁决项，搬后复核（apply）要求清零。
 //   ③ 覆盖：REVIEW 的每个 [转待办] 发现都必须以 REVIEW <id> · [转待办] 出现在 KI 里。
 //
 // 落点：判据留在既有 guard-gates（逻辑层的唯一落点）——预检与出口复核两处消费，第二份解析在
@@ -1820,12 +1821,15 @@ const KI_KNOWN_LIMIT_CATEGORIES = ['范围外', '平台限制', '设计取舍', 
 // （如「（用户裁决：接受延期 — …）」），但头本身必须逐字成立——处置标记写错（[已修]）就没有头。
 // 分隔符只认「·」（U+00B7）——工件的来源形态逐字这么写；子弹点「•」等变体是另一种说法，不进判据。
 const KI_REVIEW_SOURCE_RE = /^REVIEW\s+([^\s·]+)\s*·\s*\[(转待办|升级)\](?=$|[\s（(，,；;])/u;
-const KI_KNOWN_LIMIT_SOURCE_RE = /^已知限制\s*·\s*([^\s（(，,；;]+)/u;
-// 裁决串 = 结果 + 理由：结果部分逐字（接受为已知限制），结果与理由之间的破折号 / 中文逗号 / 冒号同义
-// （写作者的标点习惯不同，但结构不变：结果在场 + 理由非空）；理由本身不做语义判断。
-// 分隔符字符类里的连字符必须**字面**（放在末尾）：写成 [—–-，：] 会构成从 – 到 ， 的范围，
-// 「接受为已知限制无需跟进」的第一个汉字会被当成分隔符吃掉（无分隔符的形态因此可过）。
-const KI_KNOWN_LIMIT_ADJUDICATION_RE = /用户裁决\s*[:：]\s*接受为已知限制\s*[—–，：-]\s*(\S.*)$/u;
+// 已知限制来源行只认两种规范形态（全文匹配，括号外注解/旧分隔符/同义字样一律拒绝）：
+//   待裁决中间态：已知限制 · <类别>（待用户裁决）
+//   已裁决：已知限制 · <类别>（用户裁决：接受为已知限制 — <非空理由>；出处：<出处>）
+// 出处只接受「用户原话：「<非空原话>」（<YYYY-MM-DD>）」或「确认记录：<非空引用/路径>」。
+const KI_KNOWN_LIMIT_HEAD_RE = /^已知限制\s*·\s*([^\s（(，,；;）)]+)/u;
+const KI_KNOWN_LIMIT_PENDING_RE = /^已知限制\s*·\s*([^\s（(，,；;）)]+)（待用户裁决）$/u;
+const KI_KNOWN_LIMIT_RESOLVED_RE = /^已知限制\s*·\s*([^\s（(，,；;）)]+)（用户裁决：接受为已知限制\s*—\s*(.*?)\s*；出处：(.*)）$/u;
+const KI_KNOWN_LIMIT_QUOTE_PROVENANCE_RE = /^用户原话：「(.*)」（(\d{4}-\d{2}-\d{2})）$/u;
+const KI_CANONICAL_KNOWN_LIMIT_TEXT = '「已知限制 · <类别>（待用户裁决）」或「已知限制 · <类别>（用户裁决：接受为已知限制 — <非空理由>；出处：<出处>）」（出处只接受「用户原话：「<非空原话>」（<YYYY-MM-DD>）」或「确认记录：<非空引用/路径>」）';
 
 // 发现的前导 id（映射口径）：标题的首个 token（F1 / F-1 / m-1 / R1），归一时去掉连字符与
 // 大小写——KI 写「REVIEW F-1 · [转待办]」与 REVIEW 里的 F1 是同一个发现。无前导 token → null：
@@ -1839,6 +1843,110 @@ function reviewFindingId(title) {
 }
 function normalizeKnownIssueId(id) {
   return String(id).toLowerCase().replace(/[-–]/gu, '');
+}
+
+// 日期出处须为真实存在的 YYYY-MM-DD 日期（排除 2026-13-01 / 2026-02-30 这类非法值）。
+function isValidKnownLimitDate(text) {
+  const matched = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(text));
+  if (matched === null) return false;
+  const year = Number(matched[1]);
+  const month = Number(matched[2]);
+  const day = Number(matched[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
+// 已裁决形态外层括号内允许引用路径出现成对括号，但不得提前闭合或把后续括号后缀并入出处
+// （如「...（确认记录：docs/x.md）（备注）」）；按括号平衡判定，保证结尾不是吞掉尾注的假匹配。
+function hasBalancedKnownLimitParentheses(text) {
+  let depth = 0;
+  for (const ch of text) {
+    if (ch === '（') depth += 1;
+    else if (ch === '）') {
+      depth -= 1;
+      if (depth < 0) return false;
+    }
+  }
+  return depth === 0;
+}
+
+// 已知限制来源行分类（唯一解析；source 判据与 pending 列表共用，不另写第二份）：
+//   none / invalid-category / invalid（detail 为可执行指引）/ pending / resolved。
+function analyzeKnownLimitSource(source) {
+  const text = String(source ?? '').trim();
+  if (!text.startsWith('已知限制')) return { kind: 'none' };
+  const head = text.match(KI_KNOWN_LIMIT_HEAD_RE);
+  if (head === null) {
+    return { kind: 'invalid', category: null, detail: '不是合法形态：只接受' + KI_CANONICAL_KNOWN_LIMIT_TEXT };
+  }
+  const category = head[1];
+  if (!KI_KNOWN_LIMIT_CATEGORIES.includes(category)) {
+    return { kind: 'invalid-category', category };
+  }
+  if (KI_KNOWN_LIMIT_PENDING_RE.test(text)) {
+    return { kind: 'pending', category };
+  }
+  const resolved = text.match(KI_KNOWN_LIMIT_RESOLVED_RE);
+  if (resolved !== null && !hasBalancedKnownLimitParentheses(resolved[2] + '；出处：' + resolved[3])) {
+    return {
+      kind: 'invalid',
+      category,
+      detail: '不是规范形态：只接受' + KI_CANONICAL_KNOWN_LIMIT_TEXT
+        + '；括号外注解不被接受（决定后的括号或文字不得并入出处）',
+    };
+  }
+  if (resolved === null) {
+    const hints = [];
+    if (!/；出处：/u.test(text)) hints.push('缺出处（须写「；出处：<出处>」）');
+    if (/用户(?:确认|接受)/u.test(text)) hints.push('「用户确认」/「用户接受」等同义字样不被接受，须逐字写「用户裁决」');
+    if (/接受为已知限制\s*[，,：:\-–]/u.test(text)) hints.push('结果与理由之间只认破折号「—」，旧分隔符（逗号/冒号/短横等）不被接受');
+    const lastClose = text.lastIndexOf('）');
+    const outerAnnotation = lastClose >= 0
+      && (text.slice(lastClose + 1).trim() !== '' || /）\s*（/u.test(text));
+    if (outerAnnotation) hints.push('括号外注解不被接受');
+    const suffix = hints.length > 0 ? '；' + hints.join('；') : '';
+    return {
+      kind: 'invalid',
+      category,
+      detail: '不是规范形态：只接受' + KI_CANONICAL_KNOWN_LIMIT_TEXT
+        + '；旧分隔符（逗号/冒号/短横等）、括号外注解与「用户确认」/「用户接受」等同义字样一律拒绝' + suffix,
+    };
+  }
+  const reason = resolved[2].trim();
+  if (reason === '') {
+    return { kind: 'invalid', category, detail: '用户裁决理由为空（须写「接受为已知限制 — <非空理由>」）' };
+  }
+  const provenanceText = resolved[3].trim();
+  if (provenanceText === '') {
+    return { kind: 'invalid', category, detail: '出处为空（只接受「用户原话：「<非空原话>」（<YYYY-MM-DD>）」或「确认记录：<非空引用/路径>」）' };
+  }
+  if (provenanceText.startsWith('确认记录：')) {
+    const reference = provenanceText.slice('确认记录：'.length).trim();
+    if (reference === '') {
+      return { kind: 'invalid', category, detail: '确认记录为空（须写「确认记录：<非空引用/路径>」）' };
+    }
+    return { kind: 'resolved', category, reason, provenance: '确认记录：' + reference };
+  }
+  if (provenanceText.startsWith('用户原话：')) {
+    const quote = provenanceText.match(KI_KNOWN_LIMIT_QUOTE_PROVENANCE_RE);
+    if (quote === null) {
+      return { kind: 'invalid', category, detail: '用户原话出处形态不合规（须写「用户原话：「<非空原话>」（<YYYY-MM-DD>）」）' };
+    }
+    const words = quote[1].trim();
+    if (words === '') {
+      return { kind: 'invalid', category, detail: '用户原话为空（须写「用户原话：「<非空原话>」（<YYYY-MM-DD>）」）' };
+    }
+    if (!isValidKnownLimitDate(quote[2])) {
+      return { kind: 'invalid', category, detail: '出处日期非法「' + quote[2] + '」（须为真实存在的 YYYY-MM-DD 日期）' };
+    }
+    return { kind: 'resolved', category, reason, provenance: '用户原话：「' + words + '」（' + quote[2] + '）' };
+  }
+  return {
+    kind: 'invalid',
+    category,
+    detail: '出处不合规「' + provenanceText + '」（只接受「用户原话：「<非空原话>」（<YYYY-MM-DD>）」或「确认记录：<非空引用/路径>」）',
+  };
 }
 
 // 形状判据（纯函数）：返回 { problems, entries }。条目只认「顶层列表项 + 四字段缩进子行」——表格 /
@@ -2058,22 +2166,22 @@ export function knownIssuesSourceProblems(entries, reviewText, reviewScope) {
       }
       continue;
     }
-    const limitMatch = source.match(KI_KNOWN_LIMIT_SOURCE_RE);
-    if (limitMatch !== null) {
-      const category = limitMatch[1].replace(/[。.]+$/u, '');
-      if (!KI_KNOWN_LIMIT_CATEGORIES.includes(category)) {
-        problems.push('条目「' + entry.title + '」的来源「' + source + '」的已知限制类别不合规：「' + category
+    if (source.startsWith('已知限制')) {
+      const analysis = analyzeKnownLimitSource(source);
+      if (analysis.kind === 'invalid-category') {
+        problems.push('条目「' + entry.title + '」的来源「' + source + '」的已知限制类别不合规：「' + analysis.category
           + '」（类别 ∈ 范围外 / 平台限制 / 设计取舍 / 环境未覆盖 / 其他）');
         continue;
       }
-      const adjudicated = source.match(KI_KNOWN_LIMIT_ADJUDICATION_RE);
-      if (adjudicated === null || adjudicated[1].trim() === '') {
-        problems.push('条目「' + entry.title + '」的来源行缺「用户裁决：接受为已知限制 — <非空理由>」（类别写在来源行，不新增第五字段）');
+      if (analysis.kind === 'invalid') {
+        problems.push('条目「' + entry.title + '」的来源「' + source + '」' + analysis.detail);
+        continue;
       }
+      // pending / resolved：规范来源形态；待裁决项由 knownLimitPendingEntries 交给门禁分层处理。
       continue;
     }
     problems.push('条目「' + entry.title + '」的来源「' + source
-      + '」不是合法形态：REVIEW <id> · [转待办] / 已知限制 · <类别> / REVIEW <id> · [升级]');
+      + '」不是合法形态：REVIEW <id> · [转待办] / 已知限制 · <类别>（待用户裁决 | 用户裁决：接受为已知限制 — <非空理由>；出处：<出处>）/ REVIEW <id> · [升级]');
   }
   // 覆盖：REVIEW 的每个 [转待办] 必须出现在 KI——否则「REVIEW 已决议延期」的发现会随归档消失
   for (const finding of findings) {
@@ -2090,6 +2198,21 @@ export function knownIssuesSourceProblems(entries, reviewText, reviewScope) {
   return problems;
 }
 
+// 待裁决项收集（与来源判据共用 analyzeKnownLimitSource，不写第二份解析）：只收已知限制来源行的
+// 规范中间态，供预检列出与搬后复核（apply）阻断使用。
+function knownLimitPendingEntries(entries) {
+  const pending = [];
+  for (const entry of entries) {
+    const source = typeof entry.fields['来源'] === 'string' ? entry.fields['来源'].trim() : '';
+    if (source === '') continue;
+    const analysis = analyzeKnownLimitSource(source);
+    if (analysis.kind === 'pending') {
+      pending.push({ title: entry.title, category: analysis.category, source });
+    }
+  }
+  return pending;
+}
+
 // 合并判据（纯函数）：形状与来源分开返回——报文按类各自点名，恢复指引也因此能给出两条不同的
 // 下一步（改形状 / 对回 REVIEW），而不是一句含混的「不合规」。
 export function knownIssuesProblems({ text, reviewText, reviewScope }) {
@@ -2097,6 +2220,7 @@ export function knownIssuesProblems({ text, reviewText, reviewScope }) {
   return {
     shapeProblems: parsed.problems,
     sourceProblems: knownIssuesSourceProblems(parsed.entries, reviewText, reviewScope),
+    pendingEntries: knownLimitPendingEntries(parsed.entries),
     entries: parsed.entries,
   };
 }
@@ -2107,7 +2231,15 @@ export function knownIssuesProblems({ text, reviewText, reviewScope }) {
 // 恢复终点（recoveryEndpoint）同样由调用方给：预检失败时下一步仍是预检（--preflight）；搬目录后的
 // 出口复核失败时活动目录已不在，--preflight 会被预检拦住，只能改归档 KI 后重跑出口（--apply）。三类
 // BLOCKED 报文（缺 KI / 缺 REVIEW / 形状+来源）共用这一个终点参数——判据与点名内容不随终点变化。
-export async function runKnownIssuesGate({ changeDir, displayDir, nodeId, recoveryEndpoint = 'preflight' }) {
+// 阶段（stage）由调用方声明：preflight 只对仅含合法待裁决项的清单放行并列出待裁决项；apply（搬后复核）
+// 对仍待裁决的条目一律阻断。缺出处 / 非法来源形态在两个阶段都由来源判据直接阻断。
+export async function runKnownIssuesGate({
+  changeDir,
+  displayDir,
+  nodeId,
+  recoveryEndpoint = 'preflight',
+  stage = recoveryEndpoint === 'exit' ? 'apply' : 'preflight',
+}) {
   const recoveryFlag = recoveryEndpoint === 'exit' ? '--apply' : '--preflight';
   const knownIssuesLabel = displayDir + '/KNOWN-ISSUES.md';
   const reviewLabel = displayDir + '/REVIEW.md';
@@ -2146,8 +2278,22 @@ export async function runKnownIssuesGate({ changeDir, displayDir, nodeId, recove
       + '改好后重试 exit ' + nodeId + ' ' + recoveryFlag + '；发现写在旧形态「## 发现」段时无需模板即可读，不受本门影响');
     process.exit(1);
   }
-  const { shapeProblems, sourceProblems } = knownIssuesProblems({ text: knownIssuesText, reviewText, reviewScope: scope });
-  if (shapeProblems.length === 0 && sourceProblems.length === 0) return;
+  const { shapeProblems, sourceProblems, pendingEntries } = knownIssuesProblems({
+    text: knownIssuesText,
+    reviewText,
+    reviewScope: scope,
+  });
+  const pendingBlocked = stage === 'apply' && pendingEntries.length > 0;
+  if (shapeProblems.length === 0 && sourceProblems.length === 0 && !pendingBlocked) {
+    if (pendingEntries.length > 0) {
+      console.log('PENDING: KNOWN-ISSUES.md 含 ' + pendingEntries.length + ' 项「待用户裁决」已知限制'
+        + '（预检放行；搬目录前须逐条展示并由用户裁决、改写来源行后重跑 preflight，搬后 --apply 会阻断未裁决项）:');
+      for (const entry of pendingEntries) {
+        console.log('  - 条目「' + entry.title + '」：来源「' + entry.source + '」');
+      }
+    }
+    return;
+  }
   if (shapeProblems.length > 0) {
     console.error('BLOCKED: KNOWN-ISSUES.md 形状不合规（' + shapeProblems.length + ' 项）——' + knownIssuesLabel);
     for (const problem of shapeProblems) console.error('  - ' + problem);
@@ -2155,6 +2301,13 @@ export async function runKnownIssuesGate({ changeDir, displayDir, nodeId, recove
   if (sourceProblems.length > 0) {
     console.error('BLOCKED: KNOWN-ISSUES.md 来源不合规（' + sourceProblems.length + ' 项）——' + knownIssuesLabel + ' + ' + reviewLabel);
     for (const problem of sourceProblems) console.error('  - ' + problem);
+  }
+  if (pendingBlocked) {
+    console.error('BLOCKED: KNOWN-ISSUES.md 仍有 ' + pendingEntries.length
+      + ' 项「待用户裁决」已知限制——搬后复核（apply）要求待裁决清零: ' + knownIssuesLabel);
+    for (const entry of pendingEntries) {
+      console.error('  - 条目「' + entry.title + '」：来源「' + entry.source + '」');
+    }
   }
   const recovery = [];
   if (shapeProblems.length > 0) {
@@ -2164,9 +2317,17 @@ export async function runKnownIssuesGate({ changeDir, displayDir, nodeId, recove
   }
   if (sourceProblems.length > 0) {
     recovery.push('逐条对回 REVIEW.md 的前导 id 与处置：来源 ∈ REVIEW <id> · [转待办]（REVIEW 侧须有 [升级] 承接 + '
-      + '「用户裁决：接受延期」）/ 已知限制 · <类别>（来源行须含「用户裁决：接受为已知限制 — <理由>」，'
+      + '「用户裁决：接受延期」）/ 已知限制 · <类别>（只认「（待用户裁决）」或「（用户裁决：接受为已知限制 — <非空理由>；出处：<出处>）」'
+      + '两种规范形态，出处 ∈ 用户原话：「<非空原话>」（<YYYY-MM-DD>）| 确认记录：<非空引用/路径>；'
+      + '旧分隔符/括号外注解/同义字样一律拒绝；'
       + '类别 ∈ 范围外 / 平台限制 / 设计取舍 / 环境未覆盖 / 其他）/ REVIEW <id> · [升级]（REVIEW 侧须有 '
       + '「用户裁决：接受不修 — <理由>」）；REVIEW 的每个 [转待办] 都必须出现在遗留清单里');
+  }
+  if (pendingBlocked) {
+    recovery.push('补裁决：逐条向用户展示待裁决项并取得裁决后，把来源行改为规范形态'
+      + '「已知限制 · <类别>（用户裁决：接受为已知限制 — <非空理由>；出处：<出处>）」（出处只接受'
+      + '「用户原话：「<非空原话>」（<YYYY-MM-DD>）」或「确认记录：<非空引用/路径>」）；仍无用户裁决时'
+      + '只能改本 change 自己的归档 KI（搬后恢复路径），改好后重跑 exit ' + nodeId + ' --apply');
   }
   console.error('恢复: ' + recovery.join('；') + '；改好后重试 exit ' + nodeId + ' ' + recoveryFlag);
   process.exit(1);
@@ -2197,6 +2358,7 @@ export async function runKnownIssuesPreflightGate({ node, state }) {
     changeDir: path.join(runRoot, '.specs', state.activeChange),
     displayDir: '.specs/' + state.activeChange,
     nodeId: node.id,
+    stage: 'preflight',
   });
 }
 

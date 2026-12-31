@@ -19,11 +19,12 @@
 //
 // 判据（AC-4 ①~⑤ 与 F1）：
 //   目标 change 优先：claim.change > 会话根 state.activeChange（运行中才算；completed / 空 = 空闲）。
-//   根承载目标 ⇔ 该根 state.activeChange === 目标 且 status !== 'completed'。
+//   根承载目标 ⇔ 该根的根运行分类命中目标（rootLifecycleState：activeChange 去空白非空且
+//     未 completed）。空 activeChange 或 completed 算空闲（旧 state 缺 status 仍算 running）。
 //   判定根（running）：claim.root 优先（= 会话目标 change 的当前允许写根：阶段 1=树、阶段 2=主仓）；
 //     无 claim 时取证据里承载目标的根；否则取承载目标的会话根；都无 → 停。
 //   写入目标根 ≠ 允许写根 → 根外（OUTSIDE_CLAIM_ROOT / OUTSIDE_ROOT）。有 claim 时运行中拦；
-//     空闲不替守卫裁决（本模块只给 status / 分类 / foreignChangeRoots）。
+//     空闲不替守卫裁决（本模块只给 status 与写入判定）。
 //   文件目标向上找含 state 或平台安装面的最近根；相对路径按会话根（CC / Codex 主仓 Bash 的
 //     接受边界）。dsh `args.workdir` 先归一 `/d/...` → `D:/...`（实测：POSIX 形态直接 spawn ENOENT）。
 //   拿不到根 / claim 失效 / 状态读不出 / 同一目标在两个根 → fail-closed，错误码 + 可照抄恢复。
@@ -31,10 +32,10 @@
 // 返回值（调用方按 status / code 分派，不解析报文文本）：
 //   ok:false → { code, message, detail, recovery, commands, context }（直接 BLOCKED / 停）
 //   ok:true  → { status: 'running'|'idle', targetChange, root, rootSource, allowedRoot, allowedSource,
-//                claim, claimRootMatched, evidence[], writes[], verdict: 'inside'|'outside'|'unspecified',
-//                blocked, blockReason, foreignChangeRoots[], protocol, warnings[] }
-// 守卫用法：ok:false → 停；status:'idle' → 按既有空闲规则（只拦 state），foreignChangeRoots 供
-// CC 隔离区 carve-out；status:'running' → 用 root 读 state / 协议并算 targetRel，blocked → 根外拦截。
+//                claim, evidence[], writes[], verdict: 'inside'|'outside'|'unspecified',
+//                blocked, blockReason, protocol }
+// 守卫用法：ok:false → 停；status:'idle' → 按既有空闲规则（只拦 state）；
+// status:'running' → 用 root 读 state / 协议并算 targetRel，blocked → 根外拦截。
 // 注意：CC `.claude/worktrees/**` 下**无 state** 的隔离区按既有隔离区规则放行——本模块会把它
 // 报告为 rootKind='uninitialized' / rootMarker='install-surface'（而不是替守卫裁决），调用方须先判
 // 该前缀与无 state 再决定 blocked 是否生效；有 state 时按本模块的分类（activeChange 是否=目标）判。
@@ -42,6 +43,10 @@ import { existsSync, readFileSync, statSync } from 'fs';
 import path from 'path';
 import { workflowPathInside } from '../protocol-utils.mjs';
 import { RUNTIME_DIR, RUNTIME_STATE_FILE_NAME } from '../state-schema.mjs';
+import { isCaseInsensitivePlatform, rootLifecycleState, samePath } from './lifecycle-kernel.mjs';
+
+// 兼容导出：根比较的单一实现在 lifecycle-kernel，调用方仍可经本模块取 sameRootPath。
+export { samePath as sameRootPath };
 
 // ---------- 可测错误码与证据类型（稳定契约，不随报文措辞漂移） ----------
 export const CHANGE_ROOT_CODES = Object.freeze({
@@ -241,9 +246,10 @@ export function classifyRoot(root, { targetChange = null, probe = defaultProbe }
     };
   }
   const state = read.state;
-  const activeChange = isNonEmptyString(state.activeChange) ? state.activeChange.trim() : null;
-  const status = typeof state.status === 'string' ? state.status : null;
-  const running = activeChange !== null && status !== 'completed';
+  const lifecycle = rootLifecycleState(state);
+  const activeChange = lifecycle.activeChange;
+  const status = lifecycle.status;
+  const running = lifecycle.running;
   const carriesTarget = targetChange !== null && activeChange === targetChange && running;
   const rootKind = carriesTarget ? 'target' : running ? 'other-change' : 'idle';
   return { ok: true, root: resolvedRoot, marker, statePath: read.statePath, state, activeChange, status, running, carriesTarget, rootKind };
@@ -292,16 +298,6 @@ export function normalizeClaim(claim, { sessionRoot = null, now = Date.now(), os
   return { ok: true, claim: { change, root, phase, expiresAt } };
 }
 
-// 根比较（大小写折叠与守卫对同一文件对象的策略一致；路径归一由 path.resolve 承担）。
-export function sameRootPath(left, right, osPlatform = process.platform) {
-  if (!isNonEmptyString(left) || !isNonEmptyString(right)) return false;
-  const fold = (value) => {
-    const resolved = path.resolve(value);
-    return isCaseInsensitivePlatform(osPlatform) ? resolved.toLowerCase() : resolved;
-  };
-  return fold(left) === fold(right);
-}
-
 // ---------- 主入口 ----------
 export function resolveChangeRoot(options = {}) {
   const settings = normalizeSettings(options);
@@ -342,9 +338,6 @@ export function resolveChangeRoot(options = {}) {
     osPlatform: settings.osPlatform,
     probe: settings.probe,
   });
-  const claimRootMatched = claim !== null && decision.status === 'running' && writeResult.writes.length > 0
-    ? writeResult.writes.every((write) => write.insideAllowedRoot === true)
-    : null;
   const blockReason = writeResult.blocked
     ? buildBlockReason(writeResult.writes, decision, settings, claim, target)
     : null;
@@ -359,15 +352,12 @@ export function resolveChangeRoot(options = {}) {
     allowedRoot: decision.allowedRoot,
     allowedSource: decision.allowedSource,
     claim: claim === null ? null : { change: claim.change, root: claim.root, phase: claim.phase, expiresAt: claim.expiresAt },
-    claimRootMatched,
     evidence: evidence.entries,
     writes: writeResult.writes,
     verdict: writeResult.verdict,
     blocked: writeResult.blocked,
     blockReason,
-    foreignChangeRoots: collectForeignChangeRoots(evidence.entries, settings.osPlatform),
     protocol,
-    warnings: collectWarnings(settings, evidence.entries),
   };
 }
 
@@ -426,7 +416,7 @@ function determineTarget(settings, claim, session) {
   }
   if (settings.targetChange !== null) return { ok: true, change: settings.targetChange, source: 'explicit' };
   const classification = session.classification;
-  if (classification !== null && classification.activeChange !== null && classification.status !== 'completed') {
+  if (classification !== null && classification.running) {
     return { ok: true, change: classification.activeChange, source: 'session-root' };
   }
   return { ok: true, change: null, source: null };
@@ -453,12 +443,7 @@ function validateClaimRoot(settings, claim, targetChange, context) {
   // phase=tree 的 claim.root 必须就是目标 change 的根；它若是另一个运行中 change 的根，写入会按
   // 别人的节点白名单判（claim 冲突 → 停）。phase=handover 例外：阶段 2 的 claim.root 是主仓，
   // 主仓上跑着另一个 change 是正常形态，归属由 handover 锁 / 共享集裁决。
-  if (
-    claim.phase === 'tree'
-    && classification.activeChange !== null
-    && classification.activeChange !== targetChange
-    && classification.status !== 'completed'
-  ) {
+  if (claim.phase === 'tree' && classification.running && classification.activeChange !== targetChange) {
     return {
       ok: false,
       failure: failure(
@@ -478,8 +463,8 @@ function chooseRoot({ settings, claim, target, entries, claimRootClass, session,
   const sessionCarriesTarget = claim === null
     && target.change !== null
     && session.classification !== null
-    && session.classification.activeChange === target.change
-    && session.classification.status !== 'completed';
+    && session.classification.running
+    && session.classification.activeChange === target.change;
   const carryingRoots = uniqueRoots([
     ...entries.filter((entry) => entry.carriesTarget).map((entry) => entry.root),
     ...(claimRootClass.classification !== null && claimRootClass.classification.rootKind === 'target'
@@ -527,8 +512,8 @@ function chooseRoot({ settings, claim, target, entries, claimRootClass, session,
     allowedSource = 'evidence';
   } else if (
     session.classification !== null
+    && session.classification.running
     && session.classification.activeChange === target.change
-    && session.classification.status !== 'completed'
   ) {
     allowedRoot = settings.sessionRoot;
     allowedSource = 'session-root';
@@ -619,7 +604,7 @@ function evaluateWrites(entries, decision, osPlatform) {
     let insideAllowedRoot = null;
     let code = null;
     if (decision.status === 'running') {
-      insideAllowedRoot = entry.root !== null && sameRootPath(entry.root, decision.allowedRoot, osPlatform);
+      insideAllowedRoot = entry.root !== null && samePath(entry.root, decision.allowedRoot, osPlatform);
       if (!insideAllowedRoot) {
         code = decision.allowedSource === 'claim'
           ? CHANGE_ROOT_CODES.OUTSIDE_CLAIM_ROOT
@@ -658,29 +643,6 @@ function buildBlockReason(writes, decision, settings, claim, target) {
     recovery: recovery.text,
     commands: recovery.commands,
   };
-}
-
-function collectForeignChangeRoots(entries, osPlatform) {
-  const foreign = [];
-  for (const entry of entries) {
-    if (entry.rootKind !== 'other-change' || entry.root === null) continue;
-    if (foreign.some((item) => sameRootPath(item.root, entry.root, osPlatform))) continue;
-    foreign.push({ root: entry.root, change: entry.activeChange });
-  }
-  return foreign;
-}
-
-function collectWarnings(settings, entries) {
-  const warnings = [];
-  const workdirs = entries.filter((entry) => entry.kind === 'workdir');
-  if (
-    settings.sessionRoot !== null
-    && workdirs.some((entry) => !sameRootPath(entry.absolute, settings.sessionRoot, settings.osPlatform))
-  ) {
-    // 会话根 ≠ 工具 cwd 不是冲突，只是提示（AC-4 ⑤）：判定根按工具证据/claim 走，不按会话根猜。
-    warnings.push('session-root-differs-from-tool-cwd');
-  }
-  return warnings;
 }
 
 function buildContext(settings, extra = {}) {
@@ -835,7 +797,7 @@ function uniqueRoots(roots, osPlatform = process.platform) {
   const unique = [];
   for (const root of roots) {
     if (root === null || root === undefined) continue;
-    if (unique.some((item) => sameRootPath(item, root, osPlatform))) continue;
+    if (unique.some((item) => samePath(item, root, osPlatform))) continue;
     unique.push(root);
   }
   return unique;
@@ -847,8 +809,4 @@ function isNonEmptyString(value) {
 
 function statePathAt(root) {
   return path.join(root, RUNTIME_DIR, RUNTIME_STATE_FILE_NAME);
-}
-
-function isCaseInsensitivePlatform(platform) {
-  return platform === 'win32' || platform === 'darwin';
 }

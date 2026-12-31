@@ -24,7 +24,6 @@ import {
   resolveChangeRoot,
   resolveRootProtocol,
   rootMarkerAt,
-  sameRootPath,
 } from './lib/change-root.mjs';
 import {
   CLAIM_MARKER_USAGE,
@@ -43,6 +42,13 @@ import {
   touchHandoverLock,
   writeClaim,
 } from './lib/change-claim.mjs';
+// 生命周期判据（路径判等 / 守卫活跃-未知状态分类 / 平台大小写）单源在 lib/lifecycle-kernel.mjs：
+// 本文件只消费内核结论，不保留本地 samePath / 状态谓词副本。
+import {
+  classifyGuardWorkflowState,
+  isCaseInsensitivePlatform,
+  samePath,
+} from './lib/lifecycle-kernel.mjs';
 // 运行时路径常量（单一来源：state-schema.mjs）——本脚本每次工具调用都会执行，故此处只 import
 // 同包内的本地 ESM 模块（与已存在的 protocol-utils.mjs import 同型，实测无可感知开销）；
 // 禁止在本文件重新硬编码命名空间/文件名。
@@ -114,35 +120,159 @@ function stripTargetQuotes(raw) {
   return trimmed === '' ? '' : trimmed.replace(/^["']|["']$/g, '');
 }
 
-// PowerShell 字面量赋值的取值表（Codex 在 Windows 经 PowerShell 写文件，模型常先赋变量再引用：
-// `$probe = '…'` 后 `New-Item -Path $probe`）。只认语句级 `$name = '…'` / `$name = "…"`
-// （名字大小写不敏感；换行或未引用的 `;` 分隔语句）。同一变量多次赋不同字面量时收集全部候选值，
-// 而不是后赋值覆盖先赋值——PowerShell 按语句顺序取值，守卫只在命令级提取写目标、不按语句位置求值，
-// 只取最终值会让「先前写越权路径、随后重赋白名单路径」的整条命令被放行；保留全部候选并逐个检查
-// 写目标是 fail-closed（任何一次赋值可能越权都拦）。注释 / heredoc 正文 / 多行字符串里的同名行
-// 不是赋值（用命令结构扫描的 masked / ignoredText 视图排除）。值不是字面量（Join-Path / 表达式等）不猜。
+// PowerShell 字面量赋值与受限静态求值（Codex 在 Windows 经 PowerShell 写文件，模型常先赋变量再引用：
+// "$probe = '…'" 后 "New-Item -Path $probe"）。只做静态可证明的受限求值（不实现完整解释器）：
+//   · 语句级（换行或未引用的分号）单引号字面量（不插值）与无 $ / 反引号的双引号字面量；
+//   · 纯字面量 + 拼接（每段都是上述字面量）；
+//   · 全字面量 Join-Path（位置两参或 -Path/-ChildPath 命名参数，参数均为单个字面量或安全裸路径
+//     标量；裸逗号、@(...) 数组子表达式等数组形态一律拒绝——无法静态证明单目标即 fail-closed）。
+// 静态求值支持外层括号包裹的纯字面量拼接与全字面量 Join-Path（整段被括号包裹时剥一层再按同一受限语法求值）；
+// 其余非静态右侧表达式（变量、子表达式、其他括号表达式、+= 等复合赋值）一律记为未解析（poison），
+// 不放宽成猜测；同一变量多次赋不同静态值时收集全部候选值（PowerShell 按语句顺序取值，守卫只在
+// 命令级提取写目标、不按语句位置求值，只取最终值会让「先前写越权路径、随后重赋白名单路径」的整条
+// 命令被放行；保留全部候选并逐个检查写目标是 fail-closed）。注释 / heredoc 正文 / 多行字符串里的
+// 同名行不是赋值（用命令结构扫描的 masked / ignoredText 视图排除）。
+function readPowerShellLiteralAt(text, start) {
+  const quote = text[start];
+  if (quote !== "'" && quote !== '"') return null;
+  const end = text.indexOf(quote, start + 1);
+  if (end === -1) return null;
+  const value = text.slice(start + 1, end);
+  // 双引号在 PowerShell 里会插值 $ 变量/子表达式并解释反引号转义：值已不是字面量，不能当已知路径
+  // 展开（fail-closed：变量保持未解析，由写目标检查按原样拦）。单引号与无插值的双引号仍按字面量。
+  if (quote === '"' && (value.includes('$') || value.includes(String.fromCharCode(96)))) return null;
+  return { value, end: end + 1 };
+}
+
+function tokenizePowerShellText(text) {
+  const tokens = [];
+  let index = 0;
+  while (index < text.length) {
+    while (index < text.length && /\s/.test(text[index])) index += 1;
+    if (index >= text.length) break;
+    const quote = text[index];
+    if (quote === "'" || quote === '"') {
+      const literal = readPowerShellLiteralAt(text, index);
+      if (literal === null) return null;
+      tokens.push({ kind: 'literal', value: literal.value });
+      index = literal.end;
+      continue;
+    }
+    // 裸逗号是 PowerShell 的参数数组分隔符：Join-Path 参数呈数组形态即无法静态证明单目标，fail-closed。
+    if (text[index] === ',') return null;
+    let end = index;
+    while (end < text.length && !/\s/.test(text[end])) end += 1;
+    const raw = text.slice(index, end);
+    tokens.push(raw.startsWith('-') ? { kind: 'flag', value: raw } : { kind: 'word', value: raw });
+    index = end;
+  }
+  return tokens;
+}
+
+// 安全裸路径标量：拒绝空白、引号、$、反引号、括号、@、逗号（PowerShell 参数数组分隔符）、
+// 语句分隔符、拼接算符与类型 / 脚本块括号——无法证明是单个路径标量的裸参数不得当 Join-Path 参数。
+function isSafeBarePowerShellArgument(value) {
+  if (typeof value !== 'string' || value === '') return false;
+  return !/[\s$'"()@,;|&+{}\[\]<>]/.test(value) && !value.includes(String.fromCharCode(96));
+}
+
+function evaluatePowerShellJoinPath(rhs) {
+  const keyword = /^Join-Path(?:\s|$)/i.exec(rhs);
+  if (keyword === null) return null;
+  const tokens = tokenizePowerShellText(rhs.slice(keyword[0].length));
+  if (tokens === null || tokens.length === 0) return null;
+  let pathValue = null;
+  let childValue = null;
+  const readArgument = (token) => {
+    if (!token) return null;
+    if (token.kind === 'literal') return token.value;
+    if (token.kind === 'word' && isSafeBarePowerShellArgument(token.value)) return token.value;
+    return null;
+  };
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (token.kind === 'flag') {
+      const flag = /^-(Path|ChildPath)(?::(.*))?$/i.exec(token.value);
+      if (flag === null) return null;
+      let argumentToken;
+      if (flag[2] !== undefined && flag[2] !== '') {
+        const inlineTokens = tokenizePowerShellText(flag[2]);
+        if (inlineTokens === null || inlineTokens.length !== 1) return null;
+        argumentToken = inlineTokens[0];
+      } else {
+        index += 1;
+        if (index >= tokens.length) return null;
+        argumentToken = tokens[index];
+        if (argumentToken.kind === 'flag') return null;
+      }
+      const value = readArgument(argumentToken);
+      if (value === null) return null;
+      if (flag[1].toLowerCase() === 'path') {
+        if (pathValue !== null) return null;
+        pathValue = value;
+      } else {
+        if (childValue !== null) return null;
+        childValue = value;
+      }
+      continue;
+    }
+    const value = readArgument(token);
+    if (value === null) return null;
+    if (pathValue === null) pathValue = value;
+    else if (childValue === null) childValue = value;
+    else return null;
+  }
+  if (pathValue === null || childValue === null) return null;
+  // 子路径带根 / 盘符时 Join-Path 的宿主语义不可静态证明：按未解析处理（fail-closed）。
+  if (/^[A-Za-z]:/.test(childValue) || /^[\\/]/.test(childValue)) return null;
+  const left = pathValue.replace(/[\\/]+$/u, '');
+  const right = childValue.replace(/^[\\/]+/u, '');
+  // 根路径父参数（/ 或 \，以及盘符根）不是项目相对路径；空值同样无法静态证明单目标：
+  // 与子路径带根同理按未解析处理（fail-closed）。
+  if (left === '' || right === '' || /^[A-Za-z]:$/.test(left)) return null;
+  return left + '/' + right;
+}
+
+function evaluatePowerShellStaticValue(rhs) {
+  const trimmed = rhs.trim();
+  if (trimmed === '') return null;
+  // 外层括号：仅当整段被一对括号包裹时剥一层再按同一受限语法求值（不解析括号内任意表达式）。
+  if (trimmed.startsWith('(') && trimmed.endsWith(')')) {
+    return evaluatePowerShellStaticValue(trimmed.slice(1, -1));
+  }
+  if (/^Join-Path(?:\s|$)/i.test(trimmed)) return evaluatePowerShellJoinPath(trimmed);
+  let index = 0;
+  const pieces = [];
+  for (;;) {
+    while (index < trimmed.length && /\s/.test(trimmed[index])) index += 1;
+    const literal = readPowerShellLiteralAt(trimmed, index);
+    if (literal === null) return null;
+    pieces.push(literal.value);
+    index = literal.end;
+    while (index < trimmed.length && /\s/.test(trimmed[index])) index += 1;
+    if (index >= trimmed.length) break;
+    if (trimmed[index] !== '+') return null;
+    index += 1;
+  }
+  return pieces.join('');
+}
+
 function collectPowerShellAssignments(command, masked, ignoredText) {
   const assignments = new Map();
   const recordStatement = (statement) => {
     const line = statement.trim();
-    // 任何对简单变量的赋值都先认领变量；不能解析成安全字面量的赋值一律记为未解析（poison），
-    // 不能因为「没匹配字面量正则」就跳过——否则 `$p = $other` 之类会保留更早的字面量候选。
-    const assignment = /^\$([A-Za-z_][A-Za-z0-9_]*)\s*(?:[+\-*/%])?=\s*([\s\S]*)$/.exec(line);
+    // 任何对简单变量的赋值都先认领变量；不能解析成静态字面量的赋值一律记为未解析（poison），
+    // 不能因为「没匹配字面量」就跳过——否则 "$p = $other" 之类会保留更早的字面量候选。
+    const assignment = /^\$([A-Za-z_][A-Za-z0-9_]*)\s*([+\-*/%]?=)\s*([\s\S]*)$/.exec(line);
     if (!assignment) return;
     const name = assignment[1].toLowerCase();
-    const rhs = assignment[2].trim();
-    const match = /^(?:'([^']*)'|"([^"]*)")\s*;?$/.exec(rhs);
-    if (!match) { assignments.set(name, null); return; }
-    const singleQuoted = match[1] !== undefined;
-    const value = singleQuoted ? match[1] : match[2];
-    if (value === '') { assignments.set(name, null); return; }
-    // 双引号在 PowerShell 里会插值 $ 变量/子表达式并解释反引号转义：值已不是字面量，不能当已知路径
-    // 展开（fail-closed：变量保持未解析，由写目标检查按原样拦）。同一变量一旦出现这类赋值，此前收集的
-    // 字面量候选全部作废（记为未解析、后续字面量赋值也不再放开），不能回退到旧值。单引号与无插值的双引号仍按字面量。
-    if (!singleQuoted && /[$`]/.test(value)) {
-      assignments.set(name, null);
-      return;
-    }
+    // 复合赋值（+= 等）依赖旧值，不是静态字面量赋值：先认领并 poison，不能当普通重赋值收集。
+    if (assignment[2] !== '=') { assignments.set(name, null); return; }
+    const rhs = assignment[3].trim();
+    const value = evaluatePowerShellStaticValue(rhs);
+    if (value === null || value === '') { assignments.set(name, null); return; }
+    // 同一变量一旦出现不可静态解析的赋值，此前收集的候选全部作废（记为未解析、后续赋值也不再放开），
+    // 不能回退到旧值。
     if (assignments.get(name) === null) return;
     const values = assignments.get(name);
     if (values === undefined) assignments.set(name, [value]);
@@ -168,30 +298,76 @@ function collectPowerShellAssignments(command, masked, ignoredText) {
   return assignments;
 }
 
-// 写目标 token 的 PowerShell 变量展开：只展开同一命令里赋过字面量值的变量；单引号字符串在
-// PowerShell 中不展开（保持原样），带冒号的 `$env:X` 一类引用不误匹配。同一变量有多个候选值时
-// 返回全部展开结果（调用方逐个作为写目标检查，fail-closed）；无展开则原样返回单元素数组。
-function expandPowerShellVariables(raw, assignments) {
-  if (assignments.size === 0 || typeof raw !== 'string') return [raw];
-  const trimmed = raw.trim();
-  if (trimmed.startsWith("'") && trimmed.endsWith("'")) return [raw];
-  const variableRe = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*)(?![:A-Za-z0-9_]))/g;
-  let match;
-  while ((match = variableRe.exec(raw)) !== null) {
-    const values = assignments.get((match[1] ?? match[2]).toLowerCase());
-    if (values === undefined || values === null) continue;
-    const prefix = raw.slice(0, match.index);
-    const suffix = raw.slice(match.index + match[0].length);
-    const results = [];
-    for (const value of values) {
-      for (const expandedSuffix of expandPowerShellVariables(suffix, assignments)) {
-        const candidate = prefix + value + expandedSuffix;
-        if (!results.includes(candidate)) results.push(candidate);
-      }
-    }
-    return results;
+// 取写目标候选（单一实现）：返回 { value, unresolved } 数组。value 已按 stripTargetQuotes 归一
+// （与既有写目标同形）；unresolved 表示该候选无法静态证明为单个已解析字面量路径，调用方必须
+// fail-closed 拦截（即使其文本前缀落在白名单内）。
+// 区分来源而不是在归一后按字符复查：单引号字面量、无插值双引号、受限静态求值成功的纯字面量
+// 拼接 / 全字面量 Join-Path，以及由字面量赋值变量展开得到的值都是已解析字面量——值里含 $
+// 或反引号只是普通文件名，不再按未解析语法误拦；未解析变量、双引号插值、$() / @( 与未求值
+// 括号表达式保持 unresolved。
+function expandPowerShellTargetCandidates(raw, assignments) {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (trimmed === '') return [];
+  // 括号内联表达式先经受限制静态求值（全字面量 Join-Path / 纯字面量拼接）；求值失败时按未解析拦截。
+  if (trimmed.startsWith('(') && trimmed.endsWith(')')) {
+    const evaluated = evaluatePowerShellStaticValue(trimmed);
+    if (evaluated !== null && evaluated !== '') return [{ value: evaluated, unresolved: false }];
+    return [{ value: stripTargetQuotes(raw), unresolved: true }];
   }
-  return [raw];
+  // 引号开头：完整单个字面量才是已解析（单引号不插值、无 $/反引号的双引号是字面量）；
+  // 双引号插值 / 反引号转义或引号内杂有额外内容一律未解析。
+  if (trimmed.startsWith("'") || trimmed.startsWith('"')) {
+    const literal = readPowerShellLiteralAt(trimmed, 0);
+    if (literal !== null && literal.end === trimmed.length) {
+      return [{ value: literal.value, unresolved: false }];
+    }
+    return [{ value: stripTargetQuotes(raw), unresolved: true }];
+  }
+  return expandPowerShellVariablesDetailed(raw, assignments)
+    .map(({ value, unresolved }) => ({ value: stripTargetQuotes(value), unresolved }));
+}
+
+// 未加引号模板的残留语法判据：唯一调用点在 expandPowerShellVariablesDetailed——遮蔽已知变量占位后
+// 才对模板调用。残留仍含 $（未解析变量引用、$env:X、$(...) / $((...))）、反引号或 token 开头的 ( / @(
+// 即 fail-closed；已成功静态求值的字面量值（可含 $ / 反引号）由候选来源标为 resolved、不经本检查。
+// 括号内联表达式先在 expandPowerShellTargetCandidates 经受限制静态求值（全字面量 Join-Path / 纯字面量
+// 拼接），求值失败才按 unresolved 进入拦截出口。
+function hasUnresolvedPowerShellTargetSyntax(target) {
+  if (typeof target !== 'string') return false;
+  return /[$]/.test(target) || target.includes(String.fromCharCode(96)) || /@\(/.test(target) || /^\s*[(@]/.test(target);
+}
+
+// 未加引号写目标的变量展开：只展开同一命令里赋过字面量值的变量；任何未赋值 / 被 poison 的
+// 简单变量、带冒号的 $env:X 引用或非普通变量的 $ 都保持未解析（fail-closed）。返回
+// { value, unresolved } 候选数组：unresolved 只看原始模板里变量占位之外的残留语法，替换进来的
+// 字面量值内容（可能含 $ / 反引号）是数据，不算未解析。同一变量多候选值时返回全部结果。
+function expandPowerShellVariablesDetailed(raw, assignments) {
+  if (typeof raw !== 'string') return [{ value: '', unresolved: true }];
+  const variableRe = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*)(?![:A-Za-z0-9_]))/g;
+  let failed = false;
+  const masked = raw.replace(variableRe, (_full, braceName, plainName) => {
+    const values = assignments.get((braceName ?? plainName).toLowerCase());
+    if (values === undefined || values === null) failed = true;
+    return 'x';
+  });
+  if (failed) return [{ value: raw, unresolved: true }];
+  const templateUnresolved = hasUnresolvedPowerShellTargetSyntax(masked);
+  const results = [];
+  const expand = (text, acc) => {
+    variableRe.lastIndex = 0;
+    const match = variableRe.exec(text);
+    if (match === null) {
+      const candidate = acc + text;
+      if (!results.includes(candidate)) results.push(candidate);
+      return;
+    }
+    const before = text.slice(0, match.index);
+    const values = assignments.get((match[1] ?? match[2]).toLowerCase());
+    const after = text.slice(match.index + match[0].length);
+    for (const value of values) expand(after, acc + before + value);
+  };
+  expand(raw, '');
+  return results.map((value) => ({ value, unresolved: templateUnresolved }));
 }
 
 // 注释起点（词首 `#`）：行首，或前一字符是空白 / `; | & (`——`foo#bar` 里的不是注释。
@@ -411,6 +587,8 @@ function unquotedSegmentEnd(command, masked, from) {
 // 正文，下游命令的参数会被读成写入目标而误拦。
 // 未闭合形态按「正文到命令末尾」处理：产出与否取决于正文里是否真有补丁摘要行，最坏是多产出一个目标
 // （偏拦截方向），不会漏掉补丁真正要写的文件。
+// 定界符被引号包裹（<<'X' / <<"X"）时正文不做 shell 展开；裸定界符（<<X）会做参数与命令替换，
+// 调用方不能把其中的摘要行当字面路径信任。
 function applyPatchHeredocs(command) {
   const bodies = [];
   const startRe = /^(?:[^;&|<>]*[;&|]+[ \t]*)?[ \t]*apply_patch\b[^;&|<>]*<<(-?)[ \t]*("[^"]*"|'[^']*'|[^\s;&|<>]+)/i;
@@ -429,7 +607,8 @@ function applyPatchHeredocs(command) {
         break;
       }
     }
-    bodies.push(lines.slice(index + 1, bodyEnd).join('\n'));
+    const quotedDelimiter = /^["']/.test(start[2]);
+    bodies.push({ body: lines.slice(index + 1, bodyEnd).join('\n'), quotedDelimiter });
     index = bodyEnd; // 正文不再参与起始扫描（同一段正文不会被解析两次）
   }
   return bodies;
@@ -455,7 +634,7 @@ function destinationCommandEntries(command, masked, starts) {
     const afterName = command[nameEnd];
     if (afterName !== undefined && !/\s/.test(afterName)) continue; // 命令名后须接空白(`cpio` 不是 `cp`)
     const segment = command.slice(nameEnd, unquotedSegmentEnd(command, masked, nameEnd));
-    const named = /-(?:Destination|Dest)(?::|\s)+("[^"]*"|'[^']*'|[^\s;|&]+)/i.exec(segment);
+    const named = /-(?:Destination|Dest)(?::|\s)+(\((?:"[^"]*"|'[^']*'|[^()])*\)|"[^"]*"|'[^']*'|[^\s;|&]+)/i.exec(segment);
     const targetDir = /(?:^|[\s;&|])(?:--target-directory|-t)(?:\s*=\s*|\s+)("[^"]*"|'[^']*'|[^\s;|&]+)/i.exec(segment);
     // Copy-Item 的 -Path / -LiteralPath 是源（写入目标提取的路径型模式刻意排除 Copy-Item）：
     // 取值可能是逗号分隔的数组，引号内逗号不拆；未加引号的取值按逗号拆成多个源。
@@ -466,7 +645,7 @@ function destinationCommandEntries(command, masked, starts) {
         namedSources = /^["']/u.test(pathParam[1]) ? [pathParam[1]] : pathParam[1].split(',');
       }
     }
-    const tokens = segment.match(/"[^"]*"|'[^']*'|[^\s]+/g) || [];
+    const tokens = segment.match(/\((?:"[^"]*"|'[^']*'|[^()])*\)|"[^"]*"|'[^']*'|[^\s]+/g) || [];
     const positionals = [];
     let skipValue = false;
     for (const token of tokens) {
@@ -495,16 +674,26 @@ function destinationCommandEntries(command, masked, starts) {
   return entries;
 }
 
-function codexWriteTargetsFromCommand(command) {
+// 写目标候选提取：返回 { target, unresolved } 数组（去重；同目标的任一候选未解析即保持未解析，
+// fail-closed）。codexWriteTargetsFromCommand 是其字符串视图，供只需目标文本的调用方使用。
+function codexWriteTargetCandidatesFromCommand(command) {
   if (typeof command !== 'string' || command.trim() === '') return [];
   const targets = [];
   let assignments = new Map();
+  const addCandidate = (target, unresolved) => {
+    const existing = targets.find((candidate) => candidate.target === target);
+    if (existing !== undefined) {
+      if (unresolved) existing.unresolved = true;
+      return;
+    }
+    targets.push({ target, unresolved: Boolean(unresolved) });
+  };
   // 目标归一化(剥引号 / 过滤空值与空设备 / 去重)——下方各模式共用,防多处口径漂移
   const addTarget = (raw) => {
-    // 先展开同命令内的 PowerShell 字面量变量（多候选逐个检查，fail-closed），再走既有归一
-    // （变量目标与字面量目标同流判）。
-    for (const expanded of expandPowerShellVariables(raw, assignments)) {
-      const t = stripTargetQuotes(expanded); // 去空白 / 剥引号（单一实现见 stripTargetQuotes）
+    // 先求值括号包裹的静态字面量表达式 / 展开同命令内的 PowerShell 字面量变量（多候选逐个检查，
+    // fail-closed），再走既有归一（变量目标与字面量目标同流判）。
+    for (const candidate of expandPowerShellTargetCandidates(raw, assignments)) {
+      const t = candidate.value;
       if (!t) continue;
       // 空设备不是写入目标，但"是设备"取决于执行它的 shell：
       //   - `nul` 只在 Windows 是空设备（大小写不敏感）；POSIX shell 上 `>nul` 会真的
@@ -515,8 +704,18 @@ function codexWriteTargetsFromCommand(command) {
       const lower = t.toLowerCase();
       const isDevice =
         lower === '/dev/null' || (lower === 'nul' && process.platform === 'win32');
-      if (!isDevice && !targets.includes(t)) targets.push(t); // 去重
+      if (!isDevice) addCandidate(t, candidate.unresolved);
     }
+  };
+  // 字面路径目标（引用定界符的 apply_patch 摘要行）：不是 PowerShell 表达式，不做变量展开/未解析判定；
+  // 仅做与其它目标相同的引号剥离、空设备过滤与去重。
+  const addLiteralTarget = (raw) => {
+    const t = stripTargetQuotes(raw);
+    if (!t) return;
+    const lower = t.toLowerCase();
+    const isDevice =
+      lower === '/dev/null' || (lower === 'nul' && process.platform === 'win32');
+    if (!isDevice) addCandidate(t, false);
   };
   // 重定向符是否落在引号 / 注释 / heredoc 正文里，由**同一份**命令结构扫描回答：下方目的地型命令
   // 复用这次扫描的 masked/starts——只算一次，不复制扫描逻辑。掩码必须早于重定向规则：候选文本由该
@@ -541,7 +740,7 @@ function codexWriteTargetsFromCommand(command) {
     // 路径型的 -Path 就是写入目标;**Copy-Item/Move-Item 不在此列**——它们的 -Path 是**源**路径
     // (见下方目的地型模式):把源取成目标正是本函数曾经的取向错误——写入目标从不被检查,
     // 源路径反而被误拦(只读命令也拦)。
-    /(?:Set-Content|Add-Content|New-Item|Out-File|Remove-Item|Set-Item|Export-Csv)[^;|&]*?-(?:Path|LiteralPath|FilePath)\s+("[^"]*"|'[^']*'|[^\s;|&]+)/gi,
+    /(?:Set-Content|Add-Content|New-Item|Out-File|Remove-Item|Set-Item|Export-Csv)[^;|&]*?-(?:Path|LiteralPath|FilePath)\s+(\((?:"[^"]*"|'[^']*'|[^()])*\)|"[^"]*"|'[^']*'|[^\s;|&]+)/gi,
     redirectRe,
   ];
   for (const re of patterns) {
@@ -584,6 +783,20 @@ function codexWriteTargetsFromCommand(command) {
           }
         }
       }
+      if (re !== redirectRe) {
+        // PowerShell 参数数组：路径型 cmdlet 的 -Path 以逗号分隔多个目标时，正则只会捕获
+        // 前一项（如 (Join-Path '.specs' 'ok'),src/evil.md），或把多个裸目标捕成一个含逗号
+        // token（如 .specs/a,..\outside）。两者都无法静态证明为单个目标，按未解析
+        // fail-closed 拦截，避免只检查第一项/把数组当字面路径。
+        const rawArg = m[1];
+        const next = command.slice(m.index + m[0].length);
+        const quotedArg = rawArg.startsWith('"') || rawArg.startsWith("'");
+        const parenthesizedArg = rawArg.startsWith('(') && rawArg.endsWith(')');
+        if (/^\s*,/.test(next) || (!quotedArg && !parenthesizedArg && rawArg.includes(','))) {
+          addCandidate(stripTargetQuotes(rawArg), true);
+          continue;
+        }
+      }
       addTarget(m[1]);
     }
   }
@@ -619,29 +832,38 @@ function codexWriteTargetsFromCommand(command) {
   }
   // .NET File API:写 API 的目标参数按语义区分——WriteAll*/AppendAll*/Delete 目标 = 第一参数;
   // Copy(source, destination) / Move(source, destination) 目标 = 第二参数(第一参数是源路径,守卫应检查写入目标)
-  const apiRe = /\[System\.IO\.File\]::(WriteAllText|WriteAllBytes|AppendAllText|WriteAllLines|Copy|Move|Delete)\s*\(\s*("[^"]*"|'[^']*'|[^,\s)]+)(?:\s*,\s*("[^"]*"|'[^']*'|[^,\s)]+))?/gi;
+  const apiRe = /\[System\.IO\.File\]::(WriteAllText|WriteAllBytes|AppendAllText|WriteAllLines|Copy|Move|Delete)\s*\(\s*(\((?:"[^"]*"|'[^']*'|[^(),])*\)|"[^"]*"|'[^']*'|[^,\s)]+)(?:\s*,\s*(\((?:"[^"]*"|'[^']*'|[^(),])*\)|"[^"]*"|'[^']*'|[^,\s)]+))?/gi;
   let m;
   while ((m = apiRe.exec(command)) !== null) {
     const isCopyMove = m[1] === 'Copy' || m[1] === 'Move';
     const rawTarget = (isCopyMove ? m[3] : m[2]) || '';
-    for (const expanded of expandPowerShellVariables(rawTarget, assignments)) {
-      const t = expanded.trim().replace(/^["']|["']$/g, '');
-      if (t && t !== 'NUL' && t !== '/dev/null' && !targets.includes(t)) targets.push(t);
+    for (const candidate of expandPowerShellTargetCandidates(rawTarget, assignments)) {
+      const t = candidate.value;
+      if (t && t !== 'NUL' && t !== '/dev/null') addCandidate(t, candidate.unresolved);
     }
   }
   // apply_patch heredoc 的补丁摘要行（见上方 applyPatchHeredocs）：`*** Update File: <p>` /
   // `*** Add File: <p>` / `*** Delete File: <p>` / `*** Move to: <p>` 各带一个写入目标，
   // 抽取后与其余形态**同流**——本函数的返回值既是白名单判定的输入，也是最小保护集判定的输入
   // （调用方共用），故此处不新增第二份判定；路径归一与同一性比较沿用既有 resolveWriteTarget 与
-  // protocol-utils 的包含性判据。值经既有 addTarget 归一（剥引号 / 过滤空设备 / 去重）。
+  // protocol-utils 的包含性判据。带引号定界符（<<'PATCH' / <<"PATCH"）抑制 shell 展开，摘要行按
+  // 字面路径处理；裸定界符（<<PATCH）仍会做 shell 变量/命令替换，继续按 PowerShell 目标检查
+  // （$ / 反引号 / $(...) 等未解析形态 fail-closed，避免摘出其中的逃逸目标）。
   const patchHeaderRe = /^\*\*\*\s+(?:Update File|Add File|Delete File|Move to):\s*(.+?)\s*$/;
-  for (const body of applyPatchHeredocs(command)) {
+  for (const { body, quotedDelimiter } of applyPatchHeredocs(command)) {
     for (const rawLine of body.split('\n')) {
       const header = patchHeaderRe.exec(rawLine.replace(/\r$/, ''));
-      if (header) addTarget(header[1]);
+      if (!header) continue;
+      if (quotedDelimiter) addLiteralTarget(header[1]);
+      else addTarget(header[1]);
     }
   }
   return targets;
+}
+
+function codexWriteTargetsFromCommand(command) {
+  return codexWriteTargetCandidatesFromCommand(command)
+    .map((candidate) => candidate.target);
 }
 
 // 目录型目的地会展开出「<目录>/<源文件名>」这类**有效文件目标**的命令（KI 门专用）：移动与拷贝同
@@ -666,8 +888,8 @@ async function effectiveFileTargetsFromCommand(command) {
     if (!DIRECTORY_DESTINATION_COMMANDS.has(entry.name)) continue;
     const destinationRaw = entry.namedTarget ?? entry.targetDirectory
       ?? (entry.positionals.length > 0 ? entry.positionals[entry.positionals.length - 1] : '');
-    const destinationCandidates = expandPowerShellVariables(destinationRaw, assignments)
-      .map((token) => stripTargetQuotes(token))
+    const destinationCandidates = expandPowerShellTargetCandidates(destinationRaw, assignments)
+      .map((candidate) => candidate.value)
       .filter((token) => token !== '');
     if (destinationCandidates.length === 0) continue;
     const explicitDirectory = entry.namedTarget !== null || entry.targetDirectory !== null;
@@ -677,7 +899,7 @@ async function effectiveFileTargetsFromCommand(command) {
       ? [...entry.namedSources, ...entry.positionals]
       : [...entry.namedSources, ...entry.positionals.slice(0, -1)];
     const sourceCandidates = sourceTokens
-      .flatMap((token) => expandPowerShellVariables(token, assignments).map((value) => stripTargetQuotes(value)))
+      .flatMap((token) => expandPowerShellTargetCandidates(token, assignments).map((candidate) => candidate.value))
       .filter((token) => token !== '');
     for (const destination of destinationCandidates) {
       const sources = sourceCandidates.filter((token) => token !== destination);
@@ -809,7 +1031,8 @@ async function agentWorktreeWriteStaysIsolated(targetRel) {
 // 取值唯一来源 = state-schema.mjs 的 RUNTIME_STATE_PATH（项目根相对的 POSIX 路径）。
 // 本文件不再硬编码该路径——命名空间/文件名变更只改 state-schema.mjs 一处。
 const STATE_FILE_REL = RUNTIME_STATE_PATH;
-const CASE_INSENSITIVE_FS = process.platform === 'win32' || process.platform === 'darwin';
+// 平台大小写判据单源在 lifecycle-kernel（与内核路径归一 / 协议包含性同口径）。
+const CASE_INSENSITIVE_FS = isCaseInsensitivePlatform();
 function blockedStateFileTarget(targetRel) {
   return CASE_INSENSITIVE_FS
     ? targetRel.toLowerCase() === STATE_FILE_REL
@@ -1296,18 +1519,11 @@ async function establishGuardRootForIdentity(hookInput) {
 // ① 机器状态文件（判据 = 上方 blockedStateFileTarget，取值来源 state-schema.mjs 的
 //    RUNTIME_STATE_PATH）；② 本次运行**实际生效**的协议文件（取值来源 = 上方 protocol-utils
 //    resolveProtocol 的解析结果——本文件不另造第二份协议路径口径）。
-// 同一性判定复用 protocol-utils 既有受保护路径判据 workflowPathInside（互含 ⇒ 同一路径）：
-// 路径归一/相对化只此一份，本文件不新增第二份路径判据。大小写敏感性与状态文件判据
-// 同口径（共用 CASE_INSENSITIVE_FS 策略常量；win32 的 path.relative 本身已按小写比较）。
-function isSameWorkflowPath(left, right) {
-  const fold = (value) => (CASE_INSENSITIVE_FS ? value.toLowerCase() : value);
-  const a = fold(path.resolve(left));
-  const b = fold(path.resolve(right));
-  return workflowPathInside(a, b) && workflowPathInside(b, a);
-}
-
+// 协议文件路径同一性直接消费 lifecycle-kernel 的 samePath（realpath 优先 + 词法回退，含
+// 8.3 / 符号链接 / 平台大小写归一），本文件不保留私有 samePath 副本；物理文件对象同一性仍由
+// 下方 isSameProtectedFileObject 的 protocol-utils 判据兜底。
 function blockedProtocolFileTarget(absoluteTarget) {
-  return isSameWorkflowPath(protocolPath, absoluteTarget);
+  return samePath(protocolPath, absoluteTarget);
 }
 
 // 保护集的**物理**同一性判定（词法判定的别名闭合）：8.3 短路径 / 符号链接 / junction / 硬链接
@@ -1353,6 +1569,22 @@ function blockUnsafeWriteTarget(rawTarget, reason, label = '写入') {
   );
 }
 
+// 未解析目标的统一拦截出口：写目标仍未解析（未解析变量/子表达式，或无法静态证明为单个路径标量的数组 /
+// 裸逗号参数）时 fail-closed（即使词法前缀看似落在允许范围内），并给可照抄的改用字面量恢复指引；
+// 报文保留既有「不在当前节点 ... 允许范围 / 允许范围:」形态以兼容既有断言与执行者习惯。
+function blockUnresolvedPowerShellTarget(rawTarget, node, effectiveWhitelist) {
+  const scope = effectiveWhitelist === null
+    ? '请在协议 writeWhitelist 中为节点 "' + node + '" 声明允许的路径前缀'
+    : '允许范围: ' + effectiveWhitelist.join(', ');
+  hookBlock(
+    'BLOCKED: 命令写入 "' + rawTarget + '" 不在当前节点 "' + node + '" 允许范围'
+      + '（写目标仍含未解析变量/子表达式，或参数为无法静态证明的数组/裸逗号形态，按 fail-closed 拦截）',
+    '恢复: 改用字面量路径——把写目标改为字面量路径（例: Set-Content -Path ".specs/<文件>"；'
+      + '支持单引号/无插值双引号字面量赋值、纯字面量 + 拼接与全字面量 Join-Path；'
+      + 'Join-Path 参数只接受单个字面量或安全裸路径标量，裸逗号与 @(...) 等数组形态一律拒绝）；' + scope,
+  );
+}
+
 // ── known-issue 纪律：KI 相位门 ───────────────────────────────────────────────────────────
 // 协调者写 KNOWN-ISSUES.md 的相位判据（**单一实现**：file_path 与 Bash 两条通道各调用一次——
 // 同一路径不因所选工具而异）。位置在身份短路之后、相位白名单之前：KI 门是**白名单之前的独立
@@ -1363,7 +1595,7 @@ function blockUnsafeWriteTarget(rawTarget, reason, label = '写入') {
 //      遗留项本不该被放行）。
 // 判据：
 //   · 物理目标 basename = KNOWN-ISSUES.md（win32/darwin 归一为小写比较；其它平台按原样）；
-//   · 空闲（无 state / 无 activeChange / status === completed）→ 放行；
+//   · 空闲（无 state / 无 activeChange / status 为 completed）→ 放行；
 //   · 非 archive 相位 → 拒（任何路径：docs、worktree 隔离区、项目根外同判）；
 //   · archive 相位 → 只放行父目录 = activeChange，或严格形如 `<YYYY-MM-DD>-<activeChange>` 的
 //     归档目录（不做后缀匹配——别的 change 的目录不能因为以 `-<activeChange>` 结尾就被认作本 change 的）。
@@ -1636,7 +1868,7 @@ function blockWorktreeChangeRoot(worktree, target) {
 async function agentWorktreeChangeState(root, targetRel) {
   const absolute = path.resolve(root, targetRel);
   const found = findRootFromPath(path.dirname(absolute));
-  if (found === null || sameRootPath(found.root, root)) return { hasState: false };
+  if (found === null || samePath(found.root, root)) return { hasState: false };
   const read = await rootStateRead(found.root);
   if (!read.present) return { hasState: false, root: found.root };
   if (!read.readable) return { hasState: true, readable: false, root: found.root, detail: read.detail };
@@ -2024,7 +2256,9 @@ async function main() {
   const currentNode = phaseState ? phaseState.currentNode : null;
   const executionMode = phaseState ? (phaseState.executionMode ?? 'subagent') : 'subagent';
   const activeChange = phaseState ? (phaseState.activeChange ?? null) : null;
-  const workflowStatus = phaseState ? (phaseState.status ?? null) : null;
+  // 活跃/未知状态判定单源在 lifecycle-kernel（空 activeChange 优先 idle、缺 status 算 running、
+  // completed 判完成、其它 status 判 unknown 由末端 fail-closed 拦截）。
+  const phaseWorkflowState = classifyGuardWorkflowState(phaseState);
 
   // 白名单声明化：协议 writeWhitelist 优先（节点 id → 路径前缀数组），未声明时静默回退缺省表（fail-closed）
   // execute 收窄规则对缺省/声明表同样生效（subagent → ['.specs/'] 协调者；direct → 声明/缺省值）
@@ -2036,7 +2270,7 @@ async function main() {
     node: typeof currentNode === 'string' && currentNode !== '' ? currentNode : null,
     activeChange:
       typeof activeChange === 'string' && activeChange.trim() !== '' ? activeChange.trim() : null,
-    completed: workflowStatus === 'completed',
+    completed: phaseWorkflowState === 'completed',
     allowedPrefixes: PHASE_WRITE_WHITELIST[currentNode] ?? null,
   };
 
@@ -2057,7 +2291,7 @@ async function main() {
   // CC 侧 settings.local.json 的 matcher 含 Bash(协调者禁令物理化——Bash 写源码同样被拦截)
   if (hookInput && typeof hookInput === 'object' && hookInput.tool_name === 'Bash') {
     const command = hookInput.tool_input && typeof hookInput.tool_input === 'object' ? hookInput.tool_input.command : null;
-    const writeTargets = codexWriteTargetsFromCommand(command);
+    const writeTargets = codexWriteTargetCandidatesFromCommand(command);
     // 空闲态（无 state / 无 activeChange / completed）按既有语义零拦截，只保留一条例外：
     // **状态文件**恒拦——否则删掉 state 文件就能重建 executionMode=direct 的状态造成持久降级。
     // 协议文件、链接/硬链拒绝、隔离区放行与白名单仍只在活跃流程生效（用户裁决 2026-11-09）。
@@ -2068,7 +2302,8 @@ async function main() {
       for (const effectiveTarget of await effectiveFileTargetsFromCommand(command)) {
         await enforceKnownIssuesPhaseGate(await resolveWriteTarget(effectiveTarget), knownIssuesPhase);
       }
-      for (const t of writeTargets) {
+      for (const candidate of writeTargets) {
+        const t = candidate.target;
         const resolvedTarget = await resolveWriteTarget(t);
         const targetRel = resolvedTarget ? resolvedTarget.targetRel : null;
         // 状态文件的两条判据并列（路径 + 物理身份）：硬链接是同一文件的第二个名字，路径前缀
@@ -2082,6 +2317,14 @@ async function main() {
         // 空闲（无 state / 无 activeChange / completed）：只剩 state 文件一条拦截，其余与
         // 既有 (no active workflow) 同语义——放行（用户裁决：空闲态零拦截）。
         if (!currentNode) continue;
+        // 写目标仍未解析（未解析变量/子表达式，或数组/裸逗号参数）：在隔离区/交接/白名单早退之前
+        // 一律 fail-closed 拦截，即使词法前缀看似在白名单内（如 .specs/$p）；恢复指引要求改用可静态
+        // 解析的字面量路径。是否未解析由候选展开按来源标记（字面量值里合法的 $ / 反引号不在此列）。
+        if (candidate.unresolved) {
+          const unresolvedWhitelist = PHASE_WRITE_WHITELIST[currentNode];
+          const unresolvedEffective = unresolvedWhitelist || (declared ? null : ['.specs/']);
+          blockUnresolvedPowerShellTarget(t, currentNode, unresolvedEffective);
+        }
         // 协议文件只在流程运行中拦（空闲态放行）；两通道同判——同一个文件用 Bash 写
         //（printf > / Remove-Item）不得比 file_path 更宽（「同一路径不因所选工具而异」）。
         if (
@@ -2239,21 +2482,22 @@ async function main() {
     }
     throw error;
   }
-  //  判定语义——
-  // ① 无 activeChange（无论 status；与"无 state 文件"同语义，覆盖旧 state 归档后）→ 放行
+  //  判定语义（单源 = lifecycle-kernel.classifyGuardWorkflowState）——
+  // ① idle：无 activeChange（无论 status；与"无 state 文件"同语义，覆盖旧 state 归档后）→ 放行
   // ② running（含旧 state 无 status 但有 activeChange，fail-closed 向后兼容）→ 白名单校验
-  // ③ completed（归档后）→ 放行；其他 → 拦截
-  if (!state.activeChange) {
+  // ③ completed（归档后）→ 放行；unknown（未知 status / 非对象 state）→ 拦截（fail-closed）
+  const workflowState = classifyGuardWorkflowState(state);
+  if (workflowState === 'idle') {
     hookOk('(no active workflow)');
     return;
   }
-  const running = state.status === 'running' || state.status === undefined;
-  if (!running) {
-    if (state.status === 'completed') {
-      hookOk('(workflow completed)');
-      return;
-    }
-    throw new Error('workflow is not running; current status is ' + String(state.status));
+  if (workflowState === 'completed') {
+    hookOk('(workflow completed)');
+    return;
+  }
+  if (workflowState === 'unknown') {
+    throw new Error('workflow is not running; current status is '
+      + String(state && typeof state === 'object' ? state.status : state));
   }
   const current = state.currentNode ?? nextNode(protocol, state)?.id ?? null;
   if (!current || !nodes.some((node) => node.id === current)) {

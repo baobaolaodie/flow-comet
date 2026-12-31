@@ -11,8 +11,8 @@ import path from 'path';
 import os from 'os';
 import { execFileSync, spawnSync } from 'child_process';
 import { pathToFileURL } from 'url';
-import { assertExit, assertNotOut, assertOut, assertTrue, baseState, copyTreePortable, runHook, runState, writeFile, writeState } from '../lib/test-helpers.mjs';
-import { SCRIPTS_DIR, collectTreeFiles, resolvePackageContext, K14_COPY_DETAIL, copyDistributionOutcome, assertDistributionOutcomeContract, readBridgeSourceVersion, stampBridgeLoader, assertInstalledCopyBridgeVersionSemantics, seedForeignFlowKit, isManagedHookCommand, hasProjectRootRef, assertManagedHookEntry, collectManagedHookCommands, CHANGE_ID, gitInit, DISTRIBUTION_MARKERS, applyDistributionSurface } from '../lib/system-fixtures.mjs';
+import { assertExit, assertNotOut, assertOut, assertTrue, baseState, runHook, runState, writeFile, writeState } from '../lib/test-helpers.mjs';
+import { SCRIPTS_DIR, collectTreeFiles, resolvePackageContext, K14_COPY_DETAIL, copyDistributionOutcome, assertDistributionOutcomeContract, readBridgeSourceVersion, stampBridgeLoader, assertInstalledCopyBridgeVersionSemantics, seedForeignFlowKit, isManagedHookCommand, hasProjectRootRef, assertManagedHookEntry, collectManagedHookCommands, CHANGE_ID, gitInit, DISTRIBUTION_MARKERS, applyDistributionSurface, writeFakePackageCarrier, writeGitEpermPreload, forcedGitEnv, preloadNodeOptions } from '../lib/system-fixtures.mjs';
 
 const RAW_ENTRIES = [
   // ---------- K. 安装器 ----------
@@ -51,28 +51,15 @@ const RAW_ENTRIES = [
       // 该解析值是单一来源——`--version` 输出它，`init` 写进目标项目的版本标识也是它，
       // 故此处断言它即覆盖两条路径。修复前实测：输出宿主 tag（9.9.9），且 init 把它写进项目。
       const host = path.join(dir, 'trust-host');
-      const pkg = path.join(host, 'node_modules', 'flow-comet');
-      fs.mkdirSync(path.join(pkg, '.flow-comet', 'skills', 'flow-comet'), { recursive: true });
       // 假包载体**按真实包形态落位**：scripts/ 面照 `package.json` 的 `files` 白名单搬运
-      // （目录级条目递归），不照仓库 scripts/ 目录整搬。载体比真实包更宽时，「模块掉出白名单」
-      // 这类缺口在载体里不会 ERR_MODULE_NOT_FOUND——包内直跑照样成功，断言静默失明。
-      const manifest = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
-      const packedScripts = (manifest.files || []).filter((e) => typeof e === 'string' && e.startsWith('scripts/'));
-      if (packedScripts.length === 0) {
-        throw new Error('package.json 的 files 白名单未声明任何 scripts/ 条目（包内直跑无从构造）');
+      // （目录级条目递归），不照仓库 scripts/ 目录整搬；技能包只铺安装器静态需要的叶模块
+      // （lib/git-capture.mjs）与版本标记，不再复制整棵技能树——若安装器链又牵连引擎模块图，
+      // 包内直跑会在加载期 ERR_MODULE_NOT_FOUND 当场暴露。
+      const { pkg, skillFiles: carriedSkillFiles } = writeFakePackageCarrier(host, { repoRoot });
+      const expectedCarriedSkills = ['flow-comet/INSTALLED_VERSION', 'flow-comet/scripts/lib/git-capture.mjs'];
+      if (JSON.stringify(carriedSkillFiles) !== JSON.stringify(expectedCarriedSkills)) {
+        throw new Error('假包载体应只铺安装器所需叶模块与版本标记（不得复制整棵技能树）：' + JSON.stringify(carriedSkillFiles));
       }
-      for (const rel of packedScripts) {
-        const from = path.join(repoRoot, ...rel.split('/'));
-        const to = path.join(pkg, ...rel.split('/'));
-        if (!fs.existsSync(from)) throw new Error('files 白名单声明的路径不在场: ' + rel);
-        fs.mkdirSync(path.dirname(to), { recursive: true });
-        if (fs.statSync(from).isDirectory()) copyTreePortable(from, to);
-        else fs.copyFileSync(from, to);
-      }
-      // 随包技能树（files 白名单含 .flow-comet/skills 整棵）——安装器静态 import 技能包共享模块
-      // （git 捕获 / 状态上下文），载体缺技能树会在模块加载期 ERR_MODULE_NOT_FOUND
-      copyTreePortable(path.join(repoRoot, '.flow-comet', 'skills'), path.join(pkg, '.flow-comet', 'skills'));
-      fs.copyFileSync(srcVersionFile, path.join(pkg, '.flow-comet', 'skills', 'flow-comet', 'INSTALLED_VERSION'));
       execFileSync('git', ['init', '-q'], { cwd: host, stdio: 'ignore' });
       execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: host, stdio: 'ignore' });
       execFileSync('git', ['tag', 'v9.9.9'], { cwd: host, stdio: 'ignore' });
@@ -93,32 +80,13 @@ const RAW_ENTRIES = [
       execFileSync('git', ['init', '-q'], { cwd: pkg, stdio: 'ignore' });
       execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: pkg, stdio: 'ignore' });
       execFileSync('git', ['tag', 'v7.7.7'], { cwd: pkg, stdio: 'ignore' });
-      const forcedPreload = path.join(dir, 'version-eperm-preload.cjs');
-      fs.writeFileSync(forcedPreload, [
-        "const cp = require('child_process');",
-        "const path = require('path');",
-        "const originalExecFileSync = cp.execFileSync;",
-        "cp.execFileSync = function (file) {",
-        "  if (path.basename(String(file)).toLowerCase().replace(/\\.exe$/, '') === 'git') {",
-        "    const error = new Error('spawnSync git EPERM（测试预载模拟受限沙箱管道 stdio 拒绝）');",
-        "    error.code = 'EPERM';",
-        "    error.errno = -4048;",
-        "    throw error;",
-        "  }",
-        "  return originalExecFileSync.apply(this, arguments);",
-        "};",
-        '',
-      ].join('\n'), 'utf8');
+      const forcedPreload = writeGitEpermPreload(dir);
       // 规范路径来自 git：Windows 临时目录短名（8.3）与 git 输出的长路径可能不同，
       // 直接用短名调用会让仓库根比较误判。
       const canonicalPkg = path.normalize(execFileSync('git', ['-C', pkg, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim());
       const forcedVersion = spawnSync(process.execPath, [path.join(canonicalPkg, 'scripts', 'prepare-env.mjs'), '--version'], {
         cwd: canonicalPkg, encoding: 'utf8', timeout: 60000,
-        env: {
-          ...process.env,
-          FLOW_COMET_GIT_FORCE_EPERM: '1',
-          NODE_OPTIONS: '--require ' + JSON.stringify(forcedPreload.split('\\').join('/')),
-        },
+        env: { ...process.env, ...forcedGitEnv(forcedPreload) },
       });
       if (forcedVersion.status !== 0) throw new Error('受限沙箱下 --version 应退 0，实际 ' + forcedVersion.status + '\n' + forcedVersion.stderr);
       const forcedPrinted = String(forcedVersion.stdout || '').trim();
@@ -273,6 +241,95 @@ const RAW_ENTRIES = [
       assertExit(copyOk, 0);
       const copyOkParsed = JSON.parse(copyOk.output.trim());
       if (copyOkParsed.decision === 'block') throw new Error('codex File.Copy 合法目标不应 block');
+      // ⑩ PowerShell ③ 静态求值 / fail-closed / 恢复矩阵（Codex 通道 JSON 输出同判）：
+      //    · 保留基线语句级字面量赋值/重赋值多候选；
+      //    · 安全字面量拼接与全字面量 Join-Path 静态求值放行白名单目标、拦越权目标；
+      //    · 仍含未解析变量/子表达式的写目标（含词法前缀看似白名单内的 .specs/$p）一律
+      //      fail-closed：decision:"block" + 可照抄的改用字面量恢复指引。
+      const psSpecsDir = '.specs/' + CHANGE_ID;
+      const codexPs = (command) => runHook(['before_tool', '--platform', 'codex'], dir, {
+        tool_name: 'Bash',
+        tool_input: { command },
+        session_id: 'sess-k3-ps',
+      });
+      const expectCodexPsAllowed = (label, command) => {
+        const res = codexPs(command);
+        assertExit(res, 0);
+        let parsed;
+        try {
+          parsed = JSON.parse(res.output.trim());
+        } catch {
+          throw new Error(label + '：codex 输出不是合法 JSON: ' + JSON.stringify(res.output));
+        }
+        if (parsed.decision === 'block') throw new Error(label + '：期望放行，实际 block: ' + JSON.stringify(parsed));
+      };
+      const expectCodexPsBlocked = (label, command, target, requireRecovery = false) => {
+        const res = codexPs(command);
+        assertExit(res, 0);
+        let parsed;
+        try {
+          parsed = JSON.parse(res.output.trim());
+        } catch {
+          throw new Error(label + '：codex 输出不是合法 JSON: ' + JSON.stringify(res.output));
+        }
+        if (parsed.decision !== 'block') throw new Error(label + '：期望 decision:"block"，实际: ' + JSON.stringify(parsed));
+        const reason = String(parsed.reason || '');
+        if (target !== null && !reason.includes(target)) {
+          throw new Error(label + '：拦截理由未点名写目标 ' + target + '：' + reason);
+        }
+        if (requireRecovery) {
+          for (const keyword of ['恢复:', '字面量']) {
+            if (!reason.includes(keyword)) throw new Error(label + '：拦截理由缺恢复指引关键词 ' + keyword + '：' + reason);
+          }
+        }
+        return reason;
+      };
+      expectCodexPsAllowed('PS 字面量赋值（多候选）', [
+        "$p = '" + psSpecsDir + "/codex-lit-a.md'",
+        "$p = '" + psSpecsDir + "/codex-lit-b.md'",
+        'Set-Content -Path $p -Value x',
+      ].join('\n'));
+      expectCodexPsAllowed('PS 字面量拼接静态求值', "$p = '.specs/' + '" + CHANGE_ID + "/codex-concat.md'; Set-Content -Path $p -Value x");
+      expectCodexPsAllowed('PS 全字面量 Join-Path 位置参数', "$p = Join-Path '.specs' '" + CHANGE_ID + "/codex-join.md'; Set-Content -Path $p -Value x");
+      expectCodexPsAllowed('PS 全字面量 Join-Path 命名参数', "$p = Join-Path -Path '" + psSpecsDir + "' -ChildPath 'codex-join-named.md'; Set-Content -Path $p -Value x");
+      expectCodexPsAllowed('PS 普通字面量命令', "Set-Content -Path '" + psSpecsDir + "/codex-direct.md' -Value x");
+      expectCodexPsAllowed('PS 内联全字面量 Join-Path 静态求值', "Set-Content -Path (Join-Path '.specs' '" + CHANGE_ID + "/codex-inline-join.md') -Value x");
+      expectCodexPsAllowed('PS 内联字面量拼接静态求值', "Set-Content -Path ('.specs/' + '" + CHANGE_ID + "/codex-inline-concat.md') -Value x");
+      // 已解析的字面量含 $ / 反引号只是普通文件名：单引号 / 静态拼接 / Join-Path / 字面量赋值后放行。
+      const psTick = String.fromCharCode(96);
+      expectCodexPsAllowed('PS 单引号字面量含 $ 不误拦', "Set-Content -Path '" + psSpecsDir + "/codex-lit-$p.md' -Value x");
+      expectCodexPsAllowed('PS 单引号字面量含反引号不误拦', "Set-Content -Path '" + psSpecsDir + "/codex-lit" + psTick + "tick.md' -Value x");
+      expectCodexPsAllowed('PS 字面量赋值变量含 $ 放行', "$lit = '" + psSpecsDir + "/codex-var-$p.md'; Set-Content -Path $lit -Value x");
+      expectCodexPsAllowed('PS 纯字面量拼接含 $ 放行', "$p = '.specs/' + '" + CHANGE_ID + "/codex-concat-$p.md'; Set-Content -Path $p -Value x");
+      expectCodexPsAllowed('PS 全字面量 Join-Path 含反引号放行', "$p = Join-Path '.specs' '" + CHANGE_ID + "/codex-join" + psTick + "tick.md'; Set-Content -Path $p -Value x");
+      expectCodexPsAllowed('PS 内联全字面量 Join-Path 含 $ 放行', "Set-Content -Path (Join-Path '.specs' '" + CHANGE_ID + "/codex-inline-$p.md') -Value x");
+      const concatEvilReason = expectCodexPsBlocked('PS 拼接越权目标', "$p = 'src/' + 'codex-concat-evil.mjs'; Set-Content -Path $p -Value x", 'src/codex-concat-evil.mjs');
+      if (!concatEvilReason.includes('允许范围: .specs/')) throw new Error('PS 拼接越权拦截理由应保留既有允许范围报文: ' + concatEvilReason);
+      const joinEvilReason = expectCodexPsBlocked('PS Join-Path 越权目标', "$p = Join-Path 'src' 'codex-join-evil.mjs'; Set-Content -Path $p -Value x", 'src/codex-join-evil.mjs');
+      if (!joinEvilReason.includes('允许范围: .specs/')) throw new Error('PS Join-Path 越权拦截理由应保留既有允许范围报文: ' + joinEvilReason);
+      const unresolvedPrefixReason = expectCodexPsBlocked('PS 未解析变量目标 .specs/$p', 'Set-Content -Path .specs/$p -Value x', '.specs/$p', true);
+      if (!unresolvedPrefixReason.includes('允许范围: .specs/')) throw new Error('PS 未解析目标拦截理由应保留既有允许范围报文: ' + unresolvedPrefixReason);
+      expectCodexPsBlocked('PS 非字面量重赋值后未解析 .specs/$p', "$other = 'evil.md'; $p = $other; Set-Content -Path .specs/$p -Value x", '.specs/$p', true);
+      expectCodexPsBlocked('PS 拼接含变量未解析', "$suffix = 'x.md'; $p = '.specs/' + $suffix; Set-Content -Path $p -Value x", '$p', true);
+      expectCodexPsBlocked('PS Join-Path 含变量未解析', "$name = 'x.md'; $p = Join-Path '.specs' $name; Set-Content -Path $p -Value x", '$p', true);
+      expectCodexPsBlocked('PS 双引号插值目标 .specs/$p', 'Set-Content -Path ".specs/$p" -Value x', '.specs/$p', true);
+      expectCodexPsBlocked('PS 双引号插值变量已知仍拦截', "$p = '" + psSpecsDir + "/codex-known.md'; Set-Content -Path \"$p\" -Value x", '$p', true);
+      expectCodexPsBlocked('PS 带冒号环境变量目标', 'Set-Content -Path .specs/$env:TEMP/x.md -Value x', '.specs/$env:TEMP/x.md', true);
+      expectCodexPsBlocked('PS 子表达式目标', 'Set-Content -Path ".specs/$(Get-Date -Format yyyy).md" -Value x', '.specs/$(Get-Date -Format yyyy).md', true);
+      expectCodexPsBlocked('PS 内联表达式含未解析变量', "Set-Content -Path (Join-Path '.specs' $p) -Value x", "(Join-Path '.specs' $p)", true);
+      const commaJoinReason = expectCodexPsBlocked('PS Join-Path 裸逗号数组参数', 'Set-Content -Path (Join-Path -Path .specs/a,..\\outside -ChildPath pwn) -Value x', '(Join-Path -Path .specs/a,..\\outside -ChildPath pwn)', true);
+      if (!commaJoinReason.includes('允许范围: .specs/')) throw new Error('PS Join-Path 裸逗号拦截理由应保留既有允许范围报文: ' + commaJoinReason);
+      expectCodexPsBlocked('PS Join-Path 赋值裸逗号数组参数', '$p = Join-Path -Path .specs/a,..\\outside -ChildPath pwn; Set-Content -Path $p -Value x', '$p', true);
+      expectCodexPsBlocked('PS Join-Path 数组子表达式参数', "Set-Content -Path (Join-Path -Path @('.specs/" + CHANGE_ID + "') -ChildPath x) -Value x", null, true);
+      expectCodexPsBlocked('PS Join-Path 赋值数组子表达式参数', "$p = Join-Path -Path @('.specs/" + CHANGE_ID + "') -ChildPath x; Set-Content -Path $p -Value x", '$p', true);
+      expectCodexPsBlocked('PS Join-Path 逗号分隔字面量参数', "Set-Content -Path (Join-Path '.specs' 'a','b') -Value x", "(Join-Path '.specs' 'a','b')", true);
+      expectCodexPsBlocked('PS Join-Path 根路径父参数', "Set-Content -Path (Join-Path '/' '" + psSpecsDir + "/codex-root.md') -Value x", "(Join-Path '/' '" + psSpecsDir + "/codex-root.md')", true);
+      expectCodexPsBlocked('PS Join-Path 反斜杠根父参数', "Set-Content -Path (Join-Path '" + String.fromCharCode(92) + "' '" + psSpecsDir + "/codex-root.md') -Value x", "(Join-Path '" + String.fromCharCode(92) + "' '" + psSpecsDir + "/codex-root.md')", true);
+      expectCodexPsBlocked('PS 路径裸逗号数组参数', 'Set-Content -Path .specs/a,..\\outside -Value x', '.specs/a,..\\outside', true);
+      expectCodexPsBlocked('PS 路径内联表达式后逗号数组', "Set-Content -Path (Join-Path '.specs' '" + CHANGE_ID + "/ok.md'),src/evil.mjs -Value x", "(Join-Path '.specs' '" + CHANGE_ID + "/ok.md')", true);
+      // 目的地型命令同样消费静态求值结果：Join-Path 目标在白名单内放行、越权拦。
+      expectCodexPsAllowed('PS 目的地型 Join-Path 白名单', "$dst = Join-Path '.specs' '" + CHANGE_ID + "/codex-dest.md'; Copy-Item '.specs/" + CHANGE_ID + "/codex-lit-a.md' -Destination $dst");
+      expectCodexPsBlocked('PS 目的地型 Join-Path 越权', "$dst = Join-Path 'src' 'codex-dest-evil.mjs'; Copy-Item '.specs/" + CHANGE_ID + "/codex-lit-a.md' -Destination $dst", 'src/codex-dest-evil.mjs');
     },
   },
 
@@ -1736,7 +1793,139 @@ const RAW_ENTRIES = [
       if (spaceUp.length !== 1 || spaceUp[0] !== quotedSpaceCmd) {
         throw new Error('含空格项目根旧无引号托管条目应被识别替换为 1 条带引号条目: ' + JSON.stringify(spaceUp));
       }
-      console.log('  hook 注入形态无关断言(basename+项目根引用特征)+ 新旧幂等升级 ✓');
+      // ⑦ 含单引号的项目根/守卫路径：安装产物托管命令仍被 basename 识别 →
+      //    重复安装幂等（恰 1 条）；无空白环境下还验证旧无引号绝对形态被识别并替换为带引号形态；
+      //    真实 Codex hook 执行下 PowerShell 静态求值放行与未解析目标 fail-closed 同判。
+      const qTarget = path.join(dir, "k13'quote");
+      const qHasWhitespace = /\s/.test(qTarget);
+      fs.mkdirSync(qTarget, { recursive: true });
+      const qGuardPath = path.join(qTarget, '.agents', 'skills', 'flow-comet', 'scripts', 'comet-hook-guard.mjs');
+      const qQuotedCmd = `node "${qGuardPath}" before_tool --platform codex`;
+      const runQuoteInstall = () => spawnSync(process.execPath, [installer, '--target', qTarget, '--platform', 'codex'], { cwd: repoRoot, encoding: 'utf8', timeout: 120000 });
+      const qInstall1 = runQuoteInstall();
+      if (qInstall1.status !== 0) throw new Error('codex 单引号路径安装失败: ' + (qInstall1.stderr || JSON.stringify(qInstall1.output)));
+      const qHooksPath = path.join(qTarget, '.codex', 'hooks.json');
+      const qManaged1 = collectManagedHookCommands(JSON.parse(fs.readFileSync(qHooksPath, 'utf8')));
+      if (qManaged1.length !== 1 || qManaged1[0] !== qQuotedCmd) {
+        throw new Error('单引号项目根安装后应恰有 1 条带引号托管条目: ' + JSON.stringify(qManaged1) + '，期望 ' + JSON.stringify(qQuotedCmd));
+      }
+      // 重复安装：现有命令含单引号（双引号包裹）→ 仍须被 isManagedHookCommand 识别，不得产生重复条目。
+      const qInstall2 = runQuoteInstall();
+      if (qInstall2.status !== 0) throw new Error('codex 单引号路径重复安装失败: ' + (qInstall2.stderr || JSON.stringify(qInstall2.output)));
+      const qManaged2 = collectManagedHookCommands(JSON.parse(fs.readFileSync(qHooksPath, 'utf8')));
+      if (qManaged2.length !== 1 || qManaged2[0] !== qQuotedCmd) {
+        throw new Error('单引号项目根重复安装应保持 1 条托管条目（幂等）: ' + JSON.stringify(qManaged2));
+      }
+      // 旧无引号绝对形态（路径仍含单引号）：识别并替换为带引号形态，不产生重复条目；
+      // 同时放入用户自有 hook（含单引号路径但非托管脚本 basename）作反例：不得被误删/误替换。
+      const qHooks = JSON.parse(fs.readFileSync(qHooksPath, 'utf8'));
+      const qUserHookCmd = "node \"./tools/user's-hook/custom.mjs\"";
+      qHooks.hooks.PreToolUse.push({ matcher: 'Write', hooks: [{ type: 'command', command: qUserHookCmd }] });
+      const qOldUnquotedCmd = `node ${qGuardPath} before_tool --platform codex`;
+      for (const g of qHooks.hooks.PreToolUse) {
+        for (const h of (Array.isArray(g.hooks) ? g.hooks : [])) {
+          // 继承的临时根含空白时，未加引号绝对路径在 shell 语义下本身不成立，跳过该旧形态替换子断言；
+          // 仍验证重装幂等与用户 hook 保留（无空白环境继续完整覆盖旧形态替换）。
+          if (!qHasWhitespace && isManagedHookCommand(h.command)) h.command = qOldUnquotedCmd;
+        }
+      }
+      fs.writeFileSync(qHooksPath, JSON.stringify(qHooks, null, 2) + '\n', 'utf8');
+      const qInstall3 = runQuoteInstall();
+      if (qInstall3.status !== 0) throw new Error('codex 单引号路径旧条目升级失败: ' + (qInstall3.stderr || JSON.stringify(qInstall3.output)));
+      const qHooksAfter = JSON.parse(fs.readFileSync(qHooksPath, 'utf8'));
+      const qManaged3 = collectManagedHookCommands(qHooksAfter);
+      if (qManaged3.length !== 1 || qManaged3[0] !== qQuotedCmd) {
+        throw new Error('单引号项目根旧无引号托管条目应被识别替换为 1 条带引号条目: ' + JSON.stringify(qManaged3));
+      }
+      const qUserHookPreserved = (Array.isArray(qHooksAfter.hooks?.PreToolUse) ? qHooksAfter.hooks.PreToolUse : [])
+        .some((g) => (Array.isArray(g.hooks) ? g.hooks : []).some((h) => h.command === qUserHookCmd));
+      if (!qUserHookPreserved) {
+        throw new Error('单引号路径重装误删/误改用户自有 hook 条目: ' + JSON.stringify(qHooksAfter));
+      }
+      // 真实执行：cwd = 单引号项目根，经宿主 shell（Windows cmd.exe /C，POSIX sh -c）跑托管命令；
+      // 载荷走 Codex PreToolUse JSON（stdin 管道），清掉 FLOW_COMET_*/CLAUDE_PROJECT_DIR 让根按载荷 cwd 锚定。
+      writeState(qTarget, { ...baseState('review'), status: 'running' });
+      const qHookEnv = { ...process.env };
+      for (const key of ['FLOW_COMET_RUN_ROOT', 'FLOW_COMET_PROTOCOL', 'FLOW_COMET_SESSION_ROOT', 'FLOW_COMET_SESSION_ID', 'FLOW_COMET_AGENT_DEPTH', 'FLOW_COMET_AGENT_DEPTH_SOURCE', 'CLAUDE_PROJECT_DIR']) {
+        delete qHookEnv[key];
+      }
+      const runQuoteHook = (command) => {
+        const payload = {
+          session_id: 'sess-k13-quote',
+          cwd: qTarget,
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Bash',
+          tool_input: { command },
+        };
+        return spawnSync(
+          isWindows ? (process.env.ComSpec || 'cmd.exe') : '/bin/sh',
+          isWindows ? ['/C', qManaged3[0]] : ['-c', qManaged3[0]],
+          {
+            cwd: qTarget,
+            input: JSON.stringify(payload),
+            encoding: 'utf8',
+            timeout: 60000,
+            env: qHookEnv,
+            ...(isWindows ? { windowsVerbatimArguments: true } : {}),
+          }
+        );
+      };
+      const qAllowedExec = runQuoteHook("$p = Join-Path '.specs' '" + CHANGE_ID + "/quote-join.md'; Set-Content -Path $p -Value x");
+      const qAllowedErr = String(qAllowedExec.stderr || '');
+      if (qAllowedExec.status !== 0 || /Cannot find module/.test(qAllowedErr)) {
+        throw new Error('单引号项目根 Codex 托管命令执行失败: ' + qManaged3[0] + ' —— ' + qAllowedErr.split('\n').slice(0, 3).join(' | '));
+      }
+      let qAllowedDecision;
+      try {
+        qAllowedDecision = JSON.parse(String(qAllowedExec.stdout || '').trim());
+      } catch {
+        throw new Error('单引号项目根 Codex 托管命令输出不是合法 JSON: ' + JSON.stringify(String(qAllowedExec.stdout || '')) + ' stderr=' + qAllowedErr);
+      }
+      if (qAllowedDecision.decision === 'block') {
+        throw new Error('单引号项目根 Codex PowerShell 静态 Join-Path 白名单目标应放行: ' + JSON.stringify(qAllowedDecision));
+      }
+      const qBlockedExec = runQuoteHook('Set-Content -Path .specs/$p -Value x');
+      const qBlockedErr = String(qBlockedExec.stderr || '');
+      if (qBlockedExec.status !== 0 || /Cannot find module/.test(qBlockedErr)) {
+        throw new Error('单引号项目根 Codex 托管命令(拦截态)执行失败: ' + qManaged3[0] + ' —— ' + qBlockedErr.split('\n').slice(0, 3).join(' | '));
+      }
+      let qBlockedDecision;
+      try {
+        qBlockedDecision = JSON.parse(String(qBlockedExec.stdout || '').trim());
+      } catch {
+        throw new Error('单引号项目根 Codex 托管命令(拦截态)输出不是合法 JSON: ' + JSON.stringify(String(qBlockedExec.stdout || '')) + ' stderr=' + qBlockedErr);
+      }
+      if (qBlockedDecision.decision !== 'block') {
+        throw new Error('单引号项目根 Codex PowerShell 未解析目标 .specs/$p 应 fail-closed block: ' + JSON.stringify(qBlockedDecision));
+      }
+      for (const keyword of ['恢复:', '字面量']) {
+        if (!String(qBlockedDecision.reason || '').includes(keyword)) {
+          throw new Error('单引号项目根 Codex PowerShell 未解析目标拦截理由缺 ' + keyword + ': ' + JSON.stringify(qBlockedDecision));
+        }
+      }
+      // claude-code 侧旧绝对路径命令（含单引号守卫路径、双引号包裹）同样被识别替换且幂等。
+      const qCcTarget = path.join(dir, "k13'quote-cc");
+      fs.mkdirSync(qCcTarget, { recursive: true });
+      const runQuoteCcInstall = () => spawnSync(process.execPath, [installer, '--target', qCcTarget, '--platform', 'claude-code'], { cwd: repoRoot, encoding: 'utf8', timeout: 120000 });
+      const qCcInstall1 = runQuoteCcInstall();
+      if (qCcInstall1.status !== 0) throw new Error('claude-code 单引号路径安装失败: ' + (qCcInstall1.stderr || JSON.stringify(qCcInstall1.output)));
+      const qCcSettingsPath = path.join(qCcTarget, '.claude', 'settings.local.json');
+      const qCcSettings = JSON.parse(fs.readFileSync(qCcSettingsPath, 'utf8'));
+      const qCcGuardPath = path.join(qCcTarget, '.claude', 'skills', 'flow-comet', 'scripts', 'comet-hook-guard.mjs');
+      for (const g of qCcSettings.hooks.PreToolUse) {
+        for (const h of (Array.isArray(g.hooks) ? g.hooks : [])) {
+          if (isManagedHookCommand(h.command)) h.command = `node "${qCcGuardPath}" before_tool`;
+        }
+      }
+      fs.writeFileSync(qCcSettingsPath, JSON.stringify(qCcSettings, null, 2) + '\n', 'utf8');
+      const qCcInstall2 = runQuoteCcInstall();
+      if (qCcInstall2.status !== 0) throw new Error('claude-code 单引号路径升级重装失败: ' + (qCcInstall2.stderr || JSON.stringify(qCcInstall2.output)));
+      const qCcAfter = collectManagedHookCommands(JSON.parse(fs.readFileSync(qCcSettingsPath, 'utf8')));
+      if (qCcAfter.length !== 1 || qCcAfter[0] === `node "${qCcGuardPath}" before_tool`) {
+        throw new Error('claude-code 单引号旧绝对路径命令应被识别替换为 1 条新托管条目: ' + JSON.stringify(qCcAfter));
+      }
+      assertManagedHookEntry(qCcAfter[0], 'claude-code 单引号路径升级后托管命令');
+      console.log('  hook 注入形态无关断言(basename+项目根引用特征)+ 新旧幂等升级 + 单引号路径幂等/替换/真实执行 ✓');
     },
   },
 
@@ -2108,77 +2297,11 @@ const RAW_ENTRIES = [
         throw new Error('畸形 cordis.patch.yml 不应被覆盖改写');
       }
       // ⑥ flow-kit 的 git 调用在管道 stdio 强制 EPERM 下走共享捕获（文件型 stdio 回退），不冒原始 EPERM
-      const gitPipePreload = path.join(dir, 'k15-git-pipe-eperm-preload.cjs');
-      fs.writeFileSync(gitPipePreload, [
-        "const cp = require('child_process');",
-        "const fs = require('fs');",
-        "const path = require('path');",
-        "const { syncBuiltinESMExports } = require('module');",
-        "const isGitFile = (file) => path.basename(String(file)).toLowerCase().replace(/\\.exe$/, '') === 'git';",
-        "const isGitCommand = (command) => /^\\s*git(\\.exe)?(\\s|$)/i.test(String(command));",
-        "const fakeCloneMode = process.env.FLOW_COMET_TEST_FAKE_FLOWKIT_CLONE;",
-        "const simulateClone = (args) => {",
-        "  if (!fakeCloneMode || !Array.isArray(args)) return null;",
-        "  const isClone = args[0] === 'clone';",
-        "  const isCheckout = args[0] === '-C' && args[2] === 'checkout';",
-        "  if (!isClone && !isCheckout) return null;",
-        "  if (fakeCloneMode === 'fail') return { ok: false };",
-        "  if (isClone) {",
-        "    const dst = args[args.length - 1];",
-        "    fs.mkdirSync(path.join(dst, 'templates'), { recursive: true });",
-        "    fs.writeFileSync(path.join(dst, 'templates', 'CHANGE.md'), '# fake upstream\\n', 'utf8');",
-        "  }",
-        "  return { ok: true };",
-        "};",
-        "if (fakeCloneMode) {",
-        "  const originalExecFileSync = cp.execFileSync;",
-        "  cp.execFileSync = function (file, args, options) {",
-        "    if (isGitFile(file)) {",
-        "      const sim = simulateClone(args);",
-        "      if (sim) {",
-        "        if (!sim.ok) { const e = new Error('Command failed: git ' + args.join(' ')); e.status = 1; throw e; }",
-        "        return 'ok\\n';",
-        "      }",
-        "    }",
-        "    return originalExecFileSync.apply(this, arguments);",
-        "  };",
-        "  const originalSpawnSync = cp.spawnSync;",
-        "  cp.spawnSync = function (command, args, options) {",
-        "    if (isGitFile(command) || isGitCommand(command)) {",
-        "      const sim = simulateClone(args);",
-        "      if (sim) {",
-        "        if (!sim.ok) return { pid: 0, output: null, status: 1, signal: null, error: undefined };",
-        "        return { pid: 0, output: [null, 'ok\\n', ''], status: 0, signal: null, error: undefined };",
-        "      }",
-        "    }",
-        "    return originalSpawnSync.apply(this, arguments);",
-        "  };",
-        "}",
-        "if (process.env.FLOW_COMET_TEST_GIT_PIPE_EPERM === '1') {",
-        "  const eperm = (label) => { const error = new Error('spawnSync ' + label + ' EPERM（测试预载模拟受限沙箱管道 stdio 拒绝）'); error.code = 'EPERM'; error.errno = -4048; return error; };",
-        "  const originalExecFileSync = cp.execFileSync;",
-        "  cp.execFileSync = function (file, args, options) { if (isGitFile(file)) throw eperm(String(file)); return originalExecFileSync.apply(this, arguments); };",
-        "  const originalExecSync = cp.execSync;",
-        "  cp.execSync = function (command, options) { if (isGitCommand(command)) throw eperm('git'); return originalExecSync.apply(this, arguments); };",
-        "  const hasPipeStdio = (stdio) => {",
-        "    if (stdio === undefined || stdio === null || stdio === 'pipe' || stdio === 'overlapped') return true;",
-        "    if (!Array.isArray(stdio)) return false;",
-        "    return stdio.some((entry) => entry === undefined || entry === null || entry === 'pipe' || entry === 'overlapped');",
-        "  };",
-        "  const originalSpawnSync = cp.spawnSync;",
-        "  cp.spawnSync = function (command, args, options) {",
-        "    const opts = Array.isArray(args) ? options : args;",
-        "    if (hasPipeStdio(opts && typeof opts === 'object' ? opts.stdio : undefined)) return { pid: 0, output: null, status: null, signal: null, error: eperm(String(command)) };",
-        "    return originalSpawnSync.apply(this, arguments);",
-        "  };",
-        "}",
-        "syncBuiltinESMExports();",
-        "",
-      ].join('\n'), 'utf8');
+      const gitPipePreload = writeGitEpermPreload(dir, 'k15-git-pipe-eperm-preload.cjs');
       const epermEnv = {
         ...process.env,
         FLOW_COMET_TEST_GIT_PIPE_EPERM: '1',
-        NODE_OPTIONS: '--require ' + JSON.stringify(gitPipePreload.split('\\').join('/')),
+        NODE_OPTIONS: preloadNodeOptions(gitPipePreload),
       };
       const fkTarget = path.join(dir, 'k15-flowkit-eperm-existing-target');
       fs.mkdirSync(fkTarget, { recursive: true });

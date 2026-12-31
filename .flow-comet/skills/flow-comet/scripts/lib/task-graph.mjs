@@ -134,24 +134,12 @@ export function historyEventBelongsToChange(event, changeName) {
   return typeof event?.change !== 'string' || event.change === changeName;
 }
 
-// change 名形态（单一权威 · 受控重入 / 受控重校判定与 select 入口共用）：change-id 必须是 .specs/
+// change 名形态（单一权威在 lifecycle-kernel.isSingleSegmentChangeName；兼容 re-export 供
+// route-node / 受控重入 / 受控重校与 select 入口继续经既有路径取用）：change-id 必须是 .specs/
 // 下的单段目录名——拒绝空串、路径分隔符与「.」「..」，并保留目录名 archive（归档区）不得作为
 // change 名。本判据只做字符串形态判定（纯函数）；「realpath 归一后仍是 .specs 真实直接子目录」
 // 的物理包含性由调用方的路径段扫描（protocol-utils 单一权威）负责。
-export function isSingleSegmentChangeName(value) {
-  if (typeof value !== 'string') return false;
-  const name = value.trim();
-  if (name === '' || name === '.' || name === '..') return false;
-  // 原始值必须与 trim 后逐字相等：Windows 与部分文件系统忽略首尾空白 / 尾点，放行「空白变体」
-  // 会让 path.join 指到真实目录、而 activeChange 存的是变体字符串——轮次事件按 activeChange
-  // 精确匹配（配额被换键重置），事件归属随即失真。
-  if (value !== name) return false;
-  if (name.includes('/') || name.includes('\\')) return false;
-  // 保留目录名按大小写归一判定：Windows 与默认 macOS 的路径解析不区分大小写，「ARCHIVE」
-  // 「Archive」同样指向归档区，逐字比较会漏判。
-  if (name.toLowerCase() === 'archive') return false;
-  return true;
-}
+export { isSingleSegmentChangeName } from './lifecycle-kernel.mjs';
 
 // ---------- 修复任务族文本谓词（单一权威 · 供并行写冲突第三族与回因分类共用） ----------
 export const FIX_SECTION_TITLE_FALLBACK = 'Fix 任务';

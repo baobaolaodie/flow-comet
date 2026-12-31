@@ -1300,24 +1300,33 @@ export const ENTRIES = [
           problems.push('反向构造判别力缺失（' + label + '：未被判「' + expected + '」）');
         }
       }
-      // —— Known-Issue 纪律（搬目录前主判点 · 升级三结果与前导 id · 模板形状）——
+      // —— Known-Issue 纪律（搬目录前主判点 · 升级三结果与前导 id · 模板形状 · 待裁决/出处规范形态）——
       // 三册 + 模板各有一组必经要素，逐条比对同一份文本表（判定与探针共用，不写第二份实现）：
       //   ① 归档册：预检排在记录之后、搬目录之前；通过后逐条展示 + 用户确认才搬；四字段 / 三种来源 /
-      //      已知限制四类 / 无遗留两形态；搬后出口复核与恢复面；交接段只读。
+      //      已知限制四类 + 规范形态（待用户裁决 / 已裁决带出处）/ 无遗留两形态；搬后出口复核与恢复面；
+      //      交接段只读。
       //   ② review 册：「升级」三选一（要求修复 / 接受延期 / 接受不修）+ 非空理由且与处置一致；
       //      「转待办」「升级」须带前导 id，「已修」不要求。
-      //   ③ 模板：段名与四字段 / 无遗留两形态 / 中点分隔符；本仓的遗留条目清零（模板是下游的照抄对象）。
-      // 反向构造：抽掉任一要素 ⇒ 必报它自己那句；模板塞回一条本仓遗留 ⇒ 必报。
+      //   ③ 模板：段名与四字段 / 无遗留两形态 / 中点分隔符 / 待裁决示例与两种出处占位 / 「其他」逐条例外；
+      //      示例不预填已成立的用户裁决；本仓的遗留条目清零（模板是下游的照抄对象）。
+      // 反向构造：抽掉任一要素 ⇒ 必报它自己那句；模板塞回一条本仓遗留 / 预填已成立裁决 ⇒ 必报。
       const KI_RULES = [
         ['flow-comet-archive/SKILL.md', [
           'exit archive --preflight',
           '缺遗留清单即 BLOCK',
           '四字段：来源 / 延期理由 / 再现 / 跟进',
-          'REVIEW <id> · [转待办]',
-          '已知限制 · <类别>',
-          '范围外 / 平台限制 / 设计取舍 / 环境未覆盖',
-          '无遗留问题',
-          'No known leftover issues',
+           'REVIEW <id> · [转待办]',
+           '已知限制 · <类别>',
+           '（待用户裁决）',
+           '用户裁决：接受为已知限制 — <非空理由>；出处：<出处>',
+           '用户原话：「<非空原话>」（<YYYY-MM-DD>）',
+           '确认记录：<非空引用/路径>',
+           '旧分隔符',
+           '用户确认',
+           '用户接受',
+           '范围外 / 平台限制 / 设计取舍 / 环境未覆盖',
+           '无遗留问题',
+           'No known leftover issues',
           'POST-ARCHIVE',
           '交接段只读',
         ]],
@@ -1345,12 +1354,17 @@ export const ENTRIES = [
           '延期理由：',
           '再现：',
           '跟进：',
-          '无遗留问题',
-          'No known leftover issues',
-          '已知限制 · ',
-          'REVIEW F1 · [转待办]',
-        ]],
-      ];
+           '无遗留问题',
+           'No known leftover issues',
+           '已知限制 · ',
+           'REVIEW F1 · [转待办]',
+           '（待用户裁决）',
+           '用户裁决：接受为已知限制 — <非空理由>；出处：<出处>',
+           '用户原话：「<非空原话>」（<YYYY-MM-DD>）',
+           '确认记录：<非空引用/路径>',
+           '逐条向用户取得例外裁决',
+         ]],
+       ];
       // 模板不得残留本仓的遗留条目：它是分发给所有项目的第一个照抄对象，留下具体项目的账会把下游带偏。
       const KI_TEMPLATE_REPO_LEFTOVERS = ['版本基线', 'INSTALLED_VERSION', 'init-detection.md', '系统测试集', '设计如此，无需修复'];
       const KI_TEMPLATE_REL = 'flow-comet/reference/KNOWN-ISSUES-template.md';
@@ -1368,6 +1382,18 @@ export const ENTRIES = [
           for (const leftover of KI_TEMPLATE_REPO_LEFTOVERS) {
             if (template.includes(leftover)) out.push(KI_TEMPLATE_REL + ' 残留本仓遗留条目「' + leftover + '」');
           }
+          const templateExample = template.split(/\r?\n/)
+            .find((line) => /^\s*-\s*来源：已知限制\s*·/u.test(line));
+          if (templateExample === undefined) {
+            out.push(KI_TEMPLATE_REL + ' 缺已知限制来源示例');
+          } else {
+            if (!templateExample.includes('（待用户裁决）')) {
+              out.push(KI_TEMPLATE_REL + ' 的已知限制示例须用待用户裁决规范形态');
+            }
+            if (templateExample.includes('用户裁决：接受为已知限制')) {
+              out.push(KI_TEMPLATE_REL + ' 的示例不得预填已成立的用户裁决');
+            }
+          }
         }
         return out;
       };
@@ -1379,6 +1405,12 @@ export const ENTRIES = [
         ['抽掉三来源形态', 'flow-comet-archive/SKILL.md',
           (text) => text.split('REVIEW <id> · [转待办]').join('（反向构造：抽掉）'),
           '缺「REVIEW <id> · [转待办]」'],
+        ['抽掉待裁决中间态', 'flow-comet-archive/SKILL.md',
+          (text) => text.split('（待用户裁决）').join('（待确认）'),
+          '缺「（待用户裁决）」'],
+        ['抽掉规范出处形态', 'flow-comet-archive/SKILL.md',
+          (text) => text.split('确认记录：<非空引用/路径>').join('（反向构造：抽掉）'),
+          '缺「确认记录：<非空引用/路径>」'],
         ['抽掉搬后复核提示', 'flow-comet-archive/SKILL.md',
           (text) => text.split('POST-ARCHIVE').join('（反向构造：抽掉）'),
           '缺「POST-ARCHIVE」'],
@@ -1400,6 +1432,13 @@ export const ENTRIES = [
         ['抽掉模板无遗留写法', KI_TEMPLATE_REL,
           (text) => text.split('No known leftover issues').join('（反向构造：抽掉）'),
           '缺「No known leftover issues」'],
+        ['抽掉模板待裁决示例', KI_TEMPLATE_REL,
+          (text) => text.split('（待用户裁决）').join('（待确认）'),
+          '缺「（待用户裁决）」'],
+        ['模板预填已成立用户裁决示例', KI_TEMPLATE_REL,
+          (text) => text.replace('来源：已知限制 · 平台限制（待用户裁决）',
+            '来源：已知限制 · 平台限制（用户裁决：接受为已知限制 — 夹具；出处：确认记录：docs/confirm.md）'),
+          '示例不得预填已成立的用户裁决'],
         ['模板塞回本仓遗留', KI_TEMPLATE_REL,
           (text) => text + '版本基线',
           '残留本仓遗留条目「版本基线」'],

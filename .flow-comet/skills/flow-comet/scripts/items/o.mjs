@@ -32,6 +32,7 @@ import {
   commitAll,
   createChangeTree,
   fakeInstallerEnv,
+  forcedGitEnv,
   gitRun,
   handoverLockPath,
   handoverLockRecord,
@@ -45,6 +46,7 @@ import {
   writeChangeArtifactDir,
   writeClaimRecord,
   writeFakeInstaller,
+  writeGitEpermPreload,
   writeGuardProtocol,
   writeHandoverLock,
   writeHandbackScenario,
@@ -81,48 +83,6 @@ function listTmpFiles(root) {
   };
   walk(root);
   return found;
-}
-
-// 受限沙箱测试预载：让子进程里的 pipe 捕获在 spawn 层被拒 EPERM，模拟 dsh Windows ACL 受限令牌沙箱
-// —— git 的 execFileSync / execSync 抛 EPERM，任意 spawnSync 带 pipe stdio 返回 error.code=EPERM
-// （与 Node 在受限会话中的返回形态一致）；只有改走文件型 stdio 回退的共享捕获能继续。
-// FLOW_COMET_GIT_FORCE_EPERM=1 同时保留给 runGitCapture 自身的环境钩子，两条路径独立生效。
-function writeGitEpermPreload(dir) {
-  const file = path.join(dir, 'git-eperm-preload.cjs');
-  fs.writeFileSync(file, [
-    "const cp = require('child_process');",
-    "const path = require('path');",
-    "if (process.env.FLOW_COMET_GIT_FORCE_EPERM === '1') {",
-    "  const isGitFile = (file) => path.basename(String(file)).toLowerCase().replace(/\\.exe$/, '') === 'git';",
-    "  const isGitCommand = (command) => /^\\s*git(\\.exe)?(\\s|$)/i.test(String(command));",
-    "  const eperm = (label) => { const error = new Error('spawnSync ' + label + ' EPERM（测试预载模拟受限沙箱管道 stdio 拒绝）'); error.code = 'EPERM'; error.errno = -4048; return error; };",
-    "  const originalExecFileSync = cp.execFileSync;",
-    "  cp.execFileSync = function (file, args, options) { if (isGitFile(file)) throw eperm(String(file)); return originalExecFileSync.apply(this, arguments); };",
-    "  const originalExecSync = cp.execSync;",
-    "  cp.execSync = function (command, options) { if (isGitCommand(command)) throw eperm('git'); return originalExecSync.apply(this, arguments); };",
-    "  const hasPipeStdio = (stdio) => {",
-    "    if (stdio === undefined || stdio === null || stdio === 'pipe' || stdio === 'overlapped') return true;",
-    "    if (!Array.isArray(stdio)) return false;",
-    "    return stdio.some((entry) => entry === undefined || entry === null || entry === 'pipe' || entry === 'overlapped');",
-    "  };",
-    "  const originalSpawnSync = cp.spawnSync;",
-    "  cp.spawnSync = function (command, args, options) {",
-    "    const opts = Array.isArray(args) ? options : args;",
-    "    if (hasPipeStdio(opts && typeof opts === 'object' ? opts.stdio : undefined)) return { pid: 0, output: null, status: null, signal: null, error: eperm(String(command)) };",
-    "    return originalSpawnSync.apply(this, arguments);",
-    "  };",
-    "}",
-    "",
-  ].join('\n'), 'utf8');
-  return file;
-}
-
-function forcedGitEnv(preloadFile, extras = {}) {
-  return {
-    FLOW_COMET_GIT_FORCE_EPERM: '1',
-    NODE_OPTIONS: '--require ' + JSON.stringify(preloadFile.split('\\').join('/')),
-    ...extras,
-  };
 }
 
 // 收尾交接测试预载：让主仓 `.specs/` 直接子文件的原子写 rename 像被并发写者占住一样失败
@@ -169,6 +129,32 @@ function handbackRenameFailEnv(preloadFile, extras = {}) {
     NODE_OPTIONS: '--require ' + JSON.stringify(preloadFile.split('\\').join('/')),
     ...extras,
   };
+}
+
+// backup-restore 测试预载：让 staging → 目标 的同步 rename 抛 EIO（验证失败清理 staging、目标不出现、退出码 1）。
+function writeRestoreRenameFailPreload(dir) {
+  const file = path.join(dir, 'restore-rename-fail-preload.cjs');
+  fs.writeFileSync(file, [
+    "const fs = require('fs');",
+    "const path = require('path');",
+    "const { syncBuiltinESMExports } = require('module');",
+    "const mode = process.env.FLOW_COMET_RESTORE_TEST_RENAME_FAIL;",
+    "const targetBase = process.env.FLOW_COMET_RESTORE_TEST_TARGET || '';",
+    "if (mode === 'eio') {",
+    "  const original = fs.renameSync;",
+    "  fs.renameSync = function (oldPath, newPath) {",
+    "    if (targetBase !== '' && path.basename(path.resolve(String(newPath))) === targetBase) {",
+    "      const error = new Error('EIO: i/o error, rename ' + String(oldPath) + ' -> ' + String(newPath));",
+    "      error.code = 'EIO'; error.syscall = 'rename'; error.path = String(oldPath); error.dest = String(newPath);",
+    "      throw error;",
+    "    }",
+    "    return original.apply(this, arguments);",
+    "  };",
+    "  syncBuiltinESMExports();",
+    "}",
+    "",
+  ].join('\n'), 'utf8');
+  return file;
 }
 
 // 建树夹具安装器：铺技能入口 / 引擎副本 / 协议 / hook / rules，不自带 flow-kit——模拟受限或离线会话里
@@ -288,7 +274,12 @@ const RAW_ENTRIES = [
       assertOut(init, 'Initialized: ' + CHANGE_ID);
       assertOut(init, 'BRANCH: change/' + CHANGE_ID);
       assertOut(init, 'NODE: open');
-      assertOut(init, '只有种子快照');
+      // 建树后的首跑只有 .seed 种子快照：不是已有进度，不得触发同 id 重跑 WARN，也不打印旧的种子提示。
+      assertNotOut(init, 'WARN: change ' + CHANGE_ID + ' 已存在');
+      assertNotOut(init, '只有种子快照');
+      const rerunInit = runStateIn(created.treePath, ['init', CHANGE_ID, '--branch-prefix', 'change/']);
+      assertExit(rerunInit, 0);
+      assertOut(rerunInit, 'WARN: change ' + CHANGE_ID + ' 已存在');
       const treeState = readStateFile(created.treePath);
       if (treeState.activeChange !== CHANGE_ID) throw new Error('树内 state 的 activeChange 应为 ' + CHANGE_ID + '：' + JSON.stringify(treeState));
       assertTrue(!fs.existsSync(path.join(project, '.flow-comet', 'flow-comet-state.json')), '树内 init 不应写主仓 state');
@@ -1430,6 +1421,26 @@ const RAW_ENTRIES = [
       assertExit(runningStopped, 2);
       assertOut(runningStopped, 'STOP: change-not-finished');
 
+      // 空 activeChange + status=running 不是已归档（null 与空串同判）：必须落 change-not-finished。
+      const emptyRunning = writeHandbackScenario(path.join(dir, 'empty-running'));
+      writeTreeState(emptyRunning.tree, { activeChange: null, status: 'running' });
+      const emptyRunningStopped = runCli(HANDBACK_SCRIPT, ['run', emptyRunning.change, '--root', emptyRunning.main], emptyRunning.main);
+      assertExit(emptyRunningStopped, 2);
+      assertOut(emptyRunningStopped, 'STOP: change-not-finished');
+      const emptyStringRunning = writeHandbackScenario(path.join(dir, 'empty-string-running'));
+      writeTreeState(emptyStringRunning.tree, { activeChange: '', status: 'running' });
+      const emptyStringRunningStopped = runCli(HANDBACK_SCRIPT, ['run', emptyStringRunning.change, '--root', emptyStringRunning.main], emptyStringRunning.main);
+      assertExit(emptyStringRunningStopped, 2);
+      assertOut(emptyStringRunningStopped, 'STOP: change-not-finished');
+
+      // 同 change 的归档目录匹配多于一份：不猜用哪一份，落 archive-ambiguous 且不产生备份。
+      const ambiguousArchive = writeHandbackScenario(path.join(dir, 'archive-ambiguous'));
+      writeFile(ambiguousArchive.tree, '.specs/archive/2026-12-15-' + ambiguousArchive.change + '/SUMMARY.md', '# SUMMARY\n\n第二份同名归档\n');
+      const ambiguousArchiveStopped = runCli(HANDBACK_SCRIPT, ['run', ambiguousArchive.change, '--root', ambiguousArchive.main], ambiguousArchive.main);
+      assertExit(ambiguousArchiveStopped, 2);
+      assertOut(ambiguousArchiveStopped, 'STOP: archive-ambiguous');
+      assertTrue(!fs.existsSync(path.join(ambiguousArchive.main, '.specs', 'backups')), '归档歧义应在备份之前停下');
+
       // 删除对编辑冲突：一侧删了、另一侧改了同一文件时停手且不写主仓。
       const mainDeleteConflict = writeHandbackScenario(path.join(dir, 'delete-conflict-main'));
       writeFile(mainDeleteConflict.seedDir, 'docs/old-conflict.md', '基线内容\n');
@@ -1547,6 +1558,188 @@ const RAW_ENTRIES = [
       assertExit(invalidEnv, 0);
       assertOut(invalidEnv, 'FLOW_COMET_BACKUP_MAX_COUNT 取值 "x" 不是非负整数——按默认 5 处理');
       assertOut(invalidEnv, '阈值 5 份 / 200MB');
+
+      // 严格 verify / 安全 restore CLI（同 workflow-state 入口；固定 JSON 字段与退出码）。
+      const validName = '20260101-120000-demo-handback';
+      const validBackup = path.join(backupRoot, validName);
+      const backupFiles = {
+        'meta.json': '{"change":"demo"}\n',
+        'mapping.json': '[]\n',
+        'branch.txt': 'feat/demo\nabc\n',
+        'README.txt': '还原说明\n',
+        'main/.specs/CONTEXT.md': '# CONTEXT\n',
+        'tree/.specs/demo/CHANGE.md': '# CHANGE\n',
+      };
+      let manifest = '';
+      for (const [rel, text] of Object.entries(backupFiles)) {
+        writeFile(validBackup, rel, text);
+        manifest += createHash('sha256').update(text, 'utf8').digest('hex') + '  ' + rel + '\n';
+      }
+      writeFile(validBackup, 'CHECKSUMS.txt', manifest);
+      const stateBefore = readText(path.join(project, '.flow-comet', 'flow-comet-state.json'));
+      const verifyOk = runCli(STATE_SCRIPT, ['backup-verify', validName, '--root', project], project, env);
+      assertExit(verifyOk, 0);
+      assertOut(verifyOk, 'VERIFY: ok');
+      const verifyJson = runCli(STATE_SCRIPT, ['backup-verify', validName, '--root', project, '--json'], project, env);
+      assertExit(verifyJson, 0);
+      const verifyPayload = parseCommandJson(verifyJson);
+      assertTrue(JSON.stringify(Object.keys(verifyPayload).sort()) === JSON.stringify(['backup', 'ok', 'problems', 'rows']),
+        'backup-verify JSON 字段应固定：' + JSON.stringify(Object.keys(verifyPayload)));
+      assertTrue(verifyPayload.ok === true && verifyPayload.backup === validBackup && verifyPayload.problems.length === 0
+        && verifyPayload.rows.length === Object.keys(backupFiles).length,
+      'backup-verify JSON 应回报备份与逐行校验结果：' + JSON.stringify(verifyPayload));
+      const extraBackup = path.join(backupRoot, '20260101-130000-demo-handback');
+      copyTreePortable(validBackup, extraBackup);
+      writeFile(extraBackup, 'extra.txt', '清单外普通文件\n');
+      const extraVerify = runCli(STATE_SCRIPT, ['backup-verify', extraBackup, '--root', project], project, env);
+      assertExit(extraVerify, 2);
+      assertOut(extraVerify, '清单外普通文件');
+      const outOfBounds = path.join(backupRoot, '20260101-140000-demo-handback');
+      writeFile(outOfBounds, 'CHECKSUMS.txt', createHash('sha256').update('x').digest('hex') + '  ../escape\n');
+      const boundsVerify = runCli(STATE_SCRIPT, ['backup-verify', outOfBounds, '--root', project], project, env);
+      assertExit(boundsVerify, 2);
+      assertOut(boundsVerify, '越界');
+      const missingFile = path.join(backupRoot, '20260101-150000-demo-handback');
+      writeFile(missingFile, 'CHECKSUMS.txt', createHash('sha256').update('x').digest('hex') + '  main/missing.txt\n');
+      const missingFileVerify = runCli(STATE_SCRIPT, ['backup-verify', missingFile, '--root', project], project, env);
+      assertExit(missingFileVerify, 2);
+      assertOut(missingFileVerify, '备份文件缺失');
+      const missingBackupVerify = runCli(STATE_SCRIPT, ['backup-verify', 'no-such-backup', '--root', project, '--json'], project, env);
+      assertExit(missingBackupVerify, 2);
+      const missingBackupPayload = parseCommandJson(missingBackupVerify);
+      assertTrue(missingBackupPayload.ok === false && missingBackupPayload.rows.length === 0 && missingBackupPayload.problems.length > 0,
+        '备份不存在应校验失败并给固定字段：' + JSON.stringify(missingBackupPayload));
+      const verifyUsage = runCli(STATE_SCRIPT, ['backup-verify', '--root', project], project, env);
+      assertExit(verifyUsage, 1);
+      assertOut(verifyUsage, 'backup-verify');
+
+      const restoreParent = path.join(project, 'restore-parent');
+      fs.mkdirSync(restoreParent, { recursive: true });
+      const target = path.join(restoreParent, 'restored');
+      const noYes = runCli(STATE_SCRIPT, ['backup-restore', validName, '--target', target, '--root', project], project, env);
+      assertExit(noYes, 2);
+      assertOut(noYes, 'STOP: confirmation-required');
+      assertOut(noYes, 'TARGET: ' + target);
+      assertTrue(!fs.existsSync(target) && fs.readdirSync(restoreParent).length === 0, '缺 --yes 不得创建任何路径');
+      const noYesJson = runCli(STATE_SCRIPT, ['backup-restore', validName, '--target', target, '--root', project, '--json'], project, env);
+      assertExit(noYesJson, 2);
+      const noYesPayload = parseCommandJson(noYesJson);
+      assertTrue(JSON.stringify(Object.keys(noYesPayload).sort()) === JSON.stringify(['backup', 'files', 'ok', 'problems', 'target']),
+        'backup-restore JSON 字段应固定：' + JSON.stringify(Object.keys(noYesPayload)));
+      assertTrue(noYesPayload.ok === false && noYesPayload.backup === validBackup && noYesPayload.target === target
+        && noYesPayload.files.length === 0 && noYesPayload.problems.length > 0,
+      '确认停止也应输出固定字段单对象：' + JSON.stringify(noYesPayload));
+      const restored = runCli(STATE_SCRIPT, ['backup-restore', validName, '--target', target, '--root', project, '--yes', '--json'], project, env);
+      assertExit(restored, 0);
+      const restoredPayload = parseCommandJson(restored);
+      assertTrue(restoredPayload.ok === true && restoredPayload.backup === validBackup && restoredPayload.target === target
+        && restoredPayload.problems.length === 0, '还原成功 JSON 应回报 ok/backup/target/空 problems：' + JSON.stringify(restoredPayload));
+      assertTrue(JSON.stringify(restoredPayload.files.slice().sort()) === JSON.stringify(Object.keys(backupFiles).concat('CHECKSUMS.txt').sort()),
+        '还原 files 应列出完整快照布局：' + JSON.stringify(restoredPayload.files));
+      const restoredVerify = runCli(STATE_SCRIPT, ['backup-verify', target, '--root', project], project, env);
+      assertExit(restoredVerify, 0);
+      assertOut(restoredVerify, 'VERIFY: ok');
+      assertTrue(fs.readdirSync(restoreParent).join(',') === 'restored', '还原后父目录不得残留 staging');
+      assertTrue(readText(path.join(project, '.flow-comet', 'flow-comet-state.json')) === stateBefore, '还原不得改写活项目 state');
+      assertTrue(gitRun(project, ['branch', '--show-current']).trim() === 'dev', '还原不得切换分支');
+
+      // 目标已存在（文件 / 空目录 / 断链）与父目录缺失：一律 exit 2、不改写、不创建任何路径。
+      writeFile(restoreParent, 'occupied-file', 'keep\n');
+      const occupiedFile = path.join(restoreParent, 'occupied-file');
+      const existingFileRes = runCli(STATE_SCRIPT, ['backup-restore', validName, '--target', occupiedFile, '--root', project, '--yes'], project, env);
+      assertExit(existingFileRes, 2);
+      assertOut(existingFileRes, 'STOP: target-exists');
+      assertTrue(readText(occupiedFile) === 'keep\n', '拒绝时不得改写已存在文件');
+      const occupiedDir = path.join(restoreParent, 'occupied-dir');
+      fs.mkdirSync(occupiedDir);
+      const existingDirRes = runCli(STATE_SCRIPT, ['backup-restore', validName, '--target', occupiedDir, '--root', project, '--yes'], project, env);
+      assertExit(existingDirRes, 2);
+      assertOut(existingDirRes, 'STOP: target-exists');
+      assertTrue(fs.existsSync(occupiedDir) && fs.readdirSync(occupiedDir).length === 0, '拒绝时不得改写已存在空目录');
+      const brokenTarget = path.join(restoreParent, 'broken-link');
+      const brokenDest = path.join(restoreParent, 'no-such-dest');
+      fs.symlinkSync(brokenDest, brokenTarget, process.platform === 'win32' ? 'junction' : 'file');
+      const brokenRes = runCli(STATE_SCRIPT, ['backup-restore', validName, '--target', brokenTarget, '--root', project, '--yes', '--json'], project, env);
+      assertExit(brokenRes, 2);
+      const brokenPayload = parseCommandJson(brokenRes);
+      assertTrue(brokenPayload.ok === false && brokenPayload.problems.some((line) => line.includes('目标已存在')),
+        '断链目标应按 lstat 拒绝：' + JSON.stringify(brokenPayload));
+      assertTrue(fs.lstatSync(brokenTarget).isSymbolicLink() && !fs.existsSync(brokenDest),
+        '断链目标应保持原样且不创建指向路径');
+      const missingParentTarget = path.join(restoreParent, 'no-parent', 'restored');
+      const missingParentRes = runCli(STATE_SCRIPT, ['backup-restore', validName, '--target', missingParentTarget, '--root', project, '--yes', '--json'], project, env);
+      assertExit(missingParentRes, 2);
+      const missingParentPayload = parseCommandJson(missingParentRes);
+      assertTrue(missingParentPayload.ok === false && missingParentPayload.problems.some((line) => line.includes('父目录')),
+        '父目录缺失应拒绝：' + JSON.stringify(missingParentPayload));
+      assertTrue(!fs.existsSync(path.join(restoreParent, 'no-parent')), '父目录缺失不得创建任何目录或路径');
+      // 父路径含非目录组件（<已存在普通文件>/child）：归 target-parent-missing，保持 exit 2 与固定 JSON。
+      const fileParentTarget = path.join(occupiedFile, 'child');
+      const fileParentRes = runCli(STATE_SCRIPT, ['backup-restore', validName, '--target', fileParentTarget, '--root', project, '--yes', '--json'], project, env);
+      assertExit(fileParentRes, 2);
+      const fileParentPayload = parseCommandJson(fileParentRes);
+      assertTrue(JSON.stringify(Object.keys(fileParentPayload).sort()) === JSON.stringify(['backup', 'files', 'ok', 'problems', 'target'])
+        && fileParentPayload.ok === false && fileParentPayload.target === fileParentTarget
+        && fileParentPayload.problems.some((line) => line.includes('父目录')),
+      '父路径含普通文件组件应归 target-parent-missing 并输出固定 JSON：' + JSON.stringify(fileParentPayload));
+      assertTrue(readText(occupiedFile) === 'keep\n' && !fs.existsSync(fileParentTarget),
+        '父路径含普通文件组件被拒时不得改写普通文件或创建子路径');
+      // 目标位于备份目录之内：拒绝（exit 2 + 固定 JSON），不在备份源内建目标/staging。
+      const backupEntriesBeforeInside = fs.readdirSync(validBackup).sort();
+      const insideBackupTarget = path.join(validBackup, 'restored-inside');
+      const insideBackupRes = runCli(STATE_SCRIPT, ['backup-restore', validName, '--target', insideBackupTarget, '--root', project, '--yes', '--json'], project, env);
+      assertExit(insideBackupRes, 2);
+      const insideBackupPayload = parseCommandJson(insideBackupRes);
+      assertTrue(JSON.stringify(Object.keys(insideBackupPayload).sort()) === JSON.stringify(['backup', 'files', 'ok', 'problems', 'target'])
+        && insideBackupPayload.ok === false && insideBackupPayload.backup === validBackup && insideBackupPayload.target === insideBackupTarget
+        && insideBackupPayload.problems.some((line) => line.includes('备份目录之内')),
+      '目标位于备份目录之内应拒绝并输出固定 JSON：' + JSON.stringify(insideBackupPayload));
+      assertTrue(!fs.existsSync(insideBackupTarget)
+        && fs.readdirSync(validBackup).sort().join(',') === backupEntriesBeforeInside.join(','),
+      '目标位于备份目录之内被拒时不得创建目标、残留 staging 或改写备份');
+      const subInsideBackupTarget = path.join(validBackup, 'main', 'restored-inside-sub');
+      const subInsideBackupRes = runCli(STATE_SCRIPT, ['backup-restore', validName, '--target', subInsideBackupTarget, '--root', project, '--yes', '--json'], project, env);
+      assertExit(subInsideBackupRes, 2);
+      const subInsideBackupPayload = parseCommandJson(subInsideBackupRes);
+      assertTrue(subInsideBackupPayload.ok === false && subInsideBackupPayload.problems.some((line) => line.includes('备份目录之内')),
+        '备份目录子目录目标应同样拒绝：' + JSON.stringify(subInsideBackupPayload));
+      assertTrue(!fs.existsSync(subInsideBackupTarget) && fs.readdirSync(validBackup).sort().join(',') === backupEntriesBeforeInside.join(','),
+        '备份子目录目标被拒时不得创建目标、残留 staging 或改写备份');
+
+      // 备份严格校验失败先停；修好备份后重跑成功（恢复用例）。
+      const corruptRestoreTarget = path.join(restoreParent, 'from-corrupt');
+      const corruptRestore = runCli(STATE_SCRIPT, ['backup-restore', extraBackup, '--target', corruptRestoreTarget, '--root', project, '--yes'], project, env);
+      assertExit(corruptRestore, 2);
+      assertOut(corruptRestore, '清单外普通文件');
+      assertTrue(!fs.existsSync(corruptRestoreTarget), '备份校验失败不得创建目标');
+      fs.rmSync(path.join(extraBackup, 'extra.txt'));
+      const recoveredRestore = runCli(STATE_SCRIPT, ['backup-restore', extraBackup, '--target', corruptRestoreTarget, '--root', project, '--yes'], project, env);
+      assertExit(recoveredRestore, 0);
+      assertOut(recoveredRestore, 'RESTORED: ' + corruptRestoreTarget);
+
+      // 意外 IO（staging → 目标 rename 抛 EIO）：清 staging、目标不出现、exit 1；去掉注入后重跑成功（恢复用例）。
+      const preload = writeRestoreRenameFailPreload(dir);
+      const renameFailTarget = path.join(restoreParent, 'rename-fail-target');
+      const entriesBeforeRenameFail = fs.readdirSync(restoreParent).sort();
+      const renameFailRes = runCli(STATE_SCRIPT, ['backup-restore', validName, '--target', renameFailTarget, '--root', project, '--yes'], project, {
+        ...env,
+        NODE_OPTIONS: '--require ' + JSON.stringify(preload.split('\\').join('/')),
+        FLOW_COMET_RESTORE_TEST_RENAME_FAIL: 'eio',
+        FLOW_COMET_RESTORE_TEST_TARGET: path.basename(renameFailTarget),
+      });
+      assertExit(renameFailRes, 1);
+      assertOut(renameFailRes, 'EIO');
+      assertTrue(!fs.existsSync(renameFailTarget), 'rename 失败后目标不得出现');
+      assertTrue(fs.readdirSync(restoreParent).sort().join(',') === entriesBeforeRenameFail.join(','),
+        'rename 失败后 staging 应被清理：' + fs.readdirSync(restoreParent).join(', '));
+      const recoveredAfterIo = runCli(STATE_SCRIPT, ['backup-restore', validName, '--target', renameFailTarget, '--root', project, '--yes'], project, env);
+      assertExit(recoveredAfterIo, 0);
+      assertOut(recoveredAfterIo, 'RESTORED: ' + renameFailTarget);
+      const leftovers = fs.readdirSync(restoreParent).filter((name) => name.startsWith('.flow-comet-restore-'));
+      assertTrue(leftovers.length === 0, '不得残留 staging：' + leftovers.join(', '));
+      const restoreUsage = runCli(STATE_SCRIPT, ['backup-restore', validName, '--root', project], project, env);
+      assertExit(restoreUsage, 1);
+      assertOut(restoreUsage, 'backup-restore');
     },
   },
 

@@ -5,11 +5,21 @@
 // FLOW_COMET_GIT_FORCE_EPERM=1 是 git 捕获的测试钩子（与 VERIFY 的 FORCE_EPERM 同形）；
 // FLOW_COMET_PIPE_FORCE_EPERM=1 是非 git 进程捕获的同形钩子——让首次 pipe 调用模拟 EPERM，以便
 // 确定性断言降级路径；默认都关闭，生产触发条件是真实 spawn 层的 EPERM。
+// 依赖方向：本模块只依赖 Node 内置模块——安装器静态导入它，不得再经 state-io 连带加载引擎模块图。
+// 默认 cwd 只从显式 options.cwd、FLOW_COMET_RUN_ROOT、process.cwd() 三处推导（取值语义与
+// run-root.mjs 一致：env 在场时 path.resolve，否则调起进程 cwd）。
 import { execFileSync, spawnSync } from 'child_process';
 import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from 'fs';
 import os from 'os';
 import path from 'path';
-import { runRootDir } from './state-io.mjs';
+
+// 默认运行根：显式 cwd 优先，其次 FLOW_COMET_RUN_ROOT（相对值按调起进程 cwd 解析），最后 process.cwd()。
+function captureCwd(explicitCwd) {
+  if (explicitCwd !== undefined && explicitCwd !== null) return explicitCwd;
+  return process.env.FLOW_COMET_RUN_ROOT
+    ? path.resolve(process.env.FLOW_COMET_RUN_ROOT)
+    : process.cwd();
+}
 
 // 既有调用面不传 encoding（返回 utf8 字符串）；二进制调用方显式传 'buffer' / null（返回 Buffer，
 // 与 execFileSync 语义一致）。
@@ -60,8 +70,9 @@ function captureWithFileStdio(command, args, options = {}) {
 // 非 git 子进程（如安装器）的 pipe 捕获：普通环境原样返回 spawnSync 结果；仅 spawn 层 EPERM
 // （结果的 error.code 或强制执行）改用文件型 stdio 重试，不改变非零退出/输出语义。
 export function runProcessCapture(command, args, options = {}) {
+  const cwd = captureCwd(options.cwd);
   const encoding = options.encoding === undefined ? 'utf8' : options.encoding;
-  const pipeOptions = { cwd: options.cwd, encoding, stdio: ['ignore', 'pipe', 'pipe'] };
+  const pipeOptions = { cwd, encoding, stdio: ['ignore', 'pipe', 'pipe'] };
   if (options.timeout !== undefined) pipeOptions.timeout = options.timeout;
   if (options.maxBuffer !== undefined) pipeOptions.maxBuffer = options.maxBuffer;
   if (options.env !== undefined) pipeOptions.env = options.env;
@@ -73,14 +84,14 @@ export function runProcessCapture(command, args, options = {}) {
     result = spawnSync(command, args, pipeOptions);
   } catch (error) {
     if (!error || error.code !== 'EPERM') throw error;
-    return captureWithFileStdio(command, args, { ...options, encoding });
+    return captureWithFileStdio(command, args, { ...options, cwd, encoding });
   }
   if (!result.error || result.error.code !== 'EPERM') return result;
-  return captureWithFileStdio(command, args, { ...options, encoding });
+  return captureWithFileStdio(command, args, { ...options, cwd, encoding });
 }
 
 export function runGitCapture(args, options = {}) {
-  const cwd = options.cwd ?? runRootDir();
+  const cwd = captureCwd(options.cwd);
   const encoding = options.encoding === undefined ? 'utf8' : options.encoding;
   const pipeOptions = { cwd, stdio: 'pipe', encoding };
   if (options.timeout !== undefined) pipeOptions.timeout = options.timeout;

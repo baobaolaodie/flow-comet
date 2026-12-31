@@ -18,6 +18,10 @@ import os from 'os';
 import path from 'path';
 import { RUNTIME_DIR, writeJsonAtomic } from '../state-schema.mjs';
 import { formatLocalTimestamp, isValidTimestamp, parseTimestamp } from '../time-utils.mjs';
+import { isChangeIdShape, samePath } from './lifecycle-kernel.mjs';
+
+// 兼容导出：路径判等与 change-id 形态的单一实现在 lifecycle-kernel，既有导入路径继续可用。
+export { isChangeIdShape, samePath as sameRootPath };
 
 // ---------- 落点与格式常量（唯一表达处） ----------
 // 运行时目录沿用 state-schema 的 RUNTIME_DIR：运行时文件都在它之下，换目录只改那一处。
@@ -40,10 +44,10 @@ export const HANDOVER_MARKER_USAGE = 'handover begin|end --root <交接目标根
 export const CLAIM_TTL_MS = 12 * 60 * 60 * 1000;
 export const HANDOVER_LOCK_TTL_MS = 30 * 60 * 1000;
 
-// session id / change id / 平台 id 的形态白名单：前两个会进文件名，收窄是防路径穿越；
-// 平台 id 只校验形态而不枚举取值——平台表的主人是安装器，本模块只记录「哪个平台写的」。
+// session id / 平台 id 的形态白名单：session id 会进文件名，收窄是防路径穿越（change id 形态在
+// lifecycle-kernel.isChangeIdShape）；平台 id 只校验形态而不枚举取值——平台表的主人是安装器，
+// 本模块只记录「哪个平台写的」。
 const SESSION_ID_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const CHANGE_ID_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const PLATFORM_SHAPE = /^[a-z][a-z0-9-]{0,31}$/;
 
 function problem(code, message) {
@@ -84,10 +88,6 @@ function requireSessionId(value) {
     throw new Error('会话 id 缺失或形态非法（要作 claims/<session-id>.json 的文件名，只允许字母数字与 . _ -）：' + String(value));
   }
   return id;
-}
-
-export function isChangeIdShape(value) {
-  return typeof value === 'string' && CHANGE_ID_SHAPE.test(value.trim());
 }
 
 function requireChangeId(value) {
@@ -133,24 +133,15 @@ export function seedListFilePath(projectRoot) {
 }
 
 // ---------- 根的身份比较 ----------
-// 根比较只做「本机风格归一 + 绝对路径 + 大小写归一」：Windows 与 macOS 的文件系统大小写不敏感，
-// 同一目录的两种大小写写法必须算同一个根，否则阶段 2 的每次写都会被判成根外。
-// 不做 realpath：那需要 I/O、且会跟随符号链接——包含性判定是守卫的职责，不在本模块。
-export function sameRootPath(left, right) {
-  if (typeof left !== 'string' || typeof right !== 'string') return false;
-  if (left.trim() === '' || right.trim() === '') return false;
-  const a = path.resolve(left.trim());
-  const b = path.resolve(right.trim());
-  if (process.platform === 'win32' || process.platform === 'darwin') return a.toLowerCase() === b.toLowerCase();
-  return a === b;
-}
+// 路径判等由 lifecycle-kernel 的 samePath 单源提供（已有路径 realpath 优先，不存在回退词法，
+// Windows/macOS 大小写归一）；本模块只消费并保留兼容导出 sameRootPath。
 
 // claim 是否把「写入目标根」算在本会话的写面内。只比根：TTL 与缺失由 readClaim 的 state 表达，
 // 两者分开，调用方才能在「claim 过期」与「写到根外」两种停因上给不同指引。
 export function claimCoversRoot(claim, targetRoot) {
   if (!claim || typeof claim !== 'object' || Array.isArray(claim)) return false;
   if (!isAbsoluteRoot(claim.root)) return false;
-  return sameRootPath(claim.root, targetRoot);
+  return samePath(claim.root, targetRoot);
 }
 
 // ---------- claim 文件（字段集固定：change / root / phase / platform / createdAt / expiresAt） ----------
@@ -517,7 +508,7 @@ export async function beginHandover(input = {}) {
       problems: [problem('claim-conflict', '本会话的 claim 已绑定 change ' + existing.claim.change + '，与本次 ' + change + ' 不一致——换 change 只能开新会话')],
     };
   }
-  if (existing.state === 'valid' && existing.claim.phase === 'handover' && !sameRootPath(existing.claim.root, targetRoot)) {
+  if (existing.state === 'valid' && existing.claim.phase === 'handover' && !samePath(existing.claim.root, targetRoot)) {
     return {
       ok: false,
       claim: existing.claim,
