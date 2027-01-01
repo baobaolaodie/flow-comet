@@ -14,6 +14,7 @@
 
 ### 新增
 
+- **推送 tag 自动生成 GitHub Release**：推送版本 tag 会运行 `.github/workflows/release.yml`，先核对 tag 与各版本记录面一致，再取 `CHANGELOG.md` 对应版本段，接上 GitHub 自动生成的发布说明（`What's Changed` 与完整变更对比链接），创建或更新该 tag 的 Release；预发布 tag 标为预发布，正式 tag 置为最新发布。([#204](https://github.com/baobaolaodie/flow-comet/pull/204))
 - **备份可以严格校验，并还原到一个新目标**：`workflow-state.mjs backup-verify <backup-name-or-dir> [--root <dir>] [--json]` 只读地复算备份，遇到校验和清单缺失、为空或形态非法、重复条目、越界的相对路径、列出的文件缺失或不是普通文件、校验和不符，或清单之外的普通文件都会失败。`workflow-state.mjs backup-restore <backup-name-or-dir> --target <dir> [--root <dir>] [--yes] [--json]` 先校验备份，拒绝已存在的目标（文件、目录含空目录、符号链接或断链）、缺失的父目录与位于备份目录之内的目标且不创建任何东西，要求显式 `--yes`，然后把快照复制到同父级的 staging 目录、严格复算并原子 rename 到目标。退出码：成功 0，校验失败或任何拒绝/确认停止 2，用法或意外错误 1；`--json` 对校验打印固定对象 `{ok, backup, rows, problems}`、对还原打印固定对象 `{ok, backup, target, files, problems}`；两条命令都不切换分支、不写状态，还原只写入你选定的新目标（绝不覆盖既有文件）。([#203](https://github.com/baobaolaodie/flow-comet/pull/203))
 - **归档的已知限制可以先停在待裁决，再带上可核出处**：已知限制来源行现在只接受两种规范形态——待用户裁决，或带非空理由与出处（用户原话加真实日期，或非空引用/路径的确认记录）的用户裁决「接受为已知限制」。旧分隔符、收尾括号之外的文字、同义字样、缺出处、空理由以及非法日期或引用都被拒绝；`exit archive --preflight` 对已知限制项全是合法待裁决项的清单放行并列出待裁决项，搬移之后的 `exit archive --apply` 则要求它们清零。审查侧的裁决门禁保持不变，更早 change 归档的清单永不重判。([#203](https://github.com/baobaolaodie/flow-comet/pull/203))
 - **主仓还在推进时，第二个 change 可以在自己的树里运行**：`/flow-comet` 入口现在接受 worktree 请求——在入口句里说明，或用日常说法请求——为它建一棵带独立引擎副本、协议、状态、平台安装面与种子快照的树。树在自己的分支上跑 8 个节点；完成后归档与项目记录交回主检出。主检出已有在跑的 change 时入口会先问一次、不把它当现成目标；没有点名目标时绝不默认主仓正在跑的 change。（[#201](https://github.com/baobaolaodie/flow-comet/pull/201)）

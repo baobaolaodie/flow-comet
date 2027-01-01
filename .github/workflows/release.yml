@@ -1,0 +1,56 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: '确认 tag 位于 main / Confirm the tag is on main'
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - name: '生成发布说明 / Build release notes'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: node scripts/release-notes.mjs "$GITHUB_REF_NAME" > release-notes.md
+      - name: '创建或更新 GitHub Release / Create or update GitHub Release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          flags=(--title "$tag" --notes-file release-notes.md)
+          if [[ "$tag" == *-* ]]; then
+            flags+=(--prerelease)
+          else
+            latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>/dev/null || true)
+            tag_version="${tag#v}"
+            latest_version="${latest#v}"
+            if [[ -z "$latest_version" || "$(printf '%s\n%s\n' "$latest_version" "$tag_version" | sort -V | tail -n 1)" == "$tag_version" ]]; then
+              flags+=(--latest)
+            else
+              flags+=(--latest=false)
+            fi
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" "${flags[@]}"
+          else
+            gh release create "$tag" --verify-tag "${flags[@]}"
+          fi
