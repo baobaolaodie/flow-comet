@@ -22,6 +22,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
+      - name: '确认 tag 位于 main / Confirm the tag is on main'
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
       - name: '生成发布说明 / Build release notes'
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -38,7 +40,14 @@ jobs:
           if [[ "$tag" == *-* ]]; then
             flags+=(--prerelease)
           else
-            flags+=(--latest)
+            latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>/dev/null || true)
+            tag_version="${tag#v}"
+            latest_version="${latest#v}"
+            if [[ -z "$latest_version" || "$(printf '%s\n%s\n' "$latest_version" "$tag_version" | sort -V | tail -n 1)" == "$tag_version" ]]; then
+              flags+=(--latest)
+            else
+              flags+=(--latest=false)
+            fi
           fi
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release edit "$tag" "${flags[@]}"

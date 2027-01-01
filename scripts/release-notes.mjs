@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 const fail = (message) => { console.error('release-notes: ' + message); process.exit(1); };
 const read = (file) => fs.readFileSync(path.resolve(file), 'utf8');
@@ -24,26 +25,45 @@ const pkg = JSON.parse(read('package.json'));
 if (pkg.version !== version) fail('package.json version ' + JSON.stringify(pkg.version) + ' != ' + version);
 const installed = read('.flow-comet/skills/flow-comet/INSTALLED_VERSION').trim();
 if (installed !== version) fail('INSTALLED_VERSION ' + JSON.stringify(installed) + ' != ' + version);
-const bridge = read('scripts/dsh-bridge.mjs');
-if (!bridge.includes('// BRIDGE_VERSION: ' + version) || !bridge.includes("export const version = '" + version + "';")) fail('scripts/dsh-bridge.mjs version markers are not ' + version);
-const escapedVersion = version.replace(/-/g, '--');
+try {
+  // Reuse the release-surface parser so block comments and quote styles match CI.
+  execFileSync(process.execPath, [fileURLToPath(new URL('./check-bridge-version.mjs', import.meta.url))], { stdio: ['ignore', 'ignore', 'pipe'] });
+} catch (error) {
+  const detail = error && error.stderr ? String(error.stderr).trim() : String(error);
+  fail('scripts/dsh-bridge.mjs version markers are not ' + version + (detail === '' ? '' : ': ' + detail));
+}
+const badgeVersion = (file) => {
+  const match = /version-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)-[A-Za-z0-9]+\.svg/.exec(read(file));
+  return match ? match[1].replace(/--/g, '-') : '';
+};
 for (const readme of ['README.md', 'README-zh.md']) {
-  const text = read(readme);
-  if (!text.includes('version-' + escapedVersion + '-') && !text.includes('version-' + version + '-')) fail(readme + ' version badge is not ' + version);
+  const badge = badgeVersion(readme);
+  if (badge !== version) fail(readme + ' version badge is ' + JSON.stringify(badge || '(missing)') + ', expected ' + version);
 }
+const currentVersion = (file) => {
+  const match = /^\|\s*\*\*(?:Current version|当前版本)\*\*\s*\|\s*v([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)/m.exec(read(file));
+  return match ? match[1] : '';
+};
 for (const doc of ['docs/VERSIONS.md', 'docs/VERSIONS-zh.md']) {
-  if (!read(doc).includes('v' + version)) fail(doc + ' does not record v' + version);
+  const current = currentVersion(doc);
+  if (current !== version) fail(doc + ' current version is ' + JSON.stringify(current || '(missing)') + ', expected ' + version);
 }
-const changelog = read('CHANGELOG.md').replace(/\r\n/g, '\n');
-const lines = changelog.split('\n');
-const start = lines.findIndex((line) => line.startsWith('## [' + version + ']'));
-if (start < 0) fail('CHANGELOG.md has no section for ' + version);
-let end = lines.length;
-for (let i = start + 1; i < lines.length; i += 1) {
-  if (lines[i].startsWith('## [')) { end = i; break; }
-}
-const changelogSection = lines.slice(start, end).join('\n').trim();
-if (changelogSection === '') fail('CHANGELOG.md section for ' + version + ' is empty');
+const changelogSection = (file) => {
+  const lines = read(file).replace(/\r\n/g, '\n').split('\n');
+  const start = lines.findIndex((line) => line.startsWith('## [' + version + ']'));
+  if (start < 0) return null;
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i += 1) {
+    if (lines[i].startsWith('## [')) { end = i; break; }
+  }
+  return lines.slice(start, end).join('\n').trim();
+};
+const section = changelogSection('CHANGELOG.md');
+if (section === null) fail('CHANGELOG.md has no section for ' + version);
+if (section === '') fail('CHANGELOG.md section for ' + version + ' is empty');
+const zhSection = changelogSection('CHANGELOG-zh.md');
+if (zhSection === null) fail('CHANGELOG-zh.md has no section for ' + version);
+if (zhSection === '') fail('CHANGELOG-zh.md section for ' + version + ' is empty');
 
 if (!previous) {
   try {
@@ -64,16 +84,12 @@ const headers = {
 };
 const payload = { tag_name: tag };
 if (previous !== '') payload.previous_tag_name = previous;
-const response = await fetch('https://api.github.com/repos/' + repo + '/releases/generate-notes', {
-  method: 'POST',
-  headers,
-  body: JSON.stringify(payload),
-});
+const url = 'https://api.github.com/repos/' + repo + '/releases/generate-notes';
+const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(payload) });
 const responseText = await response.text();
 if (!response.ok) fail('GitHub generate-notes failed (' + response.status + '): ' + responseText.slice(0, 500));
 let generated;
 try { generated = JSON.parse(responseText); } catch (error) { fail('GitHub generate-notes returned invalid JSON: ' + String(error)); }
 const machine = typeof generated.body === 'string' ? generated.body.trim() : '';
 if (machine === '') fail('GitHub generated release notes body is empty');
-
-process.stdout.write(changelogSection + '\n\n---\n\n' + machine + '\n');
+process.stdout.write(section + '\n\n---\n\n' + machine + '\n');
