@@ -8,7 +8,7 @@ import { resolveProtocol, readProtocolFile, validateProtocolSchema } from './pro
 // 各写一份 env/cwd 推导，同一个调用两侧就会给出不同答案（详见该模块头注释）。
 import { resolveRunRoot } from './lib/run-root.mjs';
 import { initStateContext } from './lib/state-io.mjs';
-import { runAdvance, runInit, runNext, runRecord, runSelect, runStatus } from './lib/state-commands-flow.mjs';
+import { runAdvance, runBackupPrune, runBackupRestore, runBackupVerify, runInit, runNext, runRecord, runSelect, runStatus } from './lib/state-commands-flow.mjs';
 import { runConfig, runExecutionMode, runSkillLoad, runVerifyFail } from './lib/state-commands-admin.mjs';
 import { runReenter, runReplan } from './lib/state-commands-recovery.mjs';
 import { runBridgeCheck } from './lib/state-bridgecheck.mjs';
@@ -31,6 +31,12 @@ const protocolPath = resolveProtocol(packageRoot, runRoot, process.argv.slice(3)
 const BUILTIN_NODES = ['open', 'design', 'plan', 'execute', 'subagent-execute', 'review', 'verify', 'archive'];
 
 async function main() {
+  // 备份复算 / 还原与协议/状态无关（离线读备份、写指定目标）：先于协议加载分派——用户可在
+  // 任意目录对任意 --root 的备份运行，不因当前目录缺协议/state 而失败。
+  if (command === 'backup-verify') { await runBackupVerify(process.argv); return; }
+
+  if (command === 'backup-restore') { await runBackupRestore(process.argv); return; }
+
   // 协议加载 = resolveProtocol 解析路径 + 受保护读取 + fail-closed schema 校验
   // （读失败/校验失败直接 throw，沿用现有错误处理风格）
   const protocol = await readProtocolFile(runRoot, protocolPath);
@@ -63,13 +69,17 @@ async function main() {
 
   if (command === 'advance') { await runAdvance(protocol); return; }
 
+  // backup-prune：备份的删除面（默认只列候选，--yes 才删）。提示里出现的是同一条命令形态；
+  // 删除是不可逆动作，故本命令自己也不自动删——没有 --yes 就停在候选清单上。
+  if (command === 'backup-prune') { await runBackupPrune(process.argv); return; }
+
   if (command === 'reenter') { await runReenter(protocol, process.argv); return; }
 
   if (command === 'replan') { await runReplan(protocol, process.argv); return; }
 
   if (command === 'explain') { runExplain(protocol, process.argv, __dirname); return; }
 
-  throw new Error('Unknown command: ' + command + '. Use: init, status, next, select, record, verify-fail, advance, execution-mode, config, skill-load, bridge-check, reenter, replan, explain');
+  throw new Error('Unknown command: ' + command + '. Use: init, status, next, select, record, verify-fail, advance, execution-mode, config, skill-load, bridge-check, reenter, replan, explain, backup-prune, backup-verify, backup-restore');
 }
 
 main().catch(error => {

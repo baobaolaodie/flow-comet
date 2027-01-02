@@ -2512,6 +2512,9 @@ export function applyPatchPayloadMatrix() {
   add('身份 + Update File 同名异路径协议文件', patchCommand(['*** Update File: ' + sameNameElsewhere]), 'allow');
   // ③ 协调者白名单态（无身份）：.specs/ 放行；源码拦截；state 文件仍受拦（保护集无条件）
   add('无身份 + Update File .specs/ 工件', patchCommand(['*** Update File: ' + specsTarget]), 'allow', false);
+  add('无身份 + Update File .specs/ 工件名含 $', patchCommand(['*** Update File: .specs/' + CHANGE_ID + '/$price.md']), 'allow', false);
+  add('无身份 + 裸定界符 Update File 含 $x（shell 变量替换）', 'x=../../src; ' + patchCommand(['*** Update File: .specs/' + CHANGE_ID + '/$x/evil.mjs'], { delimiter: 'PATCH' }), 'block', false);
+  add('无身份 + 裸定界符 Update File 含命令替换', patchCommand(['*** Update File: .specs/' + CHANGE_ID + '/$(printf ../../src/evil).mjs'], { delimiter: 'PATCH' }), 'block', false);
   add('无身份 + Update File 源码', patchCommand(['*** Update File: ' + srcTarget]), 'block', false);
   add('无身份 + Update File state 文件', patchCommand(['*** Update File: ' + stateTarget]), 'block', false);
   // ④ 定界符变体 × state 文件 × 身份态 → 仍受拦
@@ -2572,6 +2575,14 @@ export function applyPatchAnchorProblems(dir) {
   fs.mkdirSync(probeDir, { recursive: true });
   for (const rel of ['comet-hook-guard.mjs', 'protocol-utils.mjs', 'state-schema.mjs', 'time-utils.mjs']) {
     fs.copyFileSync(path.join(SCRIPTS_DIR, rel), path.join(probeDir, rel));
+  }
+  // 守卫的本地模块依赖（根解析 / claim 判据）随探针一起复制：守卫改为复用 lib/ 之后，平铺副本缺
+  // 它们会在**模块加载阶段**失败（ERR_MODULE_NOT_FOUND），反向构造就退化成「探针起不来」而不是
+  // 「停用补丁解析后拦截用例翻红」——判别力随之消失。依赖集合按守卫的实际 import 面列，不扫目录
+  //（目录里还有别的模块，多抄会让探针行为与真实守卫不同）。
+  fs.mkdirSync(path.join(probeDir, 'lib'), { recursive: true });
+  for (const rel of ['change-root.mjs', 'change-claim.mjs', 'lifecycle-kernel.mjs']) {
+    fs.copyFileSync(path.join(SCRIPTS_DIR, 'lib', rel), path.join(probeDir, 'lib', rel));
   }
   const probeHookPath = path.join(probeDir, 'comet-hook-guard.mjs');
   const probeSource = fs.readFileSync(probeHookPath, 'utf8');

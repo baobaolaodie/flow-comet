@@ -19,11 +19,68 @@ description: "Use when the user wants the flow-comet managed workflow for flow-k
 
 **以本节为准**：本节的 phase-gated 反转全局生效；其余覆盖项按各自小节划定适用面，节点册与技能册另有覆盖声明的，以该册声明为准。
 
+## 入口三分支与工作树（先决定在哪跑）
+
+入口那句话先决定 change 在**哪个根**里跑——节点检测在根确定之后才开始。三组路径互不等价：**会话根**（平台给会话的项目根）· **命令 cwd**（本次工具的实际工作目录）· **change 根**（该 change 的 state + 工件 + 代码所在目录）。**会话根不作权威**；权威是会话目标 change 所在的那个根（`state.activeChange` 命中目标 change 的根）。
+
+| 用户怎么说 | 判定条件 | 动作 |
+|---|---|---|
+| `/flow-comet 使用worktree来实现需求：…` | 明确要树 | 建树；状态与工件都在树里，阶段 1 命令 cwd = 树 |
+| `/flow-comet 实现需求：…` | 主仓**忙**：`state.activeChange` 非空且 `status !== 'completed'` | **问一次**是否用树（结构化提问工具；当前版本没有就退回文本提问 + 内联确认）。问不到就停——不默认并入主仓正在跑的那条线 |
+| `/flow-comet 实现需求：…` | 主仓**空闲**：无 `activeChange` 或已完成 | 在主仓跑，不建树 |
+
+- **未点名目标 change（如裸 `/flow-comet`）**：用户没点名 change、上下文也定不出目标 change 时（主仓正在跑的 `activeChange` **不算**已确定的目标 change），**问一次**要跑哪个 change——结构化提问工具；当前版本没有就退回文本提问 + 内联确认；问不到就停，**绝不默认主仓正在跑的 `activeChange`**（不进 `entry`、不加载节点技能、不写 state / 工件）；非交互会话按「用户决策」分类把该决策报告为未决并停下，不替用户选择。
+
+**先判「会话是不是开在树里」，再套上表**：上表三行与上一条「未点名目标 change」规则判的是**主仓会话**的入口；会话根或命令 cwd 落在树根里（`<平台目录>/worktrees/<change-id>`）就是**树内会话**，不套这三行——尤其「未带 + 主仓空闲 → 在主仓跑」对树内会话是误判（树里跑的不是主仓那条线）。树内会话按**树自己的 state** 收口：
+
+- **树里已有 state** → 用其 `activeChange` 定目标 change（一棵树一个 change），不再问一次。
+- **`activeChange` 为空、或状态已完成** → **停 / 问一次**（按下面「用户决策」分类），不当成有 change、不接着往下推。
+- **树里还没有 state**（建树后、`init` 前）→ **停**：由**主仓会话**按本节下文（先定 change-id、再建树、最后在树根里 `init`）推进；树内会话**不在树里从头 init**、不自选 change-id、也不猜一个 change 接着跑。
+
+**change-id 先于建树**：先定 change-id，再建树，最后在**树根**里 `init`。澄清可以发生在 `init` 之前甚至 `open` 之内（澄清阶段不依赖树）；树建好后状态与工件都落在树里，主仓不写这个 change 的 state。
+
+**建树用脚本，不手工 `git worktree add`**：
+
+```bash
+node .claude/skills/flow-comet/scripts/change-tree.mjs create <change-id> [--branch-prefix <prefix>] [--base <branch>]
+```
+
+一次做完：`git worktree add -b <前缀><change-id>`（平台路径 CC `.claude/worktrees/<change-id>` · dsh `.dsh/worktrees/<change-id>` · Codex `.agents/worktrees/<change-id>`，从项目默认分支起；前缀与 `init --branch-prefix` **取自同一算法**）· 铺平台安装面（技能树 + hook + 协议 + 模板 + rules / AGENTS.md；缺一即停，不静默降级成裸树）· 首扫被忽略的面生成两列种子清单 `.flow-comet/change-seed-list.json`（只带进 / 带进并带回）并按清单复制 · 留种子快照 `.specs/<change-id>/.seed/`。**新建时路径或分支已存在 → 停**（不覆盖残留）；恢复既有 change 用既有树 / 分支、不重建；**已在主仓开始的 change 不迁移**（要树请新开 change）。
+
+**`STOP: seed-unconfirmed` 必须先向用户确认种子清单**：`change-tree.mjs create` 因 `seed-unconfirmed` 停下时（首次建树的两列候选，或清单与当前被忽略面对不上），先把候选清单展示给用户——两列 `only-in`（只带进）与 `in-and-back`（带进并带回），差异形态另列新增 / 消失——取得用户**明确确认**后才可带 `--resume --confirm-seed` 重跑；**不得自行加 `--confirm-seed`**。非交互会话不自行确认——把候选报告为未决并停下（按「用户决策」分类）。
+
+**阶段 1（cwd = 树，跑 open…archive）**——建树输出已给出可照抄的三行（树根、树内脚本与同源前缀、入口声明）：
+
+```text
+cd "<树>"
+node "<树>/.claude/skills/flow-comet/scripts/workflow-state.mjs" init <change-id> --branch-prefix <前缀>
+# claim <change-id> --root "<树>"
+```
+
+第三行是**注释行**，要随那条 Bash 调用一起执行（写在同一段命令里），不是让你把这一行粘贴进回复。
+
+- **引擎命令一律在树根执行，用树内副本 + 树内协议**。「主仓引擎 + 主仓协议 + 树的 runRoot」会因协议不在根内 fail-closed——协议必须在判定根内。
+- **`init --branch-prefix` 与建树前缀同源**：建树脚本直接把它写进输出，所以 `init` 不会另建第二条分支，归档分支门与 PR 前缀也不会跟着漂。
+- **入口 claim marker**：`claim <change> --root <绝对根>` 是「本会话的目标 change + 当前允许写根」的声明（建树输出打印的就是这一行）。**它必须随一次真实工具调用携带**——写成 Bash 命令里的注释行（例：`# claim <change> --root "<树>"`，与命令一起执行）；**写进回复文本不算**：hook 只看工具载荷，读不到回复，粘贴进对话的那行既不会落盘也不会被判定。守卫从命令文本读到声明就写**会话根**的 `.flow-comet/claims/<session-id>.json`（键是载荷里的 session id；载荷没有 session id 时守卫停下，不猜一个），并在**同一次调用**里用刚写的事实判后面的写入——声明与写入写在同一行命令里时，声明立即生效。claim 不是锁，也不进 state——**引擎不读 claim**，它只服务守卫的跨根判据（写入目标根 ≠ claim.root → 根外）。`--root` 必须是绝对路径：阶段 1 = 树、阶段 2 = 主仓；缺 session id / 相对根 / 与本会话已有 claim 的 change 冲突时守卫停下并给可照抄的恢复行。
+- **树里第一次 `init` 不会因种子快照触发同 id `WARN`**：`.specs/<change-id>/.seed/` 只是建树起点，不是已有进度——init 的同 id 判据只排除非空且仅含 `.seed` 的目录；`activeChange` 已是该 change（重跑会重置进度）、目录里已有其他内容或目录为空，都会提示 WARN。不要为了任何提示去删种子快照。
+- **绝对路径 + 目标根**：命令与写入一律用绝对路径（目标根 / 树根）；`--root`、委派 `workdir`、命令内绝对路径是根证据，会话根只作兜底。树里跑就用**树内引擎副本 + 树内协议**，命令 cwd = 树根；「主仓引擎 + 主仓协议 + 树的 runRoot」会因协议不在根内 fail-closed。委派时 prompt 写明 `workdir` = 目标根（树根），并要求子代理用绝对路径读写——原生子代理不自动建树。
+- **`write_files` 互斥是并行趟的硬前置**：同一趟里任意两个 pending 任务的 `write_files` 不得重叠（含 gitignored 面与测试文件）；重叠就改分趟或转串行。「反正不同子代理」不是放行理由。
+
+**阶段 2（cwd = 主仓，做交接）**——树里归档通过 KI 门后回主仓交接：两个 marker 与入口 marker 同一纪律（**随真实工具调用携带**，推荐写成 Bash 命令里的注释行；写进回复文本不算）：`handover begin --root <交接目标根>`（阶段 2 = 主仓）把会话 claim 改为 `phase=handover` / `root=交接目标根`，并把**交接锁落在交接目标根**；`handover end --root <同一根>` 清锁清 claim。交接的 change **取自本会话已有 claim**（命令行不再写一次 change）：没有 claim 时守卫停下，要求先声明入口 marker。把归档与项目级记录真正搬回主仓的是归档册的 `change-handback.mjs`——两件事，别混：
+
+- 锁是互斥资源：交接期只放行**共享文件集**（可读版：`CONTEXT` / `LESSONS` / 双语 `CHANGELOG` / `docs/` / `.specs/archive/` / `.specs/adr/` / `.specs/backups/` / `STATE` / `ROADMAP`，加种子清单「带进并带回」列与树里新建的长期文件；项目根与 `.specs/` 两种既有布局都算；精确清单以实现 `SHARED_FILE_FACE` 与引擎打印的 `HANDOVER:` 行为准）；主仓上并行的另一个会话写同一批共享文件会被拦，它写自己的 change 目录 / state / 源码照常放行。
+- 锁 30 分钟**无活动**过期后可接管（持有者每次命中锁续期，所以同一会话随时可继续 / 收尾，长交接不会自己过期；`pid` 只作诊断，不判活——写锁的是每次调用新起的临时 hook 进程）；`handover end` 清锁清 claim。拿不到锁就停，等对方 `end`，或它 30 分钟无活动后由本会话 `handover begin` 接管——不并发交接。
+- **节点白名单不因交接加宽**：共享集只服务守卫的交接模式，各节点的写入白名单照旧按节点判定。
+
+**本节边界（每条都是判据，不是省略）**：不做 shell `cd` 解析器（CC / Codex 主仓 Bash 里 `cd` 后跟相对路径写入是已受理的边界）；不做任务级工作树；不做换 change 机制（换 change 只能开新会话）；不检查、不强制、不代改 `.gitignore`；不把 claim 扩成通用绑定层、不写新 state 字段；跨根写别的根的 state / 协议 / claim / 锁不在守卫的最小保护集（只保护当前判定根）——由 `write_files` 声明 + handoff 提交子集 + 零提交资格（`noCommit`）+ review / verify 后校验覆盖，**不加第二层物理防线**。
+
 ## Decision Core
 
 ### 自动节点检测
 
 **Step 0：确定当前节点与意图**
+
+0. **先定根**：按「入口三分支与工作树」判定本会话跑在树里还是主仓——**先判会话是不是开在树里**（会话根或命令 cwd 在树根里 → 树）：在树里 → 按树自己的 state 收口（已有 state → 用其 `activeChange`；`activeChange` 为空或已完成 → 停 / 问一次；树里还没有 state → 停，由主仓会话完成 `init`，不在树里从头 init）；不在树里才套主仓三分支（未点名目标 change 且定不出目标 → 问一次 / 停，绝不默认主仓正在跑的 `activeChange`；带 `使用worktree` → 树；未带 + 主仓忙 → 问一次；未带 + 空闲 → 主仓）。根定了，后面的节点检测才有对象。
 
 1. 检查 workflow protocol 的有序 Node 列表（open→design→plan→execute→subagent-execute→review→verify→archive）。
 2. 运行 `node .claude/skills/flow-comet/scripts/workflow-state.mjs status` 确认检测到的节点。
@@ -66,7 +123,7 @@ description: "Use when the user wants the flow-comet managed workflow for flow-k
 | 停止条件 | guard 失败 / 缺依赖 / 状态损坏 | 报告阻塞与恢复条件，无合法动作时才升级为用户决策 |
 | 手动交接 | `NEXT: manual`（若有） | 不是用户决策，直接继续 |
 
-**决策点分布（挂到四分类下 · 逐节点作者化的完整清单见 `reference/decision-points.md`）**：**用户决策**集中在六个相位——open（主题 / 范围澄清）· design（技术栈选型）· execute（破坏性变更 R4.6 / Schema 迁移 R4.5 / 切 direct 模式并记录 `directOverride`）· review（Critical 项处置）· verify（UAT 第 4 次失败，机器计数 `verifyFailures`）· archive（归档 / PR approve）；归档收尾按项目既有流程（PR 或本地合并；本地合并前仍等用户确认）；交接本身不做分支操作；**自动处理**＝唯一安全下一步直接执行（flow-kit 反问协议要求确认时按 flow-kit 规则暂停等待）；**停止条件**＝guard 失败先自动诊断并执行唯一安全修复，缺依赖或状态损坏时报阻塞与恢复条件，只有恢复方式存在多个合法选项时才升级为用户决策。
+**决策点分布（挂到四分类下 · 逐节点作者化的完整清单见 `reference/decision-points.md`）**：**用户决策**集中在六个相位——open（主题 / 范围澄清）· design（技术栈选型）· execute（破坏性变更 R4.6 / Schema 迁移 R4.5 / 切 direct 模式并记录 `directOverride`）· review（Critical 项处置 / `[升级]` 三选一：要求修复 · 接受延期 · 接受不修 + 理由）· verify（UAT 第 4 次失败，机器计数 `verifyFailures`）· archive（归档 / PR approve / 已知限制逐条裁决 / 搬目录前逐条展示并确认）；归档收尾按项目既有流程（PR 或本地合并；本地合并前仍等用户确认）；交接本身不做分支操作；**自动处理**＝唯一安全下一步直接执行（flow-kit 反问协议要求确认时按 flow-kit 规则暂停等待）；**停止条件**＝guard 失败先自动诊断并执行唯一安全修复，缺依赖或状态损坏时报阻塞与恢复条件，只有恢复方式存在多个合法选项时才升级为用户决策。
 
 > **当你遇到四分类里的「用户决策」、不确定该不该停下来问时读 `reference/decision-points.md`**（按节点作者化的确认点清单 + 机制性决策点，逐条给出触发条件与处置）。
 
@@ -126,7 +183,7 @@ node .claude/skills/flow-comet/scripts/context-scan.mjs [--root <项目根>] [--
 | verify | control | 集成验证 + UAT | flowkit.verify.v1 |
 | archive | control | 归档 + LESSONS | flowkit.archive.v1 |
 
-> **归档顺序（证据先于不可逆）**：`entry → 声明 → 记录 → 搬目录 → CHANGELOG / STATE → 通知 → exit`——技能加载声明必须先于任何动作（尤其先于搬目录），**记录必须早于搬目录**；搬目录是唯一不可逆动作，且**仍是 `exit` 的前置**（归档目录不在场时出口的产物门直接拦下）。移动之后补声明 / 补记录仍可完成（引擎按状态判身份、按解析到的目录读写标记），但那是恢复路径；步骤权威在 `flow-comet-archive` 册。
+> **归档顺序（证据先于不可逆）**：`entry → 声明 → 记录 → 搬目录 → CHANGELOG / STATE → 通知 → exit`——技能加载声明必须先于任何动作（尤其先于搬目录），**记录必须早于搬目录**；搬目录是唯一不可逆动作，且**仍是 `exit` 的前置**（归档目录不在场时出口的产物门直接拦下）。移动之后补声明 / 补记录仍可完成（引擎按状态判身份、按解析到的目录读写标记），但那是恢复路径；步骤权威在 `flow-comet-archive` 册。**搬目录前必须过**遗留清单预检（`exit archive --preflight`：形状 / 来源 / 覆盖三项，缺遗留清单即 BLOCK），通过后逐条展示（标题 + 来源 + 跟进）并取得用户确认才搬；`next` 路由到 archive、`record archive` 成功、预检通过这三处各打印一行同屏提示（`PREFLIGHT:` / `PRE-MOVE:`）——提示只负责召回，不改退出码、不写 state、不替代门禁。
 
 > **并行任务路由（节点顺序是动态的 · 多趟语义）**：TASK 含依赖已满足的 `parallel="true" status="pending"` 任务时路由到 subagent-execute——每趟委托全部依赖已满足的并行任务；子代理返回后重新判定：仍有可并行 pending 就再次进入 subagent-execute（委托节点可多次往返），存在串行 pending 时回 execute 消化一趟再循环。委托节点的完成 = 不存在依赖已满足的可并行 pending 且无串行残留；并行/串行交错的混排序列合法——plan 出口的硬性拦截**不止**依赖环；完整拦截集与恢复指引以 plan 节点册的「硬性拦截」段为单一来源（本文不复述，避免同一口径两处表达分叉）。全部为串行任务时走 execute，行为不变。`next` 的输出始终是权威——以 `NODE:` 输出为准，不按静态顺序推断。
 
@@ -152,7 +209,7 @@ node .claude/skills/flow-comet/scripts/context-scan.mjs [--root <项目根>] [--
 
 **已知边界（不得写成机械保证 · 摘要）**：① Codex 载荷 `cwd` = 会话根，**与实际工作目录无关**（实测证实）⇒ 路径判定在 Codex 上必错，故判定序为**身份先于路径**（精确对照见下）；② 身份判据是**声明式信任边界**——守卫读到的 `agent_id` 来自宿主载荷，本机制**不声称能证明**其真实来源；③ 实测结论只覆盖限定形态，`agent_type` 取值域、嵌套委派载荷、非 Windows 环境、非 `bypassPermissions` 权限模式**均未覆盖**（未覆盖 ≠ 已验证，不得写成已支持）。
 
-> **当你要判定某平台的通道形态、或要引用平台结论与判级口径时读 `reference/platform-facts.md`**（交互式 Codex 实测口径 · 已知边界全文与限定形态 · 判级三态清单 · Codex 平台事实与当前支持面 · 旧结论留档 · headless 子面实测与 hook 会话 root 订正）。
+> **当你要判定某平台的通道形态、或要引用平台结论与判级口径时读 `reference/platform-facts.md`**（**版本与 surface 事实** · 交互式 Codex 实测口径 · 已知边界全文与限定形态 · 判级三态清单 · Codex 平台事实与当前支持面 · 旧结论留档 · headless 子面实测与 hook 会话 root 订正）。
 
 **三平台 `cwd` 语义对照（真机实测新增的精确事实 · 「身份先于路径」的精确理由）**——同为载荷 `cwd`，三平台语义各不相同；下表**三行各自独立**，缺一行即口径残缺：
 
@@ -230,7 +287,7 @@ node .claude/skills/flow-comet/scripts/workflow-state.mjs skill-load open flow-c
 ### Startup Protocol
 
 1. Run `node .claude/skills/flow-comet/scripts/workflow-state.mjs status` to detect active change and current node.
-2. If no active change and user wants to start new work: `node .claude/skills/flow-comet/scripts/workflow-state.mjs init <change-name>`. **init 自动检测项目上下文**：需要初始化时输出提示（同意重跑 `init <id> --init-context` 全量生成 CONTEXT.md / 拒绝 `--init-skip`）；CONTEXT.md 已存在且新鲜时完全静默——详见 `reference/init-detection.md`。项目本地分支规范非默认前缀时可用 `init <id> --branch-prefix <prefix>` 对齐（详见安装文档分支命名小节）。
+2. If no active change and user wants to start new work: `node .claude/skills/flow-comet/scripts/workflow-state.mjs init <change-name>`. **init 自动检测项目上下文**：需要初始化时输出提示（同意重跑 `init <id> --init-context` 全量生成 CONTEXT.md / 拒绝 `--init-skip`）；CONTEXT.md 已存在且新鲜时完全静默——详见 `reference/init-detection.md`。项目本地分支规范非默认前缀时可用 `init <id> --branch-prefix <prefix>` 对齐（详见安装文档分支命名小节）。**入口要求用树时**：先定 change-id 建树，再在**树根**里跑同一条 `init`（带建树给出的 `--branch-prefix`）——主仓不 `init` 这个 change（见「入口三分支与工作树」）。
 3. **首次路由**: `init` 输出即首次路由（NODE: 内置 open 或协议首节点）——直接加载该节点 Skill 并执行（产出工件），一次只加载一个 Skill。`next` 在节点完成（`guard exit <node> --apply` 推进）后用于获取下一节点；init 后立即 `next` 会命中节点顺序门禁（open 未 exit → BLOCKED，符合节点顺序门禁语义）。
 
 ### Resume Rules (every context resume)
@@ -250,13 +307,7 @@ node .claude/skills/flow-comet/scripts/workflow-state.mjs skill-load open flow-c
 
 ### 受控重入（archive 源）
 
-归档后发现缺陷、且归档移动尚未发生时，用受控重入把工作归属退回 `execute` / `subagent-execute` / `review` / `verify` 之一——命令面 `workflow-state.mjs reenter <target> --authorized-by <source> --reason <text> [--continue-round <n>]`：
-
-- **何时用**：`currentNode` 停在 `archive`、`.specs/<change-id>/` 仍在原位（归档移动尚未发生）、`status !== 'completed'`，且存在必须回到既有生命周期才能完成的修复。
-- **授权**：每次调用需用户显式授权（`--authorized-by` + `--reason`，留痕写入 `state.evidence.<target>.reentryAuthorization`）；缺授权或形态不合法一律 BLOCKED 且 state 字节零改写——授权不可由执行者自决。
-- **上限**：每 change 最多 3 轮，第 4 次 BLOCKED 并给出「继续 / 停止」人工裁决指引；人工裁决「继续」须追加 `--continue-round <n>`（n ≥ 已用轮次 + 1）作显式续轮。
-- **备份**：转移前自动落 `.specs/<change-id>/.reentry-backups/<UTC ISO>-pre-<target>.json` 并记 sha256 指纹（供审查核验与手工回滚）。
-- **顺序与边界**：命令成功后再写修复内容（archive 阶段白名单只放行 `.specs/<change-id>/KNOWN-ISSUES.md` 等少数路径）；归档移动已发生或 change 已 `completed` → BLOCKED，重复调用同一目标 = 空操作、不会静默跳过。
+归档后发现缺陷、且归档移动尚未发生（`currentNode` 停在 `archive`、`.specs/<change-id>/` 仍在原位、`status !== 'completed'`）时，由用户显式授权把工作归属退回 `execute` / `subagent-execute` / `review` / `verify` 之一——命令面 `workflow-state.mjs reenter <target> --authorized-by <source> --reason <text> [--continue-round <n>]`（授权不可由执行者自决；归档移动已发生或 `completed` ⇒ BLOCKED）。完整判据（授权留痕 / 上限与续轮 / 备份与指纹 / 写权限顺序 / 三态审计行 / 已移动与空操作边界）以 `reference/fix-loop.md` 为唯一权威。
 
 > **当你要开修复回路、要把工作归属受控归位 / 受控重入，或要核对归档侧重入边界时读 `reference/fix-loop.md`**（受控重入完整规格 · 修复回路状态机路径六步 · 归档侧边界与写权限顺序 · Fix / RETURN / REENTRY 三类审计行语义）。
 
@@ -301,6 +352,8 @@ All artifacts in `.specs/<change-id>/`. Cross-change files in `.specs/` (CONTEXT
 | `workflow-handoff.mjs` | 子代理交接：request/result/status |
 | `comet-plan.mjs` | 兼容别名入口（内容为 workflow-state 的别名壳） |
 | `comet-check.mjs` | workflow contract 检查 |
+| `change-tree.mjs` | change 树生命周期：`create <change-id> [--branch-prefix <prefix>] [--base <branch>] [--resume] [--dry-run] [--json]` 建树 + 装平台安装面 + 两列种子清单 + 种子快照，并打印可照抄的 `cd` / 树内 `init` / 入口声明三行；`remove <change-id> [--yes] [--force]` 删树（分支与提交保留）。新建时路径或分支已存在即停，恢复既有 change 用既有树 / 分支（`--resume`）；退出码 2 = 按设计停下并给下一步 |
+| `change-handback.mjs` | 树到主仓的收尾交接：`run <change-id> [--tree <dir>] [--branch-prefix <prefix>] [--delete-tree] [--json]` 按 `preflight → 备份 → 改号 → 归档复制 → 三方合并 → 清单` 执行（归档复制排除 `.seed/`、改号跳过归档 `KNOWN-ISSUES.md`、同一行 / 同一条 / 同一个 key 被两边改过才停）；`remove-tree <change-id> --yes` 删树（分支与提交保留）。失败即停、可重跑 |
 | `comet-hook-guard.mjs` | 文件写入边界守卫（**身份判据先于路径判据**：载荷 `agent_id` / 桥接透传的 `delegationDepth` 在场 ⇒ 子代理语义放行；最小保护集 `.flow-comet/flow-comet-state.json` 与 `reference/workflow-protocol.json` 在身份在场时**仍拦**，空闲态仍拦 state 文件；无身份走 phase 白名单——subagent-execute 阶段只允许 .specs/，`.claude/worktrees/**` 前缀保留为兼容路径；`Write`/`Edit` 与 `Bash` 写命令两条判定路径同语义，runRoot 外一致拦截） |
 
 ### 机器拥有字段

@@ -22,6 +22,10 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { copyTreePortable } from './fs-portable.mjs';
+
+// 兼容导出：便携复制原语的生产实现在 lib/fs-portable.mjs（生产/测试共用），测试面继续经此处取用。
+export { copyTreePortable };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPTS_DIR = path.join(__dirname, '..');
@@ -205,23 +209,6 @@ export function assertEqual(actual, expected, label) {
 }
 
 // ---------- 伪造材料 ----------
-
-// 便携递归复制：**复制目录一律走这里**（两个套件的夹具、条目与场景共同使用）。不使用
-// fs.cpSync——实测在 Windows 且**源路径含非 ASCII 字符**时 cpSync 会让进程静默崩溃（同一进程内
-// ASCII 源正常、中文源直接退出，逐目录逐文件复制两种源都正常），使套件在路径含中文的项目内
-// 无声中断：没有失败报告、没有总结行，最容易被误读成通过。逐目录逐文件复制无此问题，且复制
-// 完整性与内容可断言。落点选共享层而非任一夹具模块：两个夹具模块互不 import，各自复制一份
-// 必然分叉。
-export function copyTreePortable(src, dst) {
-  fs.mkdirSync(dst, { recursive: true });
-  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-    const from = path.join(src, entry.name);
-    const to = path.join(dst, entry.name);
-    if (entry.isDirectory()) copyTreePortable(from, to);
-    else if (entry.isFile()) fs.copyFileSync(from, to);
-    else if (entry.isSymbolicLink()) fs.symlinkSync(fs.readlinkSync(from), to);
-  }
-}
 
 // ---------- 打印出来的命令：解析 → argv → 真实执行 ----------
 //

@@ -40,7 +40,7 @@ Each node in the diagram carries one responsibility phrase, not a set of steps. 
 
 The node order is a gate, not a suggestion. Until the previous node's artifacts pass its exit, the next node cannot be entered; and routing does not merely move a name one step forward — it re-derives every time which node the artifacts and the task state put you in: the next gate opens only once the upstream artifacts are in place, task state decides which node of the execution segment runs, and review comes only when everything is complete and the summaries are in. So "do a bit of the later work first and come back" does not hold in this workflow; what can be skipped is the style of work inside a node, and what cannot be skipped is the gate.
 
-There is one handover outside the workflow: once the archive exit passes, the leftover list goes to a carrier the project already uses — a step the executor carries out from the skill text, with no gate checking it and no change to the fact that the change is archived.
+There is one handover outside the workflow: once the archive exit passes, the leftover list goes to a carrier the project already uses — a step the executor carries out from the skill text, with no gate checking it and no change to the fact that the change is archived. What the handover carries is already settled: the list was judged before the move that cannot be undone and judged again after it, so the step reads the list rather than rewriting it.
 
 ## The complete architecture
 
@@ -159,6 +159,12 @@ Every node has a write scope, and it binds the coordinating session: a write out
 In the default execution mode the coordinating session may not carry out implementation tasks itself: during a delegation it may write only artifacts and task state, and source changes go to a subagent. The subagent is the executor: once the platform marks the caller as a subagent, subagent semantics apply ahead of any path resolution and the coordinating session's phase whitelist no longer decides the outcome, while a submission outside its task's write set is refused when it returns; the state file and the protocol files form the minimal protected set and are opened to no one — editing them by hand is exactly what distorts the state.
 
 The boundary is not a sandbox: targets inside a script body, an interpreter or command text are not all analysed, and where host permissions allow it a write can still get around. So the accurate statement is that the whitelist bounds the tools you use, not that it seals writes off entirely; the detail of the tool face is in [Usage](USAGE.md#tool-surface-on-dsh).
+
+### The change root
+
+Every node runs in a root, and the root is resolved per command rather than taken from the session's directory; the rule and the order of the evidence that settles it are on the behaviour page. What follows at this level is that the same session can drive a change whose state, artifacts and code live in a tree: the tree has the platform surface installed, so its own hook, its own protocol and its own state are what the node's gates read, and the project's running change is not consulted.
+
+Two consequences follow for the node's work: paths are written out rather than assumed relative to the session's directory, and a write that resolves to a root this change may not use is outside the boundary — the same refusal the write whitelist gives, one level up.
 
 ### Four decision classes
 
@@ -579,7 +585,7 @@ flowchart LR
 
 #### Responsibility
 
-archive closes out a completed change: it nominates reusable experience into the project-level lessons book, compiles the leftovers into a list, moves the artifacts into the archive area, registers the entry in the changelog and tells the user the result. It is also the only node with an irreversible action — once the directory has moved, the artifacts never return to the active path. The node has no template: it reads the prompt, not a template.
+archive closes out a completed change: it nominates reusable experience into the project-level lessons book, compiles the leftovers into a list and judges it before the only irreversible action, moves the artifacts into the archive area, registers the entry in the changelog and tells the user the result. It is also the only node with an irreversible action — once the directory has moved, the artifacts never return to the active path. The node has no template: it reads the prompt, not a template.
 
 #### Skills loaded
 
@@ -596,9 +602,10 @@ archive closes out a completed change: it nominates reusable experience into the
 #### What the agent does
 
 - Declares first, then acts: only after the integration protocol is loaded and the declaration written does it scan the summaries, nominate lessons and write them into the lessons book.
-- Compiles the leftover list: the deferred findings and known limitations go into one list, each saying why it was deferred and where it may surface again; with nothing left over, it writes "no leftovers" explicitly.
+- Compiles the leftover list: one entry per deferred finding or accepted limitation, each carrying its source, why it is deferred, where it may surface again and what happens next; a known limitation names one of four categories and uses one of the two canonical source forms — pending or a user ruling with a non-empty reason and a verifiable provenance (the user's own words with a real date, or a confirmation record with a non-empty reference or path) — and with nothing left over the list says so in one of the two documented lines.
+- Judges the list before the move: runs `exit archive --preflight` while the list still sits in the change's own directory, which refuses a missing, empty, badly shaped or untraceable list and any known-limitation source line outside the two canonical forms; a list whose known-limitation entries are all valid pending entries passes and every pending item is listed for the user to rule on. After the user rules, the pending entries are rewritten to the resolved canonical form with their provenance and the preflight is rerun before moving; passing it, every entry is shown with its source and follow-up and the move waits for the user's confirmation — a list changed after that is judged again before anything moves.
 - Records the evidence: the archive evidence is recorded, the last evidence action before the move, and both the record and the leftover list must be in place before the directory moves.
-- Moves the directory: the change directory moves into the archive area with the archive date as its prefix; this is the node's only irreversible action and needs the user's confirmation.
+- Moves the directory: after the preflight passes and the user has confirmed, the change directory moves into the archive area with the archive date as its prefix; this is the node's only irreversible action.
 - Registers the changelog: inserts this change's entry at the top of the project changelog in reverse date order, with a summary, the links and the new lesson numbers; the project's existing format wins, and old entries are not re-sorted for uniformity.
 - Tells the user: the archive location, the leftover list item by item, the architecture-sediment candidates and the suggested time to sediment them; the leftover list must not vanish after archiving.
 - Wraps up the branch: in branch mode, merges back to the default branch and deletes the merged branch; where a PR review was opened, pushes the branch, opens the PR and merges after approval; conflicts go to the user and are not resolved automatically.
@@ -613,6 +620,7 @@ archive closes out a completed change: it nominates reusable experience into the
 #### Exit checks
 
 - The archive directory is present and the active directory is gone; the leftover list sits in the archive directory with the artifacts.
+- The leftover list is judged from the archive as well: the exit refuses the same shapes and sources the preflight refused and requires every pending known-limitation item to be cleared with a valid provenance; when that check fails only this change's own archived list may be edited before the exit is re-run.
 - The lessons nomination record matches the number of summaries; the lessons-book entries are well formed.
 - The changelog has a new entry with its table rows in reverse date order; when this change's identifier is missing it only hints at the registration and does not change the exit code.
 - The move is a precondition of the exit: with no archive directory in place, the artifact gate blocks outright.
@@ -620,8 +628,8 @@ archive closes out a completed change: it nominates reusable experience into the
 
 #### Decisions and the next node
 
-- User decisions: archiving is irreversible (confirmation required), whether the leftovers are accepted as known limitations, and whether the branch merge and the PR are carried out.
-- Next: there is no next node — the change completes here. The handover after archive is carried out by the executor from the skill text, checked by no gate and with no change to the fact that the change is archived.
+- User decisions: archiving is irreversible (confirmation required), whether each leftover is accepted as a known limitation under which category — the ruling and its provenance go on the source line in one of the two canonical forms — and whether the branch merge and the PR are carried out; each escalated finding's outcome is settled one node earlier, at the review exit.
+- Next: there is no next node — the change completes here. The handover after archive is carried out by the executor from the skill text, checked by no gate and with no change to the fact that the change is archived; the list it reads was judged before the move and re-checked after it.
 - Controlled re-entry is the only edge back: the entry condition is that the move has not happened, the change is not complete and the user has explicitly authorised it; a moved or completed change can only go to manual handling or a new change.
 
 **Figure 7 · the closing segment and cross-change sedimentation**

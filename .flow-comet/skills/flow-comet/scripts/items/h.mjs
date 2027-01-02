@@ -219,14 +219,88 @@ export const ENTRIES = [
       st0.createdAt = '2026-08-01T00:00:00.000Z';
       writeState(dir, st0);
       // 归档提名随证据落盘（该 change 无任务 SUMMARY → 扫描 0 份，理由写明无候选入库）
-      assertExit(runState(['record', 'archive', archiveRecordJson('archived')], dir), 0);
+      const archiveRecorded = runState(['record', 'archive', archiveRecordJson('archived')], dir);
+      assertExit(archiveRecorded, 0);
+      // 同屏提示：record archive 成功 → 一行 PRE-MOVE 把「展示 + 确认 + 搬目录」放到同一屏。
+      // 只多打一行：退出码不变、不写 state（本命令的写面仍只有它自己的证据）。
+      assertOut(archiveRecorded, 'PRE-MOVE: ');
+      assertOut(archiveRecorded, '用户确认');
+      assertOut(archiveRecorded, '搬目录');
+      // 同屏提示：next 路由到 archive → 一行 PREFLIGHT 把「先编 KI → 预检 → 展示确认 → 搬目录」
+      // 放在同一屏。路由到 archive 需要前序节点的产物面在场，故临时补一份最小面、用完即删——下面的归档
+      // 提名按活动目录里的 SUMMARY 份数对账，多一份就会改变判定。
+      const routeSurface = {
+        'CHANGE.md': '# CHANGE\n\n## Why（为什么做）\n\n夹具\n',
+        'REQUIREMENT.md': '# REQUIREMENT\n\n## 验收准则（AC）\n\n- 夹具\n',
+        'DESIGN.md': '# DESIGN\n',
+        'TASK.md': '# TASK\n\n<task id="T01" parallel="false" status="done"><action>夹具</action>'
+          + '<write_files>src/a.mjs</write_files><verify>node --check src/a.mjs</verify><done>夹具</done></task>\n',
+        'T01-SUMMARY.md': '# SUMMARY: T01 - 夹具\n',
+        'REVIEW.md': '# REVIEW: 夹具\n\n## 发现\n\n- **F1 · 夹具发现**：[已修]\n',
+        'TEST.md': '# TEST\n',
+        'UAT.md': '# UAT\n',
+      };
+      const routeSurfaceBytes = readStateBytes(dir);
+      try {
+        for (const [name, content] of Object.entries(routeSurface)) {
+          writeFile(dir, '.specs/arch-demo/' + name, content);
+        }
+        const nextArchive = runState(['next'], dir);
+        assertExit(nextArchive, 0);
+        assertNodeLine(nextArchive, 'archive');
+        assertOut(nextArchive, 'PREFLIGHT: ');
+        assertOut(nextArchive, 'exit archive --preflight');
+        assertOut(nextArchive, '用户确认');
+        if (!readStateBytes(dir).equals(routeSurfaceBytes)) {
+          throw new Error('next 的归档路由提示不得写 state（字节应零改写）');
+        }
+        // 负向：非 archive 路由不出现 archive 专属行（去掉 UAT → verify；退出码仍是 0）
+        fs.rmSync(path.join(dir, '.specs/arch-demo/UAT.md'));
+        const nextVerify = runState(['next'], dir);
+        assertExit(nextVerify, 0);
+        assertNodeLine(nextVerify, 'verify');
+        assertNotOut(nextVerify, 'PREFLIGHT: ');
+        assertNotOut(nextVerify, 'PRE-MOVE: ');
+      } finally {
+        for (const name of Object.keys(routeSurface)) {
+          fs.rmSync(path.join(dir, '.specs/arch-demo', name), { force: true });
+        }
+        // next 的产物推导会把 state.currentNode 校正到 verify（既有行为）——还原夹具态，后面的归档出口
+        // 仍按 archive 在办继续。
+        writeState(dir, JSON.parse(routeSurfaceBytes));
+      }
       // ① 未移动（无归档目录）→ 出口拦截（缺归档产物）
       assertExit(runGuard(['entry', 'archive'], dir), 0);
       const blocked = runGuard(['exit', 'archive'], dir);
       assertExit(blocked, 1);
       assertOut(blocked, 'missing Output Schema artifacts');
-      // ② 遗留问题清单（显式无遗留）随工件写入
+      // ② 遗留问题清单（显式无遗留）+ REVIEW（来源门的来源面）随工件写入
       writeFile(dir, '.specs/arch-demo/KNOWN-ISSUES.md', '# KNOWN-ISSUES\n\n无遗留问题\n');
+      writeFile(dir, '.specs/arch-demo/REVIEW.md', '# REVIEW: 夹具\n\n## 发现\n\n- **F1 · 夹具发现**：[已修]\n');
+      // ②' 搬目录前的预检是主判点：坏 KI → BLOCK 且目录不动（搬目录是本流程唯一的不可逆动作）
+      writeFile(dir, '.specs/arch-demo/KNOWN-ISSUES.md', '# 遗留问题\n\n无。\n');
+      const preMoveBlocked = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(preMoveBlocked, 1);
+      assertOut(preMoveBlocked, 'BLOCKED: KNOWN-ISSUES.md');
+      if (!fs.existsSync(path.join(dir, '.specs', 'arch-demo'))) {
+        throw new Error('预检 BLOCK 不得搬目录（活动目录必须原地不动）');
+      }
+      if (fs.existsSync(path.join(dir, '.specs', 'archive'))) {
+        throw new Error('预检 BLOCK 不得创建归档目录');
+      }
+      // 反向构造（单变量 = 只改 KI 形状）：同一预检在搬目录前通过
+      writeFile(dir, '.specs/arch-demo/KNOWN-ISSUES.md', '# KNOWN-ISSUES\n\n无遗留问题\n');
+      const preMoveBytes = readStateBytes(dir);
+      const preMove = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(preMove, 0);
+      assertOut(preMove, 'ALL CHECKS PASSED');
+      // 同屏提示：预检通过 → PRE-MOVE（预检只读、未搬目录；展示 + 确认 + 搬目录）。
+      assertOut(preMove, 'PRE-MOVE: ');
+      assertOut(preMove, '未搬目录');
+      assertOut(preMove, '用户确认');
+      if (!readStateBytes(dir).equals(preMoveBytes)) {
+        throw new Error('exit archive --preflight 通过只多打一行提示（state 字节应零改写）');
+      }
       // ③ 移动目录到归档路径（真实归档流程：先移动后出口）
       fs.mkdirSync(path.join(dir, '.specs', 'archive'), { recursive: true });
       fs.renameSync(path.join(dir, '.specs', 'arch-demo'), path.join(dir, '.specs', 'archive', '2026-08-11-arch-demo'));
@@ -234,10 +308,33 @@ export const ENTRIES = [
       if (!fs.existsSync(path.join(dir, '.specs', 'archive', '2026-08-11-arch-demo', 'KNOWN-ISSUES.md'))) {
         throw new Error('遗留问题清单应随工件归档');
       }
+      // ③' 搬后出口复核：真实移动之后归档目录里的 KI 就是冻结件，exit --apply 用同一门复核
+      // 它。先把归档 KI 改坏 → BLOCK 且 state 未 apply（字节零改写、activeChange 仍非空、未进入完成态）；
+      // 只修这一处 → 同一 exit 通过并打印 POST-ARCHIVE 提示。
+      const archivedKnownIssues = path.join(dir, '.specs', 'archive', '2026-08-11-arch-demo', 'KNOWN-ISSUES.md');
+      const recheckStateBefore = readStateBytes(dir);
+      fs.writeFileSync(archivedKnownIssues, '# 遗留问题\n\n无。\n', 'utf8');
+      const recheckBlocked = runGuard(['exit', 'archive', '--apply'], dir);
+      assertExit(recheckBlocked, 1);
+      assertOut(recheckBlocked, '形状不合规');
+      assertOut(recheckBlocked, '重跑 exit archive --apply');
+      if (!readStateBytes(dir).equals(recheckStateBefore)) {
+        throw new Error('出口复核 BLOCK 不得写 state（字节应零改写）');
+      }
+      const blockedState = readStateFile(dir);
+      if (blockedState.activeChange !== 'arch-demo') {
+        throw new Error('出口复核 BLOCK 后 activeChange 应保持原值: ' + JSON.stringify(blockedState.activeChange));
+      }
+      if (blockedState.status === 'completed') {
+        throw new Error('出口复核 BLOCK 后不得进入完成态: ' + String(blockedState.status));
+      }
+      // 恢复路径 = 只改本 change 自己的归档 KI，再重跑 exit archive --apply
+      fs.writeFileSync(archivedKnownIssues, '# KNOWN-ISSUES\n\n无遗留问题\n', 'utf8');
       // ④ 出口 --apply → 通过 + 归档完成态（清空活跃项目）
       const pass = runGuard(['exit', 'archive', '--apply'], dir);
       assertExit(pass, 0);
       assertOut(pass, 'ALL CHECKS PASSED');
+      assertOut(pass, 'POST-ARCHIVE: 归档路径 .specs/archive/2026-08-11-arch-demo');
       const st = readStateFile(dir);
       if (st.activeChange !== null) throw new Error('归档后 activeChange 应为 null: ' + JSON.stringify(st.activeChange));
       if (st.currentNode !== null) throw new Error('归档后 currentNode 应为 null');
@@ -264,8 +361,9 @@ export const ENTRIES = [
       assertExit(runState(['init', 'arch-mk'], dir), 0);
       writeFile(dir, 'flow-kit/prompts/0-change.md', '# 阶段 0 · CHANGE\n\n## 角色\n\n你是 Changeer。\n');
       writeFile(dir, 'flow-kit/prompts/7-integration.md', '# 阶段 7 · INTEGRATION\n\n## 角色\n\n你是 Integrationer。\n');
-      // 遗留清单(协议 required 产物——随目录移动进归档)
+      // 遗留清单(协议 required 产物——随目录移动进归档) + REVIEW（来源门的来源面）
       writeFile(dir, '.specs/arch-mk/KNOWN-ISSUES.md', '# KNOWN-ISSUES\n\n无遗留问题\n');
+      writeFile(dir, '.specs/arch-mk/REVIEW.md', '# REVIEW: 夹具\n\n## 发现\n\n- **F1 · 夹具发现**：[已修]\n');
       // 归档前声明标记（open + archive 节点）
       assertExit(runState(['skill-load', 'open', 'flow-comet-change', '--prompt', 'flow-kit/prompts/0-change.md', '--templates', 'CHANGE.md,REQUIREMENT.md'], dir), 0);
       assertExit(runState(['skill-load', 'archive', 'flow-comet-integration', '--prompt', 'flow-kit/prompts/7-integration.md'], dir), 0);
@@ -278,6 +376,10 @@ export const ENTRIES = [
       writeState(dir, st0);
       // 归档提名随证据落盘（该 change 无任务 SUMMARY → 扫描 0 份，理由写明无候选入库）
       assertExit(runState(['record', 'archive', archiveRecordJson('archived')], dir), 0);
+      // 搬目录前的 KI 预检（活动目录 KI + REVIEW 合规）→ 通过后才移动
+      const preMove = runGuard(['exit', 'archive', '--preflight'], dir);
+      assertExit(preMove, 0);
+      assertOut(preMove, 'ALL CHECKS PASSED');
       // 移动（标记随目录进入归档路径）
       fs.mkdirSync(path.join(dir, '.specs', 'archive'), { recursive: true });
       fs.renameSync(path.join(dir, '.specs', 'arch-mk'), path.join(dir, '.specs', 'archive', '2026-08-11-arch-mk'));
@@ -285,9 +387,22 @@ export const ENTRIES = [
       if (!fs.existsSync(markerInArchive)) throw new Error('声明标记应随目录移入归档路径');
       // 出口：标记经归档路径解析命中（活动路径已不存在）→ 通过且无兼容警告
       assertExit(runGuard(['entry', 'archive'], dir), 0);
+      // 搬后出口复核（负 / 恢复）：真实移动后把归档 KI 改坏 → exit --apply BLOCK，state 未 apply
+      // （字节零改写）；只改本 change 自己的归档 KI 后重跑通过——同一判据的另一条路径。
+      const archivedKnownIssues = path.join(dir, '.specs', 'archive', '2026-08-11-arch-mk', 'KNOWN-ISSUES.md');
+      const recheckStateBefore = readStateBytes(dir);
+      fs.writeFileSync(archivedKnownIssues, '# 遗留问题\n\n无。\n', 'utf8');
+      const recheckBlocked = runGuard(['exit', 'archive', '--apply'], dir);
+      assertExit(recheckBlocked, 1);
+      assertOut(recheckBlocked, '形状不合规');
+      if (!readStateBytes(dir).equals(recheckStateBefore)) {
+        throw new Error('出口复核 BLOCK 不得写 state（字节应零改写）');
+      }
+      fs.writeFileSync(archivedKnownIssues, '# KNOWN-ISSUES\n\n无遗留问题\n', 'utf8');
       const pass = runGuard(['exit', 'archive', '--apply'], dir);
       assertExit(pass, 0);
       assertOut(pass, 'ALL CHECKS PASSED');
+      assertOut(pass, 'POST-ARCHIVE: 归档路径 .specs/archive/2026-08-11-arch-mk');
       assertNotOut(pass, 'SKILL-LOAD WARN');
       assertNotOut(pass, 'exit 缺协议声明标记');
     },

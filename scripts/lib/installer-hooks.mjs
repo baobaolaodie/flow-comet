@@ -97,15 +97,40 @@ function isManagedHookCommand(command) {
     return false;
   }
   const normalized = command.replace(/\\/g, '/').trim();
-  // 提取命令中的脚本路径（node <path> 或直接 <path>）——容忍外层引号（含空格路径防护形态）：
-  // 引号由可选的 ["']? 吸收、不并入捕获组，basename 判等保持形态无关（旧相对形态 / 变量引用
-  // 形态 / 绝对路径形态 / 带引号形态均识别）。
-  const pathMatch = normalized.match(/(?:^|\s)["']?([^\s"']+\.mjs)["']?(?:\s|$)/);
-  if (!pathMatch) {
-    return false;
+  // 命令词元切分：引号只从词元起始处进入引号态并剥离（引号内允许空格与另一种引号）；
+  // 未加引号路径中段出现的单引号（如 C:/a'b/.../comet-hook-guard.mjs，Windows 路径合法且无空白）
+  // 是普通字符，不能开启引号态而吞掉后续参数。旧相对形态 / 变量引用形态 / 旧无引号绝对路径 /
+  // 新带引号绝对路径（含单引号且无空白的项目根 / 守卫路径）均按脚本 basename 识别（幂等替换边界）。
+  const tokens = [];
+  let current = '';
+  let quote = null;
+  let inToken = false;
+  for (const ch of normalized) {
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+      else current += ch;
+      continue;
+    }
+    if ((ch === '"' || ch === "'") && !inToken) {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(current);
+        current = '';
+        inToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    inToken = true;
   }
-  const scriptPath = pathMatch[1].split('/').pop();
-  return scriptPath === MANAGED_HOOK_COMMAND_MARKER;
+  if (inToken) tokens.push(current);
+  return tokens.some(
+    (token) => token.endsWith('.mjs') && token.split('/').pop() === MANAGED_HOOK_COMMAND_MARKER,
+  );
 }
 
 /**
@@ -259,12 +284,15 @@ export function injectCodexHook(codexDir, target) {
   // 注：上游 HookHandlerConfig::Command 另有 command_windows 平台分字段（declarations.rs）；
   //    本安装器逐机注入，写入路径与宿主 OS 天然一致，无需分字段双写。
   const guardAbsolutePath = path.join(target, '.agents', 'skills', 'flow-comet', 'scripts', MANAGED_HOOK_COMMAND_MARKER);
+  // 绝对路径加双引号：Codex 在 Windows 以 cmd.exe /C 执行 hook 命令（POSIX 走 shell），
+  // 含空格项目根不加引号会被词法拆分 → node 找不到守卫（静默 fail-open）；双引号同时保住
+  // cmd.exe /C 与 POSIX sh 的路径边界，before_tool --platform codex 标记保持在引号外。
   const newGroup = {
     matcher: '*',
     hooks: [
       {
         type: 'command',
-        command: `node ${guardAbsolutePath} before_tool --platform codex`,
+        command: `node "${guardAbsolutePath}" before_tool --platform codex`,
       },
     ],
   };

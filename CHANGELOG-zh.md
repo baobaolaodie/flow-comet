@@ -10,10 +10,39 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。版本记录在哪些位置见 [docs/VERSIONS-zh.md](docs/VERSIONS-zh.md)，由 CI 在发布面对账保持一致。
 
+## [1.9.0] - 2027-01-02
+
+### 新增
+
+- **推送 tag 自动生成 GitHub Release**：推送版本 tag 会运行 `.github/workflows/release.yml`，先核对 tag 与各版本记录面一致，再取 `CHANGELOG.md` 对应版本段，接上 GitHub 自动生成的发布说明（`What's Changed` 与完整变更对比链接），创建或更新该 tag 的 Release；预发布 tag 标为预发布，正式 tag 置为最新发布。([#204](https://github.com/baobaolaodie/flow-comet/pull/204))
+- **备份可以严格校验，并还原到一个新目标**：`workflow-state.mjs backup-verify <backup-name-or-dir> [--root <dir>] [--json]` 只读地复算备份，遇到校验和清单缺失、为空或形态非法、重复条目、越界的相对路径、列出的文件缺失或不是普通文件、校验和不符，或清单之外的普通文件都会失败。`workflow-state.mjs backup-restore <backup-name-or-dir> --target <dir> [--root <dir>] [--yes] [--json]` 先校验备份，拒绝已存在的目标（文件、目录含空目录、符号链接或断链）、缺失的父目录与位于备份目录之内的目标且不创建任何东西，要求显式 `--yes`，然后把快照复制到同父级的 staging 目录、严格复算并原子 rename 到目标。退出码：成功 0，校验失败或任何拒绝/确认停止 2，用法或意外错误 1；`--json` 对校验打印固定对象 `{ok, backup, rows, problems}`、对还原打印固定对象 `{ok, backup, target, files, problems}`；两条命令都不切换分支、不写状态，还原只写入你选定的新目标（绝不覆盖既有文件）。([#203](https://github.com/baobaolaodie/flow-comet/pull/203))
+- **归档的已知限制可以先停在待裁决，再带上可核出处**：已知限制来源行现在只接受两种规范形态——待用户裁决，或带非空理由与出处（用户原话加真实日期，或非空引用/路径的确认记录）的用户裁决「接受为已知限制」。旧分隔符、收尾括号之外的文字、同义字样、缺出处、空理由以及非法日期或引用都被拒绝；`exit archive --preflight` 对已知限制项全是合法待裁决项的清单放行并列出待裁决项，搬移之后的 `exit archive --apply` 则要求它们清零。审查侧的裁决门禁保持不变，更早 change 归档的清单永不重判。([#203](https://github.com/baobaolaodie/flow-comet/pull/203))
+- **主仓还在推进时，第二个 change 可以在自己的树里运行**：`/flow-comet` 入口现在接受 worktree 请求——在入口句里说明，或用日常说法请求——为它建一棵带独立引擎副本、协议、状态、平台安装面与种子快照的树。树在自己的分支上跑 8 个节点；完成后归档与项目记录交回主检出。主检出已有在跑的 change 时入口会先问一次、不把它当现成目标；没有点名目标时绝不默认主仓正在跑的 change。（[#201](https://github.com/baobaolaodie/flow-comet/pull/201)）
+- **根由工具携带的证据解析，会话不能写出自己的根**：文件目标、命令工作目录与命令内绝对路径在判定写入前先定出 change 根；claim 记录本会话允许写的根，交接在主仓取锁，避免两个会话写同一份共享文件。根外写入被拒，报文给出根与允许写根；没有 state 的树、找不到的根一律 fail-closed，不猜。（[#201](https://github.com/baobaolaodie/flow-comet/pull/201)）
+- **交接按单元合并、续编编号、先写备份**：项目级文件按单元合并——一条上下文决策、一行术语、一条经验、一行 changelog、一个文档段——只有两边都改了同一单元才停。树归档与 changelog 里的经验编号按主仓当前最大号续编；合并前的主仓记录与改号/删树前的树工件、状态、归档、遗留清单与种子快照都先带校验和写进备份；归档遗留清单永不改写。各平台把安装面铺进树；命令说明见用法、机制与排障（中英双语）。（[#201](https://github.com/baobaolaodie/flow-comet/pull/201)）
+
+### 变更
+
+- **PowerShell 写目标在明确边界内判定，带单引号的 hook 路径也能被识别**：守卫保留语句级字面量赋值与重赋值（以换行或未加引号的分号分隔），静态求值安全字面量拼接与全字面量的 `Join-Path` 表达式（`Join-Path` 的每个参数只接受单个字面量或安全裸路径标量；裸逗号与 `@(...)` 等数组形态一律按 fail-closed 拒绝），仍含未解析变量或子表达式的写目标一律 fail-closed 拦截——即使文本前缀看起来在允许范围内——并给出改用字面量路径的指引；它不实现 PowerShell 解释器。安装器现在也能识别项目根或守卫路径含单引号且无空白的托管 hook 命令，并幂等替换。([#203](https://github.com/baobaolaodie/flow-comet/pull/203))
+- **生命周期与路径判定收敛到同一个共享内核，安装器只加载叶模块**：路径相等、change-id 判据与生命周期状态谓词现在只住在一个内核里，已存在路径按物理路径优先解析（Windows 短名、链接与大小写归一），不存在的路径回退词法归一；根解析、claim、状态视图、建树与交接逻辑、hook 守卫与 handoff 都消费它，同时保留兼容 re-export。引擎共享模块不再 import 测试辅助模块或带入口的 CLI 脚本，安装器的捕获辅助模块只用 Node 内置模块；门禁行为与命令保持不变。([#203](https://github.com/baobaolaodie/flow-comet/pull/203))
+- **技能文档把每条共享规则只留在一处**：共用的多根规则现在只写在入口册里、不再在几册间重复，entry-detail 与 fix-loop 里的重复段落被移除，平台说明写明 PowerShell 写面支持与边界；模板权威行保留「`.specs/archive/**` 是历史证据、不是模板来源」的明确提醒；没有改动任何规则、门禁、退出码或命令契约。([#203](https://github.com/baobaolaodie/flow-comet/pull/203))
+- **README 显示 npm 包版本**：中英两份 README 在既有徽标行中、紧邻发布版本徽标加入 npm 版本徽标，链接到 npm 包页面。([#203](https://github.com/baobaolaodie/flow-comet/pull/203))
+- **遗留清单在归档不可逆搬移的两侧各判一次**：归档步骤现在对 `KNOWN-ISSUES.md` 判形态与来源——每条延期发现或已接受的限制一条，各带来源、为什么等、可能在哪里再冒出来、接下来怎么办；已知限制要写明四类之一，来源行同时承载你的裁决。清单先在 change 还在自己目录时由 `exit archive --preflight` 判一次，再在搬移之后由出口判一次；审查里被延期的发现必须出现，引用已修、不存在或没有裁决的发现会被拒绝。搬后判不过时，只有本 change 自己的归档清单可以改、改完重跑出口；更早 change 归档的清单永不重判。写它的面同样收窄：流程运行中，协调会话只能在本 change 的归档节点写遗留清单。（[#200](https://github.com/baobaolaodie/flow-comet/pull/200)）
+- **每条升级的审查发现都要有三选一的裁决**：审查出口要求每条 `[升级]` 发现写明用户裁决——要求修复、接受延期、接受不修——且结果与处置一致（要求修复对应 `[已修]`，接受延期对应 `[转待办]`，接受不修则保留 `[升级]`）。延期与升级的发现还要带前导 id，来源行才引用得到它；没有 id 的发现会阻断出口。（[#200](https://github.com/baobaolaodie/flow-comet/pull/200)）
+- **归档步骤把下一步说在同一屏**：`next` 路由到归档、`record archive` 成功、归档预检通过，各打印一行提示点名下一步；归档出口成功还会打印归档路径、交接要点与三条硬边界。这些行不改变退出码、不写状态、也不替代门禁。（[#200](https://github.com/baobaolaodie/flow-comet/pull/200)）
+
+### 修复
+
+- **工作树第一次 `init` 不再误报同标识 change**：同标识判据忽略只供新树使用的种子快照目录，误报随之消失；套件现在也锁住空 activeChange 加 running 状态（change 尚未完成）与多份同名归档目录（归档歧义）两种情形。([#203](https://github.com/baobaolaodie/flow-comet/pull/203))
+- **重定向符只有在单行引号、注释与 heredoc 正文之外才算写目标**：`printf "… >=2条…"` 这类只读命令不再被拒；当命令把引号文本、注释或 heredoc 正文与真实重定向混在一起时，拒绝报文点名的是那个真实目标。同一份扫描也会阻止注释 / heredoc 正文里的引号掩盖其后的目的地型写入（`cp` / `mv`）。([#195](https://github.com/baobaolaodie/flow-comet/pull/195))
+- **跨行的引号按 fail-closed 判**：单行里的引号文本只有在闭合引号可信时才是字面量；引号到行尾仍未闭合、或闭合位置依赖方言（字符串里含转义引号）时按写目标判定（fail-closed）。代码载荷（引号内的，或经 heredoc 喂给解释器的）与程序自身的写入仍是这一文本层检查的已登记边界；回归基线 374 场景 / 106 项系统测试。([#195](https://github.com/baobaolaodie/flow-comet/pull/195))
+- **守卫与安装器在受限 Windows 会话下更稳，交接并发写安全停手**：Codex hook 命令给守卫路径加引号，含空格的根仍可执行；dsh 桥接传入平台标记，claim 记录 `dsh`；没有安装器时建树回退复制主仓已装安装面；共享的 EPERM 安全捕获让安装与交接的管道 stdio 失败可恢复；交接写入遇到并发 rename 错误时按并发干扰安全停手、状态可续跑，而非通用失败。（[#201](https://github.com/baobaolaodie/flow-comet/pull/201)）
+
 ## [1.8.1] - 2026-11-22
 
 ### 新增
 
+- **逐节点参考页把工作流讲在一处**：`docs/NODES.md` 与其中文版逐节点说明 8 个节点——加载哪些技能、读哪份提示词与模板、做什么、产出什么、出口怎么验、把工作交到哪——外加节点之间的回路与 8 节点之外的能力。（[#185](https://github.com/baobaolaodie/flow-comet/pull/185)）
 - **节点参考页有了机器锚**：公开面检查把两页节点参考与引擎自己的节点视图逐节点对照——技能、提示词、模板、证据与工件——不一致时点名页、节点与字段，引擎改名不会让页面悄悄失真。（[#186](https://github.com/baobaolaodie/flow-comet/pull/186)）
 - **图语法在合并前被检查**：quality job 用一次性安装的解析器逐块解析参考页里的全部 Mermaid，块不合法或检查跑不起来时失败。（[#186](https://github.com/baobaolaodie/flow-comet/pull/186)）
 

@@ -38,6 +38,10 @@ guard 校验见 workflow-guard.mjs 的 execute 出口门禁（必填段 + 6 维�
 
 执行模式由 `node .claude/skills/flow-comet/scripts/workflow-state.mjs status` 输出（`executionMode` / `directOverride`）决定，切换用 `node .claude/skills/flow-comet/scripts/workflow-state.mjs execution-mode <subagent|direct>`。direct 是逃生口，必须用户显式调用才生效。
 
+### 多根与工作树（命令 cwd、树根、共享集）
+
+change 的 state、工件与代码可能在**主仓**，也可能在一棵 **change 树**里。**多根与工作树规则以入口册「入口三分支与工作树」为唯一权威**：绝对路径 + 目标根、`--root` / 委派 `workdir` / 命令内绝对路径作为根证据、会话根只作兜底、树内跑用**树内引擎副本** + 树内协议与 fail-closed 条件、原生子代理不自动建树、`write_files` 互斥是并行趟硬前置（含 gitignored 面与测试文件，重叠改分趟或转串行）、共享文件集只服务交接（**不扩节点白名单**；`STATE` / `ROADMAP` 写入分工见归档册交接段）以及「不加第二层物理防线」的覆盖链（含 `noCommit` 零提交资格）均以该节为准，本册不复述；执行与委托时按该节逐条执行。
+
 ### 节点视图三字段（currentNode / stateCurrentNode / routeNode）
 
 `status` 与 `next` 读的是同一份节点视图，但三个字段各说一件事，不能互相替代：

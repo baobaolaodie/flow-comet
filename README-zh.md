@@ -12,7 +12,8 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow?style=flat" alt="License: MIT" /></a>
   <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node.js_%E2%89%A518-339933?style=flat&logo=node.js&logoColor=white" alt="Node.js 18+" /></a>
   <a href="https://github.com/baobaolaodie/flow-comet/actions"><img src="https://img.shields.io/github/actions/workflow/status/baobaolaodie/flow-comet/ci.yml?style=flat" alt="CI status" /></a>
-  <a href="CHANGELOG-zh.md"><img src="https://img.shields.io/badge/version-1.8.1-blue.svg" alt="Version 1.8.1" /></a>
+  <a href="CHANGELOG-zh.md"><img src="https://img.shields.io/badge/version-1.9.0-blue.svg" alt="Version 1.9.0" /></a>
+  <a href="https://www.npmjs.com/package/flow-comet"><img src="https://img.shields.io/npm/v/flow-comet?style=flat" alt="npm version" /></a>
 </p>
 
 <p align="center">
@@ -62,6 +63,8 @@ cat .claude/skills/flow-comet/INSTALLED_VERSION    # 写进本项目的版本标
 
 想知道它走到哪儿了，直接问它就行——也可以在项目里用命令行 `status` / `next` 查看（各平台路径见[安装](docs/INSTALLATION-zh.md)）。
 
+两条线可以并行：一个 change 还在跑时，用工作树开下一个——入口那句话写 `/flow-comet 使用worktree：…`，或直接用自然语言说同样的意思——工作流会建一棵带独立引擎副本与协议的树，在那里把 change 跑完，最后把归档与项目级记录交回项目。
+
 工件放在 `.specs/<change-id>/`；归档时整体迁到 `.specs/archive/<日期>-<change-id>/`，并在 `.specs/CHANGELOG.md` 顶部追加一行。逐节点的走查——包括工作流在底层实际执行什么、以及需要手动驱动节点时怎么做——见[使用](docs/USAGE-zh.md)。
 
 ## 选择平台
@@ -96,7 +99,7 @@ processor-pipeline/            （归档 change，完整产物集）
 
 ## 它怎么运转
 
-流程是 flow-kit 的 9 个阶段；引擎把它们跑成 8 个节点。CHANGE 与 REQUIREMENT 由 `open` 覆盖，TEST 与 REVIEW 由 `review` 覆盖，DEV 则按执行模式跑成 `execute` 或 `subagent-execute`。每个节点的出口都先被校验，下一个节点才会打开——`verify` 出口会真实执行 `TEST.md` 里的命令——每个节点的工件都落在 `.specs/<change-id>/` 下。
+流程是 flow-kit 的 9 个阶段；引擎把它们跑成 8 个节点。CHANGE 与 REQUIREMENT 由 `open` 覆盖，TEST 与 REVIEW 由 `review` 覆盖，DEV 则按执行模式跑成 `execute` 或 `subagent-execute`。每个节点的出口都先被校验，下一个节点才会打开——`verify` 出口会真实执行 `TEST.md` 里的命令——每个节点的工件都落在 `.specs/<change-id>/` 下。归档是唯一「先给不可逆动作上闸」的步骤：每条遗留都要写明来自哪里、为什么等、可能在哪里再冒出来、接下来怎么办，清单在目录搬走之前判一次、搬走之后再判一次。
 
 <p align="center">
   <img src="assets/readme/workflow.gif" width="100%" alt="动效示意图：flow-kit 的 9 个阶段映射到引擎的 8 个节点——CHANGE 与 REQUIREMENT 合并为 open，TEST 与 REVIEW 合并为 review，DEV 按执行模式跑成 execute 或 subagent-execute，每段转换都有一道闸门" />
@@ -120,7 +123,7 @@ processor-pipeline/            （归档 change，完整产物集）
 
 | 项目 | 它是什么、怎么运作 | 与 flow-comet 的关系 |
 |---|---|---|
-| **flow-kit** | 纯 Markdown 方法论包：9 阶段流程、`.specs/` 模板、R1–R8 规则，零运行时。阶段 prompt 由人手动加载，状态经 `.md` 工件传递。安装时锁定一个具体提交。 | **依赖 —— 底座，同时是汇聚点。** flow-comet 是它的执行自动化层：模板、规则与工件形态都继承上游，本仓只追加上游没有的增量段；工件形态以模板为唯一权威，没有上游模板的文档（`UAT`、归档的遗留清单）只查存在性。下表各家的思路经它汇聚而来。 |
+| **flow-kit** | 纯 Markdown 方法论包：9 阶段流程、`.specs/` 模板、R1–R8 规则，零运行时。阶段 prompt 由人手动加载，状态经 `.md` 工件传递。安装时锁定一个具体提交。 | **依赖 —— 底座，同时是汇聚点。** flow-comet 是它的执行自动化层：模板、规则与工件形态都继承上游，本仓只追加上游没有的增量段；工件形态以模板为唯一权威；没有上游模板的文档不会按模板判形态：`UAT` 只查存在性，归档的遗留清单则由本仓自己的结构判据判定。下表各家的思路经它汇聚而来。 |
 | **OpenSpec**（Fission-AI） | 规范驱动开发框架：编码前加一层轻量规范。`openspec/` 目录下每个变更一套 `proposal` / `specs` / `design` / `tasks`；默认档流程为 propose → apply → sync → archive。 | **经 flow-kit 汇聚**（思想来源）。独立使用时更轻：没有状态机，也没有阶段门。 |
 | **Superpowers**（obra） | agentic 技能框架 + 完整开发方法论，按平台分别安装，覆盖 Claude Code、Codex、Cursor、Gemini CLI 等。技能按上下文触发，靠指令约束。 | **经 flow-kit 汇聚**（思想来源，部分重叠）。纪律写在技能文本里、依赖模型自觉；flow-comet 把同款纪律机器校验化。 |
 | **comet**（rpamis） | 可恢复的长任务工作流 + 技能平台：五阶段状态机、阶段守卫、hook 写入拦截。`/comet` 按配置路由，默认走 Native 分支。 | **早期机制参考，现已解耦。** hook 注入形态与脚本管状态来自这里；命名已解耦、状态不互通。只有它的 Classic 分支才带 OpenSpec + Superpowers 血统。 |
@@ -159,7 +162,7 @@ flow-comet 自动化的是 [flow-kit](https://github.com/rihebty/flow-kit) 的�
 
 1. 从 `dev` 开分支：`git checkout dev && git checkout -b feat/<描述>`
 2. 修改 skill/脚本请改 `.flow-comet/skills/`（权威源）；TDD——先写 RED 场景
-3. 运行回归：`node .flow-comet/skills/flow-comet/scripts/guard-self-test.mjs` → `ALL 352 SCENARIOS PASSED`
+3. 运行回归：`node .flow-comet/skills/flow-comet/scripts/guard-self-test.mjs` → `ALL 374 SCENARIOS PASSED`
 4. 开 PR 合入 `dev`（squash——change 级提交）；发布 PR `dev → main`（merge——change 级提交进入 main，每次发布后 dev 不再领先）
 
 CI 在每个 PR 与 push 时自动强制仓库约定：回归、安装器可复现性、工作流与双语镜像质量、PR 纪律、版本一致性、死链。本地 hook（提交/推送消息检测）通过 `node scripts/install-commit-hook.mjs` 安装——完整指南见 [CONTRIBUTING-zh.md](CONTRIBUTING-zh.md)。
